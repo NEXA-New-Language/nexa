@@ -84,7 +84,7 @@ impl SemanticAnalyzer {
         let mut declarations = Vec::new();
         for stmt in &program.statements {
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" {
                     return Err(self.error(
                         name.span,
                         format!("The name '{}' is reserved.", name.name),
@@ -150,10 +150,14 @@ impl SemanticAnalyzer {
     ) -> Result<HashMap<String, ActionSignature>, Diagnostic> {
         let mut solver = Inference::default();
         for (name, params, _) in declarations {
-            for (index, _) in params.iter().enumerate() {
-                solver.add_param(&name.name, index);
+            for (index, param) in params.iter().enumerate() {
+                solver.add_param(&name.name, index, &param.name);
             }
         }
+
+        // Types of top-level variables, computed from their initializers in
+        // program order (array literals included).
+        let top_scope = infer_top_scope(program);
 
         for (name, params, stmt) in declarations {
             if let Stmt::Action { body, .. } = stmt {
@@ -161,6 +165,7 @@ impl SemanticAnalyzer {
                     action: &name.name,
                     params,
                     solver: &mut solver,
+                    top_scope: &top_scope,
                 };
                 for statement in &body.statements {
                     ctx.walk_stmt(statement);
@@ -174,6 +179,7 @@ impl SemanticAnalyzer {
                     action: "__top",
                     params: &[],
                     solver: &mut solver,
+                    top_scope: &top_scope,
                 };
                 ctx.walk_stmt(stmt);
             }
@@ -215,24 +221,59 @@ impl SemanticAnalyzer {
             }
             Stmt::Assign { target, value, .. } => {
                 let value_type = self.analyze_expr(value)?;
-                let variable = self.lookup_variable(&target.name).ok_or_else(|| {
-                    self.error(
-                        target.span,
-                        format!("Undefined variable '{}'.", target.name),
-                        Some("Declare the variable before assigning to it.".into()),
-                    )
-                })?;
-                if !variable.mutable {
-                    return Err(self.error(
-                        target.span,
-                        format!("Cannot assign to immutable variable '{}'.", target.name),
-                        Some("Use 'var' when the variable needs reassignment.".into()),
-                    ));
+                match target {
+                    Expr::Variable { name } => {
+                        let variable = self.lookup_variable(&name.name).ok_or_else(|| {
+                            self.error(
+                                name.span,
+                                format!("Undefined variable '{}'.", name.name),
+                                Some("Declare the variable before assigning to it.".into()),
+                            )
+                        })?;
+                        if !variable.mutable {
+                            return Err(self.error(
+                                name.span,
+                                format!("Cannot assign to immutable variable '{}'.", name.name),
+                                Some("Use 'var' when the variable needs reassignment.".into()),
+                            ));
+                        }
+                        if variable.ty != value_type {
+                            return Err(self.type_error(name.span, &variable.ty, &value_type));
+                        }
+                        self.record_binding(name.span, variable.slot);
+                    }
+                    Expr::Index {
+                        base, index, span, ..
+                    } => {
+                        // Element assignment: `a[i] = v`. The elements are
+                        // mutable through the array reference even when the
+                        // binding itself is `let` (only rebinding is
+                        // immutable), so no mutability check on the base.
+                        let base_type = self.analyze_expr(base)?;
+                        let elem_type = match &base_type {
+                            Type::Array(elem) => (**elem).clone(),
+                            other => {
+                                return Err(self.error(
+                                    *span,
+                                    format!("Cannot index a non-array value of type {:?}.", other),
+                                    Some("Indexing needs an array, e.g. a[0].".into()),
+                                ));
+                            }
+                        };
+                        let index_type = self.analyze_expr(index)?;
+                        self.require_type(&index_type, &Type::Int, index.span())?;
+                        if elem_type != value_type {
+                            return Err(self.type_error(value.span(), &elem_type, &value_type));
+                        }
+                    }
+                    other => {
+                        return Err(self.error(
+                            other.span(),
+                            "Invalid assignment target.",
+                            Some("Assign to a variable (x = ...) or an array element (a[i] = ...).".into()),
+                        ));
+                    }
                 }
-                if variable.ty != value_type {
-                    return Err(self.type_error(target.span, &variable.ty, &value_type));
-                }
-                self.record_binding(target.span, variable.slot);
             }
             Stmt::Action {
                 name, params, body, ..
@@ -677,6 +718,15 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
+                        if matches!(left_type, Type::Array(_))
+                            || matches!(right_type, Type::Array(_))
+                        {
+                            return Err(self.error(
+                                *span,
+                                "Arrays cannot be compared with == yet.",
+                                Some("Compare their elements instead, e.g. a[0] == b[0].".into()),
+                            ));
+                        }
                         if left_type == right_type && left_type != Type::Void {
                             Type::Bool
                         } else {
@@ -731,7 +781,36 @@ impl SemanticAnalyzer {
                     if argument_type == Type::Void {
                         return Err(self.error(args[0].span(), "Cannot print a void value.", None));
                     }
+                    if matches!(argument_type, Type::Array(_)) {
+                        return Err(self.error(
+                            args[0].span(),
+                            "Cannot print an array value.",
+                            Some("Print its elements instead, e.g. print(a[0]).".into()),
+                        ));
+                    }
                     Type::Void
+                } else if callee.name == "len" {
+                    // `len` accepts arrays (length header) and strings
+                    // (NUL-terminated); the code generator picks the right
+                    // way to read the length from the argument's type.
+                    if args.len() != 1 {
+                        return Err(self.error(
+                            *span,
+                            "len() requires exactly one argument.",
+                            Some("Example: len(scores)".into()),
+                        ));
+                    }
+                    let argument_type = self.analyze_expr(&args[0])?;
+                    match argument_type {
+                        Type::Array(_) | Type::String => Type::Int,
+                        other => {
+                            return Err(self.error(
+                                args[0].span(),
+                                format!("len() requires an array or a string, found {:?}.", other),
+                                None,
+                            ));
+                        }
+                    }
                 } else {
                     let signature = self.actions.get(&callee.name).cloned().ok_or_else(|| {
                         self.error(
@@ -760,6 +839,59 @@ impl SemanticAnalyzer {
                     }
                     Type::Void
                 }
+            }
+            Expr::Array { elements, span } => {
+                if elements.is_empty() {
+                    return Err(self.error(
+                        *span,
+                        "Cannot infer the element type of an empty array literal.",
+                        Some("Write at least one element, e.g. [0].".into()),
+                    ));
+                }
+                let mut elem_type = None;
+                for element in elements {
+                    let ty = self.analyze_expr(element)?;
+                    if ty == Type::Void {
+                        return Err(self.error(
+                            element.span(),
+                            "Cannot use a void value.",
+                            None,
+                        ));
+                    }
+                    match &elem_type {
+                        None => elem_type = Some(ty),
+                        Some(first) if *first == ty => {}
+                        Some(first) => {
+                            return Err(self.error(
+                                element.span(),
+                                format!(
+                                    "Array elements must all have the same type: expected {:?}, found {:?}.",
+                                    first, ty
+                                ),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                Type::Array(Box::new(elem_type.unwrap()))
+            }
+            Expr::Index {
+                base, index, span, ..
+            } => {
+                let base_type = self.analyze_expr(base)?;
+                let elem_type = match &base_type {
+                    Type::Array(elem) => (**elem).clone(),
+                    other => {
+                        return Err(self.error(
+                            *span,
+                            format!("Cannot index a non-array value of type {:?}.", other),
+                            Some("Indexing needs an array, e.g. a[0].".into()),
+                        ));
+                    }
+                };
+                let index_type = self.analyze_expr(index)?;
+                self.require_type(&index_type, &Type::Int, index.span())?;
+                elem_type
             }
         };
         self.analyzed
@@ -860,20 +992,29 @@ struct Inference {
     parent: Vec<usize>,
     ty: Vec<Option<Type>>,
     numeric: Vec<bool>,
+    /// Set when a parameter is indexed (`arr[i]`) or assigned through an
+    /// index (`arr[i] = v`): it must be an array. If no constraint pins
+    /// down the element type, `solve` reports that instead of guessing.
+    is_array: Vec<bool>,
     allow_call_constraints: Vec<bool>,
     ids: HashMap<(String, usize), usize>,
+    /// Parameter names, for error messages that name the parameter.
+    param_names: HashMap<(String, usize), String>,
     constraints: Vec<(usize, Type, Span)>,
     conflicts: Vec<(Type, Type, Span)>,
 }
 
 impl Inference {
-    fn add_param(&mut self, action: &str, index: usize) {
+    fn add_param(&mut self, action: &str, index: usize, name: &str) {
         let id = self.parent.len();
         self.parent.push(id);
         self.ty.push(None);
         self.numeric.push(false);
+        self.is_array.push(false);
         self.allow_call_constraints.push(false);
         self.ids.insert((action.to_string(), index), id);
+        self.param_names
+            .insert((action.to_string(), index), name.to_string());
     }
 
     fn find(&mut self, id: usize) -> usize {
@@ -898,6 +1039,7 @@ impl Inference {
         }
         self.parent[rb] = ra;
         self.numeric[ra] |= self.numeric[rb];
+        self.is_array[ra] |= self.is_array[rb];
         self.allow_call_constraints[ra] |= self.allow_call_constraints[rb];
         if self.ty[ra].is_none() {
             self.ty[ra] = self.ty[rb].clone();
@@ -922,6 +1064,11 @@ impl Inference {
     fn mark_numeric(&mut self, id: usize) {
         let root = self.find(id);
         self.numeric[root] = true;
+    }
+
+    fn mark_array(&mut self, id: usize) {
+        let root = self.find(id);
+        self.is_array[root] = true;
     }
 
     fn solve(&mut self) -> Result<(), Diagnostic> {
@@ -977,6 +1124,59 @@ impl Inference {
                 }
             }
         }
+        for i in 0..self.parent.len() {
+            let root = self.find(i);
+            if !self.is_array[root] {
+                continue;
+            }
+            match &self.ty[root] {
+                Some(Type::Array(_)) => {}
+                Some(other) => {
+                    return Err(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        Span::new(0, 0, 1, 1),
+                        format!(
+                            "Action parameter is used both as an array and as {:?}.",
+                            other
+                        ),
+                        Some("Use separate actions for different parameter types.".into()),
+                    ));
+                }
+                None => {
+                    // The parameter is indexed, but nothing pins down its
+                    // element type, so there is no honest default to pick.
+                    let ids: Vec<((String, usize), usize)> = self
+                        .ids
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect();
+                    let (action, index) = ids
+                        .iter()
+                        .find(|(_, id)| self.find(*id) == root)
+                        .map(|((action, index), _)| (action.clone(), *index))
+                        .unwrap_or_else(|| ("<unknown>".to_string(), 0));
+                    let name = self
+                        .param_names
+                        .get(&(action.clone(), index))
+                        .cloned()
+                        .unwrap_or_else(|| format!("parameter {}", index + 1));
+                    return Err(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        Span::new(0, 0, 1, 1),
+                        format!(
+                            "Cannot infer the element type of array parameter '{}' of action '{}'.",
+                            name, action
+                        ),
+                        Some(
+                            "Pass an array literal (e.g. [1, 2, 3]) or a variable with a known element type at the call site."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -994,6 +1194,9 @@ struct InferCtx<'a> {
     action: &'a str,
     params: &'a [Ident],
     solver: &'a mut Inference,
+    /// Types of top-level variables, so a call like `sum(scores)` can
+    /// constrain a parameter from the argument's known type.
+    top_scope: &'a HashMap<String, Type>,
 }
 
 impl<'a> InferCtx<'a> {
@@ -1011,10 +1214,36 @@ impl<'a> InferCtx<'a> {
             }
             Stmt::Assign { target, value, .. } => {
                 self.walk_expr(value);
-                if let Some(id) = self.param_id(&target.name) {
-                    if let Some(t) = self.simple_type(value) {
-                        self.solver.constrain(id, t, target.span);
+                match target {
+                    Expr::Variable { name } => {
+                        if let Some(id) = self.param_id(&name.name) {
+                            if let Some(t) = self.simple_type(value) {
+                                self.solver.constrain(id, t, name.span);
+                            }
+                        }
                     }
+                    Expr::Index { base, index, .. } => {
+                        // `a[i] = v`: the index must be Int, and the value
+                        // pins down the array's element type.
+                        self.walk_expr(index);
+                        if let Some(id) = variable_param(index).and_then(|n| self.param_id(n)) {
+                            self.solver.constrain(id, Type::Int, index.span());
+                        }
+                        if let Expr::Variable { name } = base.as_ref() {
+                            if let Some(id) = self.param_id(&name.name) {
+                                self.solver.mark_array(id);
+                                if let Some(t) = self.simple_type(value) {
+                                    self.solver.constrain(
+                                        id,
+                                        Type::Array(Box::new(t)),
+                                        name.span,
+                                    );
+                                }
+                            }
+                        }
+                        self.walk_expr(base);
+                    }
+                    _ => {}
                 }
             }
             Stmt::Expr(expr) => self.walk_expr(expr),
@@ -1225,7 +1454,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" {
                     return;
                 }
                 for (index, arg) in args.iter().enumerate() {
@@ -1240,6 +1469,24 @@ impl<'a> InferCtx<'a> {
                             }
                         }
                     }
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                // `a[i]`: the base is an array, the index is an Int.
+                self.walk_expr(base);
+                self.walk_expr(index);
+                if let Some(id) = variable_param(index).and_then(|n| self.param_id(n)) {
+                    self.solver.constrain(id, Type::Int, index.span());
+                }
+                if let Expr::Variable { name } = base.as_ref() {
+                    if let Some(id) = self.param_id(&name.name) {
+                        self.solver.mark_array(id);
+                    }
+                }
+            }
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.walk_expr(element);
                 }
             }
             _ => {}
@@ -1265,37 +1512,80 @@ impl<'a> InferCtx<'a> {
     }
 
     fn simple_type(&self, expr: &Expr) -> Option<Type> {
-        match expr {
-            Expr::Literal { lit, .. } => Some(match lit {
-                Literal::Int(_) => Type::Int,
-                Literal::Float(_) => Type::Float,
-                Literal::Str(_) => Type::String,
-                Literal::Bool(_) => Type::Bool,
-            }),
-            Expr::Unary { op, expr, .. } => self.simple_type(expr).map(|t| match op {
-                UnaryOp::Not => Type::Bool,
-                UnaryOp::Negate => t,
-            }),
-            Expr::Binary {
-                left, op, right, ..
-            } => {
-                let l = self.simple_type(left)?;
-                let r = self.simple_type(right)?;
-                if l != r {
-                    return None;
-                }
-                match op {
-                    BinaryOp::Add
-                    | BinaryOp::Sub
-                    | BinaryOp::Mul
-                    | BinaryOp::Div
-                    | BinaryOp::Mod => Some(l),
-                    _ => Some(Type::Bool),
+        simple_expr_type(expr, self.top_scope)
+    }
+}
+
+/// The type of an expression built only from literals, top-level variables
+/// and operators (no calls, no parameters): enough to constrain a parameter
+/// from a call argument (`sum([1, 2, 3])`, `sum(scores)`) or from an
+/// assignment value (`a[0] = 1`). Anything else returns None, and the main
+/// analysis phase reports the real error if the program is mistyped.
+fn simple_expr_type(expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(_) => Type::Int,
+            Literal::Float(_) => Type::Float,
+            Literal::Str(_) => Type::String,
+            Literal::Bool(_) => Type::Bool,
+        }),
+        Expr::Variable { name } => scope.get(&name.name).cloned(),
+        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope).map(|t| match op {
+            UnaryOp::Not => Type::Bool,
+            UnaryOp::Negate => t,
+        }),
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let l = simple_expr_type(left, scope)?;
+            let r = simple_expr_type(right, scope)?;
+            if l != r {
+                return None;
+            }
+            match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod => Some(l),
+                _ => Some(Type::Bool),
+            }
+        }
+        Expr::Array { elements, .. } => {
+            let mut elem_type = None;
+            for element in elements {
+                let ty = simple_expr_type(element, scope)?;
+                match &elem_type {
+                    None => elem_type = Some(ty),
+                    Some(first) if *first == ty => {}
+                    Some(_) => return None,
                 }
             }
+            elem_type.map(|t| Type::Array(Box::new(t)))
+        }
+        Expr::Index { base, .. } => match simple_expr_type(base, scope)? {
+            Type::Array(elem) => Some(*elem),
             _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Types of top-level variables, from their initializers in program order.
+fn infer_top_scope(program: &Program) -> HashMap<String, Type> {
+    let mut scope = HashMap::new();
+    for stmt in &program.statements {
+        let (name, value) = match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => (name, value),
+            _ => continue,
+        };
+        if let Some(ty) = simple_expr_type(value, &scope) {
+            scope.insert(name.name.clone(), ty);
         }
     }
+    scope
 }
 
 fn variable_param(expr: &Expr) -> Option<&str> {

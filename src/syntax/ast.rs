@@ -68,6 +68,17 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// An array literal: `[1, 2, 3]`. All elements must have the same type.
+    Array {
+        elements: Vec<Expr>,
+        span: Span,
+    },
+    /// Element access: `a[0]`. The base must be an array, the index an Int.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -78,6 +89,8 @@ impl Expr {
             Expr::Unary { span, .. } => *span,
             Expr::Binary { span, .. } => *span,
             Expr::Call { span, .. } => *span,
+            Expr::Array { span, .. } => *span,
+            Expr::Index { span, .. } => *span,
         }
     }
 }
@@ -105,8 +118,11 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    /// Assignment to a variable (`x = ...`) or an array element
+    /// (`a[i] = ...`). The target is validated by the parser to be a
+    /// `Variable` or an `Index` expression.
     Assign {
-        target: Ident,
+        target: Expr,
         value: Expr,
         span: Span,
     },

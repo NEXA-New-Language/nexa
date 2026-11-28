@@ -75,12 +75,37 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Repeat => self.parse_repeat_stmt(),
-            TokenKind::Ident(_) if self.peek_next_kind() == Some(&TokenKind::Assign) => {
-                self.parse_assign_stmt()
-            }
             _ => {
+                // An assignment (`x = ...` or `a[i] = ...`) or a bare
+                // expression. The expression is parsed first, so an index
+                // target is recognized before the `=` is seen.
                 let expr = self.parse_expression(0)?;
-                Ok(Stmt::Expr(expr))
+                if self.match_token(&TokenKind::Assign) {
+                    match &expr {
+                        Expr::Variable { .. } | Expr::Index { .. } => {}
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "Syntax Error",
+                                self.file_name,
+                                expr.span(),
+                                "Invalid assignment target.",
+                                Some(
+                                    "Assign to a variable (x = ...) or an array element (a[i] = ...)."
+                                        .into(),
+                                ),
+                            ));
+                        }
+                    }
+                    let value = self.parse_expression(0)?;
+                    let span = expr.span().to(value.span());
+                    Ok(Stmt::Assign {
+                        target: expr,
+                        value,
+                        span,
+                    })
+                } else {
+                    Ok(Stmt::Expr(expr))
+                }
             }
         }
     }
@@ -99,19 +124,6 @@ impl<'a> Parser<'a> {
             DeclKind::Const => Stmt::Const { name, value, span },
         };
         Ok(stmt)
-    }
-
-    fn parse_assign_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        let name = self.expect_identifier("assignment target")?;
-        self.expect(&TokenKind::Assign, "Expected '=' in assignment.")?;
-        let value = self.parse_expression(0)?;
-        let span = name.span.to(value.span());
-
-        Ok(Stmt::Assign {
-            target: name,
-            value,
-            span,
-        })
     }
 
     fn parse_action_decl(&mut self) -> Result<Stmt, Diagnostic> {
@@ -651,7 +663,29 @@ impl<'a> Parser<'a> {
             });
         }
 
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    /// Postfix indexing: `a[0]`, `a[0][1]`, `f()[0]`. Binds tighter than
+    /// unary operators, so `-a[0]` is `-(a[0])`.
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.match_token(&TokenKind::LBracket) {
+                let index = self.parse_expression(0)?;
+                let rbracket =
+                    self.expect(&TokenKind::RBracket, "Expected ']' after index.")?;
+                let span = expr.span().to(rbracket.span);
+                expr = Expr::Index {
+                    base: Box::new(expr),
+                    index: Box::new(index),
+                    span,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
@@ -711,6 +745,24 @@ impl<'a> Parser<'a> {
                     "Expected ')' after grouping expression.",
                 )?;
                 Ok(expr)
+            }
+            TokenKind::LBracket => {
+                let mut elements = Vec::new();
+                if !self.check(&TokenKind::RBracket) {
+                    loop {
+                        elements.push(self.parse_expression(0)?);
+                        if self.match_token(&TokenKind::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                let rbracket = self.expect(
+                    &TokenKind::RBracket,
+                    "Expected ']' after array literal.",
+                )?;
+                let span = tok.span.to(rbracket.span);
+                Ok(Expr::Array { elements, span })
             }
             _ => Err(Diagnostic::error(
                 "Syntax Error",

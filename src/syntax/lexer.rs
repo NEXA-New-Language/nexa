@@ -91,6 +91,20 @@ impl<'a> Lexer<'a> {
                         Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
                     ));
                 }
+                '[' => {
+                    self.advance_char();
+                    tokens.push(Token::new(
+                        TokenKind::LBracket,
+                        Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
+                    ));
+                }
+                ']' => {
+                    self.advance_char();
+                    tokens.push(Token::new(
+                        TokenKind::RBracket,
+                        Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
+                    ));
+                }
                 ',' => {
                     self.advance_char();
                     tokens.push(Token::new(

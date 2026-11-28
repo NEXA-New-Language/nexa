@@ -176,8 +176,13 @@ impl Linter {
                 self.walk_expr(value);
                 self.declare(name, DeclKind::Variable);
             }
-            Stmt::Assign { value, .. } => {
-                // The target is a write, not a read.
+            Stmt::Assign { target, value, .. } => {
+                // The target is a write, not a read — except for an index
+                // target, whose base and index are both read.
+                if let Expr::Index { base, index, .. } = target {
+                    self.walk_expr(base);
+                    self.walk_expr(index);
+                }
                 self.walk_expr(value);
             }
             Stmt::Action {
@@ -230,7 +235,7 @@ impl Linter {
                 self.walk_expr(right);
             }
             Expr::Call { callee, args, .. } => {
-                if callee.name != "print" && callee.name != "assert" {
+                if callee.name != "print" && callee.name != "assert" && callee.name != "len" {
                     if let Some(action) = self.actions.get_mut(&callee.name) {
                         action.used = true;
                     }
@@ -238,6 +243,15 @@ impl Linter {
                 for arg in args {
                     self.walk_expr(arg);
                 }
+            }
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.walk_expr(element);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                self.walk_expr(base);
+                self.walk_expr(index);
             }
         }
     }
