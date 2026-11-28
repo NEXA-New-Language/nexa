@@ -398,6 +398,7 @@ impl<'a> Lexer<'a> {
             "var" => TokenKind::Var,
             "const" => TokenKind::Const,
             "action" => TokenKind::Action,
+            "import" => TokenKind::Import,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,

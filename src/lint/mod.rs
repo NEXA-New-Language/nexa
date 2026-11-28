@@ -58,6 +58,8 @@ struct Decl {
     span: Span,
     kind: DeclKind,
     used: bool,
+    /// The file this declaration came from (for imported code).
+    file: String,
 }
 
 struct Linter {
@@ -110,7 +112,15 @@ impl Linter {
                     } else {
                         Some("Remove the declaration if it is not needed.".to_string())
                     };
-                    self.warn(kind, decl.span, message, hint);
+                    // The warning names the file the declaration came from,
+                    // not whichever file was walked last.
+                    self.warnings.push(Diagnostic::warning(
+                        kind,
+                        decl.file.clone(),
+                        decl.span,
+                        message,
+                        hint,
+                    ));
                 }
             }
         }
@@ -146,6 +156,7 @@ impl Linter {
                     span: name.span,
                     kind,
                     used: false,
+                    file: self.file_name.clone(),
                 },
             );
         }
@@ -175,6 +186,10 @@ impl Linter {
             | Stmt::Const { name, value, .. } => {
                 self.walk_expr(value);
                 self.declare(name, DeclKind::Variable);
+            }
+            Stmt::Import { .. } => {
+                // The module loader removes top-level imports before lint;
+                // a nested one is a semantic error, not a lint warning.
             }
             Stmt::Assign { value, .. } => {
                 // The target is a write, not a read.
@@ -318,19 +333,28 @@ pub fn lint_program(file_name: &str, program: &Program) -> Vec<Diagnostic> {
     let mut linter = Linter::new(file_name);
 
     // Actions are visible across the whole program, so collect them first.
-    for stmt in &program.statements {
+    for (i, stmt) in program.statements.iter().enumerate() {
         if let Stmt::Action { name, .. } = stmt {
+            let file = program
+                .sources
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| file_name.to_string());
             linter.actions.entry(name.name.clone()).or_insert(Decl {
                 name: name.name.clone(),
                 span: name.span,
                 kind: DeclKind::Action,
                 used: false,
+                file,
             });
         }
     }
 
     linter.push_scope();
-    for stmt in &program.statements {
+    for (i, stmt) in program.statements.iter().enumerate() {
+        if let Some(file) = program.sources.get(i) {
+            linter.file_name = file.clone();
+        }
         linter.walk_stmt(stmt);
     }
     linter.pop_scope();
@@ -339,7 +363,7 @@ pub fn lint_program(file_name: &str, program: &Program) -> Vec<Diagnostic> {
         if !action.used {
             linter.warnings.push(Diagnostic::warning(
                 "unused action",
-                file_name,
+                action.file.clone(),
                 action.span,
                 format!("Action '{}' is never called.", action.name),
                 Some("Remove the action if it is not needed.".to_string()),
