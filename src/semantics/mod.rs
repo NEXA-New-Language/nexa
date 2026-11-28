@@ -63,26 +63,31 @@ impl SemanticAnalyzer {
         self.actions.clear();
         self.state_slots.clear();
 
-        // A UI application is the whole program (spec section 7): it cannot
-        // be mixed with ordinary top-level statements or actions.
-        if program.statements.iter().any(|s| matches!(s, Stmt::UiApp { .. }))
-            && program.statements.len() != 1
+        // A UI application is the whole program (spec section 7), apart from
+        // action declarations — which is how an imported helper file shares
+        // code with a UI program. Ordinary top-level statements cannot be
+        // mixed with an app.
+        if let Some((app_index, _)) = program
+            .statements
+            .iter()
+            .enumerate()
+            .find(|(_, s)| matches!(s, Stmt::UiApp { .. }))
         {
-            let span = program
-                .statements
-                .iter()
-                .find(|s| matches!(s, Stmt::UiApp { .. }))
-                .map(|s| s.span())
-                .unwrap_or(program.span);
-            return Err(self.error(
-                span,
-                "app(...) must be the only top-level item of a UI program.",
-                Some("Move ordinary statements inside an event handler, or write a separate non-UI program.".into()),
-            ));
+            for (i, stmt) in program.statements.iter().enumerate() {
+                if i != app_index && !matches!(stmt, Stmt::Action { .. }) {
+                    self.set_source_file(program, i);
+                    return Err(self.error(
+                        stmt.span(),
+                        "A UI program can only contain the app and action declarations.",
+                        Some("Move ordinary statements inside an event handler, or write a separate non-UI program.".into()),
+                    ));
+                }
+            }
         }
 
         let mut declarations = Vec::new();
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
                 if name.name == "print" || name.name == "assert" {
                     return Err(self.error(
@@ -134,13 +139,23 @@ impl SemanticAnalyzer {
         };
         self.analyzed = Some(analyzed);
 
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             self.analyze_stmt(stmt)?;
         }
 
         let mut analyzed = self.analyzed.take().unwrap();
         analyzed.state_slots = self.state_slots.clone();
         Ok(analyzed)
+    }
+
+    /// Point diagnostics at the file a top-level statement came from (the
+    /// module loader records one per statement; a program parsed from a
+    /// single source repeats that file, so this is a no-op there).
+    fn set_source_file(&mut self, program: &Program, index: usize) {
+        if let Some(file) = program.sources.get(index) {
+            self.file_name = file.clone();
+        }
     }
 
     fn infer_actions(
@@ -201,6 +216,24 @@ impl SemanticAnalyzer {
 
     fn analyze_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         match stmt {
+            Stmt::Import { span, .. } => {
+                // The module loader removes top-level imports before
+                // analysis, so one that reaches here is either nested
+                // inside an action (scopes.len() > 1) or the program was
+                // analyzed from a bare source string without a file.
+                if self.scopes.len() == 1 {
+                    return Err(self.error(
+                        *span,
+                        "import requires a file: it cannot be resolved from a bare source string.",
+                        Some("Build the project with `nexa build`, or use the file-based API.".into()),
+                    ));
+                }
+                return Err(self.error(
+                    *span,
+                    "import is only allowed at the top level of a file.",
+                    Some("Move the import out of the action body.".into()),
+                ));
+            }
             Stmt::Let { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
                 self.declare(name, ty, false, *span)?;
@@ -1006,6 +1039,7 @@ impl<'a> InferCtx<'a> {
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Import { .. } => {}
             Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. } => {
                 self.walk_expr(value);
             }

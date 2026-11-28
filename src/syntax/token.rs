@@ -13,6 +13,7 @@ pub enum TokenKind {
     Const,
 
     Action,
+    Import,
     If,
     Else,
     While,

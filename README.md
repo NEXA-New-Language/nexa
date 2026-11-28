@@ -137,6 +137,24 @@ parameter type annotations or return statements, action parameter types are
 inferred monomorphically from their uses and call sites; conflicting uses are
 rejected. Unconstrained parameters default to `String`.
 
+## Modules (import)
+
+Split a program across files and reuse libraries:
+
+- `import "utils.nexa"` loads a file relative to the importing file.
+  `import "lib/helpers.nexa"` works for subdirectories.
+- `import mylib` loads a package declared in nexa.toml `[dependencies]`
+  (added with `nexa add mylib --path ../mylib`); it resolves to that
+  package's entry file, so the dependency system is now usable from code.
+
+The imported file's statements run at the import point, in program order,
+before the importing file's later statements, and its actions and
+declarations become part of the one program namespace (a file is loaded
+once, even when several files import it). Circular imports are an error.
+An imported file can also hold a UI program's helper actions: a UI program
+may contain the app and action declarations, but no other top-level
+statements. Errors name the file they live in, including imported files.
+
 ## NEXA UI 1.0
 
 A UI program is a whole program: `app("Name") { ... }` is the only
