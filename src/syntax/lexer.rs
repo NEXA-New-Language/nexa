@@ -402,6 +402,7 @@ impl<'a> Lexer<'a> {
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
             "repeat" => TokenKind::Repeat,
+            "return" => TokenKind::Return,
             "app" => TokenKind::App,
             "state" => TokenKind::State,
             "and" => TokenKind::And,

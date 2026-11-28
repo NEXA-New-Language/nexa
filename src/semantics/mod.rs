@@ -26,6 +26,18 @@ pub struct ActionSignature {
     pub ret: Type,
 }
 
+/// Where a `return` statement is allowed to appear, and what it may return.
+/// The analyzer tracks this while walking action and handler bodies.
+#[derive(Clone)]
+enum RetContext {
+    /// Top level of a program: `return` is not allowed at all.
+    TopLevel,
+    /// A UI event handler: only a bare `return` (early exit) is allowed.
+    Handler,
+    /// Inside an action: the action's inferred return type.
+    Action(Type),
+}
+
 #[derive(Clone)]
 struct Variable {
     ty: Type,
@@ -39,6 +51,7 @@ pub struct SemanticAnalyzer {
     actions: HashMap<String, ActionSignature>,
     analyzed: Option<AnalyzedProgram>,
     state_slots: HashSet<usize>,
+    ret_context: RetContext,
 }
 
 impl SemanticAnalyzer {
@@ -49,6 +62,7 @@ impl SemanticAnalyzer {
             actions: HashMap::new(),
             analyzed: None,
             state_slots: HashSet::new(),
+            ret_context: RetContext::TopLevel,
         }
     }
 
@@ -181,6 +195,8 @@ impl SemanticAnalyzer {
 
         solver.solve()?;
 
+        let ret_types = infer_return_types(&declarations, program, &solver)?;
+
         let mut result = HashMap::new();
         for (name, params, _) in declarations {
             let types = params
@@ -192,7 +208,7 @@ impl SemanticAnalyzer {
                 name.name.clone(),
                 ActionSignature {
                     params: types,
-                    ret: Type::Void,
+                    ret: ret_types.get(&name.name).cloned().unwrap_or(Type::Void),
                 },
             );
         }
@@ -203,14 +219,35 @@ impl SemanticAnalyzer {
         match stmt {
             Stmt::Let { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, false, *span)?;
             }
             Stmt::Var { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, true, *span)?;
             }
             Stmt::Const { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, false, *span)?;
             }
             Stmt::Assign { target, value, .. } => {
@@ -245,6 +282,10 @@ impl SemanticAnalyzer {
                     ));
                 }
                 let signature = self.actions.get(&name.name).cloned().unwrap();
+                let prev_context = std::mem::replace(
+                    &mut self.ret_context,
+                    RetContext::Action(signature.ret.clone()),
+                );
                 self.push_scope();
                 for (param, ty) in params.iter().zip(signature.params.iter()) {
                     self.declare(param, ty.clone(), true, param.span)?;
@@ -253,6 +294,66 @@ impl SemanticAnalyzer {
                     self.analyze_stmt(statement)?;
                 }
                 self.pop_scope();
+                self.ret_context = prev_context;
+                if signature.ret != Type::Void && !block_definitely_returns(body) {
+                    return Err(self.error(
+                        name.span,
+                        format!(
+                            "Action '{}' may finish without returning a value.",
+                            name.name
+                        ),
+                        Some(
+                            "Add a return at the end of the action, or make every branch return a value."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+            Stmt::Return { value, span } => {
+                // Clone the context: analyzing the returned expression
+                // needs `&mut self`, which cannot coexist with a borrow
+                // of the context.
+                let ctx = self.ret_context.clone();
+                match (&ctx, value) {
+                    (RetContext::TopLevel, _) => {
+                        return Err(self.error(
+                            *span,
+                            "return outside of an action.",
+                            Some("Move the return inside an action.".into()),
+                        ));
+                    }
+                    (RetContext::Handler, Some(_)) => {
+                        return Err(self.error(
+                            *span,
+                            "An event handler cannot return a value.",
+                            Some(
+                                "Handlers run for their side effects; store the value in a state variable instead."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    (RetContext::Handler, None) => {}
+                    (RetContext::Action(ret), None) => {
+                        if *ret != Type::Void {
+                            return Err(self.error(
+                                *span,
+                                format!("Action returns {:?}, but this return has no value.", ret),
+                                None,
+                            ));
+                        }
+                    }
+                    (RetContext::Action(ret), Some(expr)) => {
+                        let ty = self.analyze_expr(expr)?;
+                        if ty == Type::Void {
+                            return Err(self.error(
+                                expr.span(),
+                                "Cannot return a void value.",
+                                None,
+                            ));
+                        }
+                        self.require_type(&ty, ret, expr.span())?;
+                    }
+                }
             }
             Stmt::If {
                 condition,
@@ -590,6 +691,7 @@ impl SemanticAnalyzer {
         body: &Block,
         param: Option<(&Ident, Type)>,
     ) -> Result<(), Diagnostic> {
+        let prev_context = std::mem::replace(&mut self.ret_context, RetContext::Handler);
         self.push_scope();
         if let Some((name, ty)) = param {
             self.declare(name, ty, true, name.span)?;
@@ -598,6 +700,7 @@ impl SemanticAnalyzer {
             self.analyze_stmt(stmt)?;
         }
         self.pop_scope();
+        self.ret_context = prev_context;
         Ok(())
     }
 
@@ -758,7 +861,7 @@ impl SemanticAnalyzer {
                             return Err(self.type_error(arg.span(), expected, &actual));
                         }
                     }
-                    Type::Void
+                    signature.ret.clone()
                 }
             }
         };
@@ -1057,6 +1160,13 @@ impl<'a> InferCtx<'a> {
                     self.walk_stmt(s);
                 }
             }
+            Stmt::Return { value, .. } => {
+                // A return expression constrains the parameters it uses, just
+                // like any other expression (e.g. `return a + b`).
+                if let Some(expr) = value {
+                    self.walk_expr(expr);
+                }
+            }
             Stmt::Action { .. } => {}
             Stmt::UiApp { app, .. } => {
                 for state in &app.states {
@@ -1310,4 +1420,270 @@ fn is_rrggbb(value: &str) -> bool {
     value.len() == 7
         && value.starts_with('#')
         && value[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+// ---------------------------------------------------------------------------
+// Return-type inference for actions.
+//
+// An action's return type is the type of the expressions in its `return`
+// statements: no returns (or only bare `return`) means Void, and every
+// valued return in one action must agree. The inference runs to a fixpoint
+// so that chains (`a` returns `b()`) and recursion (`fib` returns
+// `fib(n - 1) + fib(n - 2)`) resolve: a return whose type is not known yet
+// is simply retried on the next pass. The main analysis phase re-checks
+// every return expression against the inferred signature, so this pass only
+// ever picks the signature — it cannot let a mistyped program through.
+// ---------------------------------------------------------------------------
+
+fn infer_return_types(
+    declarations: &[(&Ident, &[Ident], &Stmt)],
+    program: &Program,
+    solver: &Inference,
+) -> Result<HashMap<String, Type>, Diagnostic> {
+    let mut ret: HashMap<String, Option<Type>> = declarations
+        .iter()
+        .map(|(name, _, _)| (name.name.clone(), None))
+        .collect();
+
+    loop {
+        let mut changed = false;
+        // Top-level variables are visible inside actions, so rebuild their
+        // types from the current knowledge each pass.
+        let top_scope = infer_top_scope(program, solver, &ret);
+        for (name, params, stmt) in declarations {
+            if let Stmt::Action { body, .. } = stmt {
+                let mut ctx = RetInferCtx {
+                    action: &name.name,
+                    params,
+                    solver,
+                    ret: &mut ret,
+                    top_scope: &top_scope,
+                    scope: HashMap::new(),
+                    changed: false,
+                };
+                for statement in &body.statements {
+                    ctx.walk_stmt(statement)?;
+                }
+                changed |= ctx.changed;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Ok(ret
+        .into_iter()
+        .map(|(name, ty)| (name, ty.unwrap_or(Type::Void)))
+        .collect())
+}
+
+fn infer_top_scope(
+    program: &Program,
+    solver: &Inference,
+    ret: &HashMap<String, Option<Type>>,
+) -> HashMap<String, Type> {
+    let mut scope = HashMap::new();
+    for stmt in &program.statements {
+        let (name, value) = match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => (name, value),
+            _ => continue,
+        };
+        if let Some(ty) = infer_expr_type(value, "__top", &[], solver, &scope, &scope, ret) {
+            scope.insert(name.name.clone(), ty);
+        }
+    }
+    scope
+}
+
+/// The type of an expression, as far as the return-type inference can tell.
+/// Returns None when the type depends on an action return type that is not
+/// resolved yet (a later fixpoint pass retries it), or when the expression
+/// is mistyped (the main analysis phase reports that error).
+#[allow(clippy::too_many_arguments)]
+fn infer_expr_type(
+    expr: &Expr,
+    action: &str,
+    params: &[Ident],
+    solver: &Inference,
+    scope: &HashMap<String, Type>,
+    top_scope: &HashMap<String, Type>,
+    ret: &HashMap<String, Option<Type>>,
+) -> Option<Type> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(_) => Type::Int,
+            Literal::Float(_) => Type::Float,
+            Literal::Str(_) => Type::String,
+            Literal::Bool(_) => Type::Bool,
+        }),
+        Expr::Variable { name } => {
+            if let Some(index) = params.iter().position(|p| p.name == name.name) {
+                return Some(solver.param_type(action, index));
+            }
+            scope
+                .get(&name.name)
+                .or_else(|| top_scope.get(&name.name))
+                .cloned()
+        }
+        Expr::Unary { op, expr, .. } => match op {
+            UnaryOp::Not => Some(Type::Bool),
+            UnaryOp::Negate => infer_expr_type(expr, action, params, solver, scope, top_scope, ret),
+        },
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let l = infer_expr_type(left, action, params, solver, scope, top_scope, ret)?;
+            let r = infer_expr_type(right, action, params, solver, scope, top_scope, ret)?;
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    if l == r {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                }
+                BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessEq
+                | BinaryOp::Greater
+                | BinaryOp::GreaterEq
+                | BinaryOp::And
+                | BinaryOp::Or => Some(Type::Bool),
+            }
+        }
+        Expr::Call { callee, .. } => {
+            if callee.name == "print" || callee.name == "assert" {
+                return Some(Type::Void);
+            }
+            ret.get(&callee.name).and_then(|ty| ty.clone())
+        }
+    }
+}
+
+struct RetInferCtx<'a> {
+    action: &'a str,
+    params: &'a [Ident],
+    solver: &'a Inference,
+    ret: &'a mut HashMap<String, Option<Type>>,
+    top_scope: &'a HashMap<String, Type>,
+    scope: HashMap<String, Type>,
+    changed: bool,
+}
+
+impl<'a> RetInferCtx<'a> {
+    fn walk_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
+        match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
+                if let Some(ty) = self.expr_type(value) {
+                    self.scope.insert(name.name.clone(), ty);
+                }
+            }
+            Stmt::Assign { .. } => {
+                // An assignment cannot change a variable's type (the
+                // analyzer enforces that), so it cannot affect the return
+                // type either.
+            }
+            Stmt::Return { value, span } => {
+                let ty = match value {
+                    None => Type::Void,
+                    Some(expr) => match self.expr_type(expr) {
+                        Some(ty) => ty,
+                        // Type not known yet (it depends on a return type
+                        // that is still unresolved): retry on the next pass.
+                        None => return Ok(()),
+                    },
+                };
+                self.constrain_return(ty, *span)?;
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                for s in &then_branch.statements {
+                    self.walk_stmt(s)?;
+                }
+                if let Some(block) = else_branch {
+                    for s in &block.statements {
+                        self.walk_stmt(s)?;
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                for s in &body.statements {
+                    self.walk_stmt(s)?;
+                }
+            }
+            Stmt::Action { .. } => {}
+            Stmt::UiApp { .. } => {}
+            Stmt::Expr(_) => {}
+        }
+        Ok(())
+    }
+
+    fn expr_type(&self, expr: &Expr) -> Option<Type> {
+        infer_expr_type(
+            expr,
+            self.action,
+            self.params,
+            self.solver,
+            &self.scope,
+            self.top_scope,
+            self.ret,
+        )
+    }
+
+    fn constrain_return(&mut self, ty: Type, span: Span) -> Result<(), Diagnostic> {
+        let slot = self.ret.entry(self.action.to_string()).or_insert(None);
+        match slot {
+            None => {
+                *slot = Some(ty);
+                self.changed = true;
+                Ok(())
+            }
+            Some(existing) if *existing == ty => Ok(()),
+            Some(existing) => Err(Diagnostic::error(
+                "Semantic Error",
+                "<inference>",
+                span,
+                format!(
+                    "Action '{}' returns incompatible types: {:?} and {:?}.",
+                    self.action, existing, ty
+                ),
+                Some("Make every return in an action produce the same type.".into()),
+            )),
+        }
+    }
+}
+
+/// Does this block guarantee to return (its last statement is a `return`,
+/// or an `if`/`else` whose branches both guarantee to return)? Used to
+/// reject actions that declare a return type but can fall off the end.
+fn block_definitely_returns(block: &Block) -> bool {
+    block
+        .statements
+        .last()
+        .map_or(false, stmt_definitely_returns)
+}
+
+fn stmt_definitely_returns(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => else_branch
+            .as_ref()
+            .map_or(false, |e| {
+                block_definitely_returns(then_branch) && block_definitely_returns(e)
+            }),
+        _ => false,
+    }
 }

@@ -132,6 +132,13 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// `return <expr>` (or bare `return`) inside an action: hands the value
+    /// back to the caller. Top-level `return` and returning a value from a
+    /// UI event handler are rejected by semantic analysis.
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
     /// A whole NEXA UI 1.0 application (`app("Name") { ... }`, spec section 7).
     /// It is the only top-level item of a UI program.
     UiApp { app: UiApp, span: Span },
@@ -149,6 +156,7 @@ impl Stmt {
             Stmt::If { span, .. } => *span,
             Stmt::While { span, .. } => *span,
             Stmt::Repeat { span, .. } => *span,
+            Stmt::Return { span, .. } => *span,
             Stmt::UiApp { span, .. } => *span,
             Stmt::Expr(expr) => expr.span(),
         }

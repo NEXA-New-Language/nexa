@@ -215,6 +215,12 @@ impl Linter {
                 self.walk_expr(count);
                 self.walk_block(body);
             }
+            Stmt::Return { value, .. } => {
+                // A variable returned by an action counts as used.
+                if let Some(expr) = value {
+                    self.walk_expr(expr);
+                }
+            }
             Stmt::UiApp { app, .. } => self.walk_ui_app(app),
             Stmt::Expr(expr) => self.walk_expr(expr),
         }

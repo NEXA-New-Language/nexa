@@ -75,6 +75,7 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Repeat => self.parse_repeat_stmt(),
+            TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Ident(_) if self.peek_next_kind() == Some(&TokenKind::Assign) => {
                 self.parse_assign_stmt()
             }
@@ -199,6 +200,28 @@ impl<'a> Parser<'a> {
         let span = start_span.to(body.span);
 
         Ok(Stmt::Repeat { count, body, span })
+    }
+
+    /// `return <expr>` or bare `return` (early exit from a void action).
+    /// The value is optional: a newline, `}` or end of file right after
+    /// `return` means the bare form.
+    fn parse_return_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.advance().span;
+        if self.check(&TokenKind::Newline)
+            || self.check(&TokenKind::RBrace)
+            || self.is_at_end()
+        {
+            return Ok(Stmt::Return {
+                value: None,
+                span: start_span,
+            });
+        }
+        let value = self.parse_expression(0)?;
+        let span = start_span.to(value.span());
+        Ok(Stmt::Return {
+            value: Some(value),
+            span,
+        })
     }
 
     fn parse_block(&mut self) -> Result<Block, Diagnostic> {
