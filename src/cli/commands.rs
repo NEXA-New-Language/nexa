@@ -1,5 +1,3 @@
-use crate::analyze_source;
-use crate::lint_source;
 use crate::project::builder::{BuildMode, NativeBuilder};
 use crate::project::dependency::DependencyManager;
 use crate::project::lockfile::Lockfile;
@@ -114,17 +112,18 @@ impl CliHandler {
         }
 
         let source = fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
+        let ctx = Self::import_context(&project_dir, &manifest);
 
         println!(
             "    Checking `{}` v{}",
             manifest.project.name, manifest.project.version
         );
-        match analyze_source(entry_path.to_str().unwrap(), &source) {
+        match crate::analyze_file(&entry_path, &ctx) {
             Ok(_) => {
                 println!("    Finished check: no syntax or semantic errors found.");
                 Ok(())
             }
-            Err(diag) => Err(diag.render(&source)),
+            Err(diag) => Err(crate::render_diagnostic(&diag, &source, &entry_path)),
         }
     }
 
@@ -138,24 +137,28 @@ impl CliHandler {
         }
 
         let source = fs::read_to_string(&entry_path).map_err(|e| e.to_string())?;
+        let ctx = Self::import_context(&project_dir, &manifest);
 
         println!(
             "    Linting `{}` v{}",
             manifest.project.name, manifest.project.version
         );
-        match lint_source(entry_path.to_str().unwrap(), &source) {
+        match crate::lint_file(&entry_path, &ctx) {
             Ok(warnings) => {
                 if warnings.is_empty() {
                     println!("    Finished lint: no issues found.");
                 } else {
                     for warning in &warnings {
-                        println!("{}", warning.render(&source));
+                        println!(
+                            "{}",
+                            crate::render_diagnostic(warning, &source, &entry_path)
+                        );
                     }
                     println!("    Finished lint: {} warning(s).", warnings.len());
                 }
                 Ok(())
             }
-            Err(diag) => Err(diag.render(&source)),
+            Err(diag) => Err(crate::render_diagnostic(&diag, &source, &entry_path)),
         }
     }
 
@@ -184,6 +187,8 @@ impl CliHandler {
 
         println!("    Running {} test(s)", test_files.len());
         let temp_bin = project_dir.join("build").join("__nexa_test_bin");
+        let (manifest, _) = Manifest::load_from_dir(&project_dir)?;
+        let ctx = Self::import_context(&project_dir, &manifest);
 
         let mut passed = 0;
         let mut failed = 0;
@@ -192,10 +197,10 @@ impl CliHandler {
             let test_name = test_path.file_name().unwrap().to_string_lossy();
             let source = fs::read_to_string(&test_path).map_err(|e| e.to_string())?;
 
-            match crate::compile_to_binary(
-                test_path.to_str().unwrap(),
-                &source,
+            match crate::compile_file_to_binary(
+                &test_path,
                 temp_bin.to_str().unwrap(),
+                &ctx,
             ) {
                 Ok(_) => {
                     let output = Command::new(&temp_bin).output();
@@ -224,7 +229,7 @@ impl CliHandler {
                     println!(
                         "test {} ... COMPILATION FAILED:\n{}",
                         test_name,
-                        diag.render(&source)
+                        crate::render_diagnostic(&diag, &source, &test_path)
                     );
                     failed += 1;
                 }
@@ -311,6 +316,25 @@ impl CliHandler {
         lockfile.save(&lock_path)?;
         println!("     Updated nexa.lock");
         Ok(())
+    }
+
+    /// The import context for this project: package name -> entry file,
+    /// from nexa.toml `[dependencies]`. Resolution failures fall back to an
+    /// empty context (file imports still work; a package import then errors
+    /// with a hint to declare the package).
+    fn import_context(
+        project_dir: &Path,
+        manifest: &Manifest,
+    ) -> crate::imports::ImportContext {
+        match DependencyManager::resolve_all(manifest, project_dir) {
+            Ok(resolved) => crate::imports::ImportContext {
+                packages: resolved
+                    .iter()
+                    .map(|d| (d.name.clone(), d.entry.clone()))
+                    .collect(),
+            },
+            Err(_) => crate::imports::ImportContext::empty(),
+        }
     }
 
     fn find_project_root() -> Result<PathBuf, String> {

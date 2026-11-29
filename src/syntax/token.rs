@@ -13,6 +13,8 @@ pub enum TokenKind {
     Const,
 
     Action,
+    Import,
+    Struct,
     If,
     Else,
     While,
@@ -45,6 +47,8 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Semicolon,
+    Dot,
+    Colon,
 
     Newline,
     Eof,
