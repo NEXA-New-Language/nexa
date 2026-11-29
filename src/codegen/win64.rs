@@ -1,0 +1,3061 @@
+use crate::semantics::{AnalyzedProgram, SemanticAnalyzer};
+use crate::syntax::ast::*;
+use crate::types::Type;
+use std::collections::{HashMap, HashSet};
+
+/// Native Windows x86-64 backend. Programs are lowered directly to GNU as
+/// Intel-syntax assembly and linked with the MinGW C runtime into a PE32+
+/// executable; there is no interpreter or bytecode VM in the
+/// compilation/execution path.
+///
+/// The only difference from the Linux x86-64 backend is the calling
+/// convention: integer arguments in rcx/rdx/r8/r9 (four only), float
+/// arguments in xmm0-xmm3 (four only), a 32-byte caller-allocated shadow
+/// space below the return address, and xmm6-xmm9 callee-saved (so float
+/// registers need no spilling around calls, but must be saved/restored
+/// by any function that uses them).
+pub struct Win64CodeGen {
+    label_id: usize,
+    string_literals: Vec<(String, String)>,
+    float_literals: Vec<(String, u64)>,
+}
+
+impl Default for Win64CodeGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Win64CodeGen {
+    pub fn new() -> Self {
+        Self {
+            label_id: 0,
+            string_literals: Vec::new(),
+            float_literals: Vec::new(),
+        }
+    }
+
+    /// Compatibility wrapper for callers that only have an untyped AST.
+    pub fn generate(self, program: &Program) -> String {
+        let mut analyzer = SemanticAnalyzer::new("<codegen>");
+        let analyzed = analyzer
+            .analyze_program(program)
+            .expect("codegen requires a semantically valid program");
+        self.generate_analyzed(&analyzed)
+    }
+
+    pub fn generate_analyzed(mut self, analyzed: &AnalyzedProgram) -> String {
+        if analyzed
+            .program
+            .statements
+            .iter()
+            .any(|stmt| matches!(stmt, Stmt::UiApp { .. }))
+        {
+            panic!("NEXA UI is not yet supported on Windows");
+        }
+
+        let reg_alloc = RegAlloc::new(analyzed);
+        let mut ctx = GenCtx {
+            analyzed,
+            labels: &mut self.label_id,
+            strings: &mut self.string_literals,
+            floats: &mut self.float_literals,
+            frame_size: 0,
+            return_label: None,
+            reg_alloc: &reg_alloc,
+            current_int_regs: Vec::new(),
+            current_float_regs: Vec::new(),
+        };
+
+        let max_depth = max_expr_depth_program(&analyzed.program);
+        let max_stack_args = max_call_stack_args(&analyzed.program);
+        // Windows passes only four arguments in registers, so the fifth
+        // and later go on the stack; the frame also reserves the 32-byte
+        // (4-word) caller-allocated shadow space at [rsp], so every call
+        // from the function body has its home space ready.
+        let outgoing = max_stack_args.saturating_sub(4);
+        let words = analyzed.slot_types.len() + max_depth + outgoing + 4;
+        ctx.frame_size = (words * 8).div_ceil(16) * 16;
+
+        // Registers main's own slots use (actions set their own when
+        // generated, so restore main's before each of its statements).
+        let main_slots = ctx.slots_in_stmts(&analyzed.program.statements);
+        let (main_int_regs, main_float_regs) = ctx.regs_for_slots(&main_slots);
+        let mut functions_code = String::new();
+        let mut main_body = String::new();
+        let mut overload_seen: HashMap<String, usize> = HashMap::new();
+        for stmt in &analyzed.program.statements {
+            if let Stmt::Action {
+                name, params, body, ..
+            } = stmt
+            {
+                let count = analyzed.actions[&name.name].len();
+                let index = *overload_seen.entry(name.name.clone()).or_insert(0);
+                overload_seen.insert(name.name.clone(), index + 1);
+                ctx.gen_action(name, params, body, index, count, &mut functions_code);
+            } else {
+                ctx.current_int_regs = main_int_regs.clone();
+                ctx.current_float_regs = main_float_regs.clone();
+                ctx.gen_stmt(stmt, 0, &mut main_body);
+            }
+        }
+        // The release helpers are standalone functions; clear the
+        // current-function registers so no spill is emitted inside them.
+        ctx.current_int_regs = Vec::new();
+        ctx.current_float_regs = Vec::new();
+        ctx.emit_struct_release_helpers(&mut functions_code);
+
+        let main_saved = GenCtx::padded_callee_saved(&main_int_regs);
+        let mut main_code = String::new();
+        main_code.push_str(".globl main\nmain:\n");
+        // Push the callee-saved registers main uses before `push rbp`,
+        // then the float registers it uses (callee-saved on Windows).
+        for reg in &main_saved {
+            main_code.push_str(&format!("    push {}\n", reg));
+        }
+        let main_saved_float = GenCtx::push_float_regs(&main_float_regs, &mut main_code);
+        main_code.push_str("    push rbp\n    mov rbp, rsp\n");
+        main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
+        ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str(&main_body);
+        // Free the strings main owns (its top-level string locals).
+        let main_owned_slots = ctx.owned_slots_in_stmts(&analyzed.program.statements);
+        ctx.release_owned_slots(&main_owned_slots, &mut main_code);
+        main_code.push_str("    xor eax, eax\n    leave\n");
+        GenCtx::pop_float_regs(main_saved_float, &main_float_regs, &mut main_code);
+        GenCtx::pop_callee_saved(&main_saved, &mut main_code);
+        main_code.push_str("    ret\n");
+
+        let mut rodata = String::from(".section .rodata\n");
+        rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
+        rodata.push_str(".LC_fmt_float:\n    .asciz \"%.17g\\n\"\n");
+        rodata.push_str(".LC_bool_true:\n    .asciz \"true\"\n");
+        rodata.push_str(".LC_bool_false:\n    .asciz \"false\"\n");
+        rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
+        for (label, bits) in &self.float_literals {
+            rodata.push_str(&format!("{}:\n    .quad {}\n", label, bits));
+        }
+        // String literals live in writable .data: their headers carry a
+        // reference count (0 = immortal, never freed), and .rodata is
+        // read-only.
+        let mut data = String::from(".section .data\n");
+        for (label, content) in &self.string_literals {
+            // Strings carry a 24-byte header (len, cap, refcount) before
+            // the NUL-terminated data; the label still points at the data.
+            // A literal's refcount is 0: it is immortal, never freed and
+            // never appended to in place.
+            data.push_str("    .balign 8\n");
+            data.push_str(&format!(
+                "    .quad {}, {}, 0\n{}:\n",
+                content.len(),
+                content.len(),
+                label
+            ));
+            emit_bytes(&mut data, content.as_bytes());
+            data.push_str("    .byte 0\n");
+        }
+
+        format!(
+            ".intel_syntax noprefix\n{}\n{}\n.text\n{}{}{}\n",
+            rodata,
+            data,
+            runtime_asm(),
+            functions_code,
+            main_code
+        )
+    }
+}
+
+/// Register allocation: which stack slots live in a register instead of
+/// the frame. Integer/pointer values (Int, Bool, Struct, Array) use the
+/// callee-saved registers r12-r15; Float values use xmm6-xmm9 (xmm0 is
+/// the expression result, xmm1 the binary-operation scratch, and
+/// xmm0-xmm5 are the float argument registers, so a variable register
+/// must not overlap them). String
+/// slots stay on the stack (their address is taken by
+/// `__nexa_str_append`), and UI state slots stay in the global state
+/// array. Allocation is global, in slot-index order, so the first few
+/// variables of each class get a register and the rest spill to the stack.
+struct RegAlloc {
+    /// slot -> register name ("r12".."r15" or "xmm2".."xmm5").
+    map: HashMap<usize, &'static str>,
+}
+
+impl RegAlloc {
+    fn new(analyzed: &AnalyzedProgram) -> Self {
+        const INT_REGS: [&str; 4] = ["r12", "r13", "r14", "r15"];
+        const FLOAT_REGS: [&str; 4] = ["xmm6", "xmm7", "xmm8", "xmm9"];
+        let mut map = HashMap::new();
+        let mut int_i = 0;
+        let mut float_i = 0;
+        for (slot, ty) in analyzed.slot_types.iter().enumerate() {
+            if analyzed.state_slots.contains(&slot) {
+                continue;
+            }
+            match ty {
+                Type::String => {}
+                Type::Float => {
+                    if float_i < FLOAT_REGS.len() {
+                        map.insert(slot, FLOAT_REGS[float_i]);
+                        float_i += 1;
+                    }
+                }
+                _ => {
+                    if int_i < INT_REGS.len() {
+                        map.insert(slot, INT_REGS[int_i]);
+                        int_i += 1;
+                    }
+                }
+            }
+        }
+        RegAlloc { map }
+    }
+
+    fn reg(&self, slot: usize) -> Option<&'static str> {
+        self.map.get(&slot).copied()
+    }
+}
+
+struct GenCtx<'a> {
+    analyzed: &'a AnalyzedProgram,
+    labels: &'a mut usize,
+    strings: &'a mut Vec<(String, String)>,
+    floats: &'a mut Vec<(String, u64)>,
+    frame_size: usize,
+    /// Label of the epilogue of the function currently being generated
+    /// (an action or a UI handler). `return` jumps here; None at the top
+    /// level, where `return` is rejected by semantic analysis.
+    return_label: Option<String>,
+    /// Register allocation for this program (slot -> register).
+    reg_alloc: &'a RegAlloc,
+    /// Callee-saved integer registers this function uses, in push order
+    /// (the matching pops run in reverse). Set at function entry.
+    current_int_regs: Vec<&'static str>,
+    /// Float registers this function uses, as (slot, register) pairs.
+    /// They are spilled to their home slots around calls. Set at
+    /// function entry.
+    current_float_regs: Vec<(usize, &'static str)>,
+}
+
+impl<'a> GenCtx<'a> {
+    fn label(&mut self, prefix: &str) -> String {
+        *self.labels += 1;
+        format!(".L_{}_{}", prefix, self.labels)
+    }
+
+    fn offset(&self, slot: usize) -> usize {
+        (slot + 1) * 8
+    }
+
+    fn temp_offset(&self, depth: usize) -> usize {
+        (self.analyzed.slot_types.len() + depth + 1) * 8
+    }
+
+    fn binding(&self, span: Span) -> usize {
+        *self.analyzed.bindings.get(&span).expect("analyzed binding")
+    }
+
+    fn expr_type(&self, expr: &Expr) -> Type {
+        self.analyzed
+            .expr_types
+            .get(&expr.span())
+            .cloned()
+            .expect("analyzed expression type")
+    }
+
+    /// The native label for an overload. A name with a single overload
+    /// keeps the plain label (`__nexa_action_log`); with several overloads
+    /// each gets a numeric suffix (`__nexa_action_log_0`, `_1`, ...).
+    fn action_label(name: &str, overload_count: usize, overload: usize) -> String {
+        if overload_count <= 1 {
+            format!("__nexa_action_{}", name)
+        } else {
+            format!("__nexa_action_{}_{}", name, overload)
+        }
+    }
+
+    fn gen_action(
+        &mut self,
+        name: &Ident,
+        params: &[Ident],
+        body: &Block,
+        overload: usize,
+        overload_count: usize,
+        out: &mut String,
+    ) {
+        out.push_str(&format!(
+            "{}:\n",
+            Self::action_label(&name.name, overload_count, overload)
+        ));
+        // Registers this action's slots use (parameters included, so a
+        // parameter stored into a register is preserved for the caller).
+        let mut slots = self.slots_in_stmts(&body.statements);
+        for param in params {
+            slots.insert(self.binding(param.span));
+        }
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        // Windows passes only four integer arguments (rcx, rdx, r8, r9)
+        // and four float arguments (xmm0-xmm3); the rest go on the stack.
+        // xmm6-xmm9 are callee-saved on Windows, so the float registers
+        // this function uses are saved here (like the integer ones) and
+        // restored in the epilogue.
+        let saved = Self::push_callee_saved(&int_regs_used, out);
+        let saved_float = Self::push_float_regs(&float_regs_used, out);
+        let saved_total = saved.len() + saved_float;
+        out.push_str("    push rbp\n    mov rbp, rsp\n");
+        out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
+        self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
+        let int_regs = ["rcx", "rdx", "r8", "r9"];
+        let float_regs = ["xmm0", "xmm1", "xmm2", "xmm3"];
+        let sig = &self.analyzed.actions[&name.name][overload];
+        let mut int_i = 0;
+        let mut float_i = 0;
+        let mut stack_i = 0;
+        let mut owned_slots = Vec::new();
+        for (param, ty) in params.iter().zip(sig.params.iter()) {
+            let slot = self.binding(param.span);
+            if matches!(ty, Type::String | Type::Struct(_)) {
+                owned_slots.push(slot);
+            }
+            let off = self.offset(slot);
+            match ty {
+                Type::Float => {
+                    if float_i < 4 {
+                        let arg = float_regs[float_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    movsd {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!(
+                                "    movsd [rbp - {}], {}\n",
+                                off, arg
+                            ));
+                        }
+                        float_i += 1;
+                    } else {
+                        // Stack argument i lives at [rbp + 48 + 8*N + 8*i]:
+                        // 16 for the saved rbp and return address, 32 for
+                        // the caller's shadow space, and N 8-byte slots for
+                        // the callee-saved registers pushed before
+                        // `push rbp` (integer and float).
+                        let arg_off = 48 + saved_total * 8 + stack_i * 8;
+                        out.push_str(&format!("    mov rax, [rbp + {}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    movq {}, rax\n", reg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        }
+                        stack_i += 1;
+                    }
+                }
+                _ => {
+                    if int_i < 4 {
+                        let arg = int_regs[int_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], {}\n", off, arg));
+                        }
+                        int_i += 1;
+                    } else {
+                        let arg_off = 48 + saved_total * 8 + stack_i * 8;
+                        out.push_str(&format!("    mov rax, [rbp + {}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, rax\n", reg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        }
+                        stack_i += 1;
+                    }
+                }
+            }
+        }
+        let ret_label = format!("{}_ret", Self::action_label(&name.name, overload_count, overload));
+        self.return_label = Some(ret_label.clone());
+        for stmt in &body.statements {
+            self.gen_stmt(stmt, 0, out);
+        }
+        // The return label: a `return` jumps here with the value in rax
+        // (or xmm0 for Float). Preserve it across the release below, whose
+        // helper calls clobber rax. The value is saved above the 32-byte
+        // shadow space (push 8 + sub 40 = 48 bytes, so the stack stays
+        // aligned), where the release helpers' shadow-space use cannot
+        // overwrite it. A returned heap value borrowed from a slot was
+        // retained by the `return` statement, so the slot's release leaves
+        // the caller's reference alive. Falling off the end is unreachable
+        // for actions with a return type (semantic analysis requires every
+        // path to return), and void callers ignore rax.
+        out.push_str(&format!("{}:\n", ret_label));
+        out.push_str("    push rax\n    sub rsp, 40\n    movsd [rsp + 32], xmm0\n");
+        // Free the heap values this action owns: its string/struct
+        // parameters and its string/struct locals. The caller keeps its
+        // own references (a heap argument copied from a variable or a
+        // field was retained at the call site).
+        owned_slots.extend(self.owned_slots_in_stmts(&body.statements));
+        self.release_owned_slots(&owned_slots, out);
+        out.push_str("    movsd xmm0, [rsp + 32]\n    add rsp, 40\n    pop rax\n");
+        out.push_str("    leave\n");
+        Self::pop_float_regs(saved_float, &float_regs_used, out);
+        Self::pop_callee_saved(&saved, out);
+        out.push_str("    ret\n");
+        self.return_label = None;
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
+    }
+
+    // --------------------------------------------------------------
+    // NEXA UI 1.0 code generation (spec section 8).
+    // --------------------------------------------------------------
+
+    fn is_state_slot(&self, slot: usize) -> bool {
+        self.analyzed.state_slots.contains(&slot)
+    }
+
+    /// Store rax/xmm0 into a binding: a register-allocated slot takes
+    /// a register move, `state` variables live in the global
+    /// `__nexa_ui_state` array, ordinary locals live in the stack frame.
+    fn store_slot(&self, out: &mut String, ty: &Type, slot: usize) {
+        if let Some(reg) = self.slot_reg(slot) {
+            if *ty == Type::Float {
+                out.push_str(&format!("    movsd {}, xmm0\n", reg));
+            } else {
+                out.push_str(&format!("    mov {}, rax\n", reg));
+            }
+            return;
+        }
+        if self.is_state_slot(slot) {
+            if *ty == Type::Float {
+                out.push_str(&format!(
+                    "    movsd [rip + __nexa_ui_state + {}], xmm0\n",
+                    slot * 8
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    mov [rip + __nexa_ui_state + {}], rax\n",
+                    slot * 8
+                ));
+            }
+        } else {
+            store_rax(out, ty, self.offset(slot));
+        }
+    }
+
+    /// The release function for a heap value type (`__nexa_release` for a
+    /// string, `__nexa_release_<Name>` for a struct), or None for a value
+    /// type that needs no release.
+    fn release_label(ty: &Type) -> Option<String> {
+        match ty {
+            Type::String => Some("__nexa_release".to_string()),
+            Type::Struct(name) => Some(format!("__nexa_release_{}", name)),
+            _ => None,
+        }
+    }
+
+    /// Emit the release of the heap value whose pointer is in rcx. A
+    /// no-op for value types. The call may clobber the caller-saved xmm
+    /// registers, so this function's float registers are spilled around it.
+    fn emit_release_rcx(&self, ty: &Type, out: &mut String) {
+        if let Some(label) = Self::release_label(ty) {
+            self.spill_float_regs(out);
+            out.push_str(&format!("    call {}\n", label));
+            self.reload_float_regs(out);
+        }
+    }
+
+    /// After storing a heap value, retain it when the value was borrowed
+    /// from somewhere else (a variable or a field): the buffer now has two
+    /// owners. A fresh allocation (a concatenation, a struct literal) is
+    /// already owned, and a literal is immortal, so neither is retained.
+    /// `rax` still holds the pointer after `store_slot`.
+    fn retain_heap_copy(&self, value: &Expr, ty: &Type, out: &mut String) {
+        if matches!(ty, Type::String | Type::Struct(_)) && self.owned_heap_type(value).is_none()
+        {
+            self.spill_float_regs(out);
+            out.push_str("    mov rcx, rax\n    call __nexa_retain\n");
+            self.reload_float_regs(out);
+        }
+    }
+
+    /// Store the value in `rax` into a slot, releasing the heap value the
+    /// slot held (if any). A borrowed heap value is retained first, so
+    /// `s = s` and aliasing stay correct, and the release never frees the
+    /// value being stored. Frame slots are zero-initialized at function
+    /// entry, and the global state array starts zeroed, so the first store
+    /// releases a null pointer (a no-op).
+    fn store_replacing(&self, value: &Expr, ty: &Type, slot: usize, out: &mut String) {
+        if !matches!(ty, Type::String | Type::Struct(_)) {
+            self.store_slot(out, ty, slot);
+            return;
+        }
+        out.push_str("    push rax\n");
+        if self.owned_heap_type(value).is_none() {
+            self.spill_float_regs(out);
+            out.push_str("    mov rcx, [rsp]\n    call __nexa_retain\n");
+            self.reload_float_regs(out);
+        }
+        let loc = self.slot_location(slot);
+        out.push_str(&format!("    mov rcx, {}\n", loc));
+        self.emit_release_rcx(ty, out);
+        out.push_str("    pop rax\n");
+        self.store_slot(out, ty, slot);
+    }
+
+    /// Whether evaluating `expr` produces a fresh heap string the caller
+    /// owns (a concatenation). Literals are immortal, variables are
+    /// borrowed, and a wholly constant concatenation is folded to a
+    /// literal — only a real `+` on strings allocates.
+    fn expr_owns_string(&self, expr: &Expr) -> bool {
+        if const_eval(expr).is_some() {
+            return false;
+        }
+        matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
+            && self.expr_type(expr) == Type::String
+    }
+
+    /// The fresh heap value evaluating `expr` produces, if it is one the
+    /// caller owns: a string concatenation, or a struct literal (which
+    /// always allocates). Anything else is borrowed (a variable, a field)
+    /// or immortal (a literal).
+    fn owned_heap_type(&self, expr: &Expr) -> Option<Type> {
+        if self.expr_owns_string(expr) {
+            Some(Type::String)
+        } else if let Expr::StructLit { name, .. } = expr {
+            Some(Type::Struct(name.name.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// (field index, field type) for a field of a struct type.
+    fn field_info(&self, ty: &Type, field: &str) -> (usize, Type) {
+        match ty {
+            Type::Struct(name) => {
+                let def = &self.analyzed.structs[name];
+                def.fields
+                    .iter()
+                    .position(|(n, _)| n == field)
+                    .map(|i| (i, def.fields[i].1.clone()))
+                    .expect("the analyzer checked the field exists")
+            }
+            _ => panic!("field access on a non-struct type"),
+        }
+    }
+
+    /// Heap-typed frame slots declared in these statements (strings and
+    /// structs, including nested blocks). UI state slots are excluded:
+    /// they persist across handlers and are released only when reassigned,
+    /// never at exit.
+    fn owned_slots_in_stmts(&self, stmts: &[Stmt]) -> Vec<usize> {
+        let mut slots = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, .. } | Stmt::Var { name, .. } | Stmt::Const { name, .. } => {
+                    let slot = self.binding(name.span);
+                    if matches!(
+                        self.analyzed.slot_types.get(slot),
+                        Some(Type::String) | Some(Type::Struct(_))
+                    ) && !self.is_state_slot(slot)
+                    {
+                        slots.push(slot);
+                    }
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    slots.extend(self.owned_slots_in_stmts(&then_branch.statements));
+                    if let Some(eb) = else_branch {
+                        slots.extend(self.owned_slots_in_stmts(&eb.statements));
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                    slots.extend(self.owned_slots_in_stmts(&body.statements));
+                }
+                _ => {}
+            }
+        }
+        slots
+    }
+
+    /// Release every heap value in `slots` (function exit). Each slot holds
+    /// a pointer the function owns; the release function depends on the
+    /// slot's type.
+    fn release_owned_slots(&self, slots: &[usize], out: &mut String) {
+        for slot in slots {
+            let loc = self.slot_location(*slot);
+            let ty = self.analyzed.slot_types.get(*slot).cloned();
+            if let Some(ty) = ty {
+                out.push_str(&format!("    mov rcx, {}\n", loc));
+                self.emit_release_rcx(&ty, out);
+            }
+        }
+    }
+
+    /// Emit one release helper per struct type. `__nexa_release_<Name>`
+    /// decrements the refcount at [ptr - 8] and, when it reaches 0,
+    /// releases each string/struct field and frees the block. A struct
+    /// value is a pointer to its first field, so field `i` is at
+    /// [ptr + 8*i] and the block starts at [ptr - 8].
+    fn emit_struct_release_helpers(&self, out: &mut String) {
+        let mut names: Vec<&String> = self.analyzed.structs.keys().collect();
+        names.sort();
+        for name in names {
+            let def = &self.analyzed.structs[name];
+            out.push_str(&format!(
+                ".globl __nexa_release_{}\n__nexa_release_{}:\n",
+                name, name
+            ));
+            out.push_str("    test rcx, rcx\n");
+            out.push_str(&format!("    jz .Lrel_{}_done\n", name));
+            out.push_str("    cmp qword ptr [rcx - 8], 0\n");
+            out.push_str(&format!("    je .Lrel_{}_done\n", name));
+            out.push_str("    dec qword ptr [rcx - 8]\n");
+            out.push_str(&format!("    jnz .Lrel_{}_done\n", name));
+            // Save the struct pointer, then reserve the 32-byte shadow
+            // space the field-release and free calls need (the push
+            // leaves rsp aligned, and 32 is a multiple of 16).
+            out.push_str("    push rbx\n    mov rbx, rcx\n    sub rsp, 32\n");
+            for (i, (_, field_ty)) in def.fields.iter().enumerate() {
+                if let Some(label) = Self::release_label(field_ty) {
+                    out.push_str(&format!(
+                        "    mov rcx, [rbx + {}]\n    call {}\n",
+                        8 * i,
+                        label
+                    ));
+                }
+            }
+            out.push_str("    lea rcx, [rbx - 8]\n    call free\n    add rsp, 32\n    pop rbx\n");
+            out.push_str(&format!(".Lrel_{}_done:\n    ret\n", name));
+        }
+    }
+
+    /// Zero the stack frame, so a first store into a string slot releases
+    /// a null pointer instead of garbage. Uses r10/r11/rax only: the
+    /// argument registers (rcx, rdx, r8, r9, xmm0..xmm3) still hold the caller's
+    /// arguments. Must run before any parameter is stored.
+    fn emit_zero_frame(&mut self, out: &mut String) {
+        let loop_lbl = self.label("zero_frame");
+        let done_lbl = self.label("zero_frame_done");
+        out.push_str("    xor eax, eax\n    lea r10, [rsp]\n    lea r11, [rbp]\n");
+        out.push_str(&format!("{}:\n    cmp r10, r11\n    jae {}\n", loop_lbl, done_lbl));
+        out.push_str("    mov [r10], rax\n    add r10, 8\n");
+        out.push_str(&format!("    jmp {}\n{}:\n", loop_lbl, done_lbl));
+    }
+
+    /// Emit a compile-time constant value (used by constant folding).
+    fn emit_const(&mut self, value: &ConstVal, out: &mut String) {
+        match value {
+            ConstVal::Int(v) => out.push_str(&format!("    mov rax, {}\n", v)),
+            ConstVal::Bool(v) => {
+                out.push_str(&format!("    mov rax, {}\n", if *v { 1 } else { 0 }))
+            }
+            ConstVal::Float(v) => {
+                let label = self.label("float");
+                self.floats.push((label.clone(), v.to_bits()));
+                out.push_str(&format!("    movsd xmm0, [rip + {}]\n", label));
+            }
+            ConstVal::Str(v) => {
+                let label = self.label("str");
+                self.strings.push((label.clone(), v.clone()));
+                out.push_str(&format!("    lea rax, [rip + {}]\n", label));
+            }
+        }
+    }
+
+    /// Memory operand for a binding: a stack slot, or the global state
+    /// array for a `state` variable.
+    /// The register a slot lives in, if it was allocated one.
+    fn slot_reg(&self, slot: usize) -> Option<&'static str> {
+        self.reg_alloc.reg(slot)
+    }
+
+    /// The operand for a slot: its register when allocated, else its
+    /// memory location (the frame, or the global state array for UI
+    /// state). Callers that need a `qword ptr` prefix must check
+    /// `slot_reg` first: a register operand takes no size prefix.
+    fn slot_location(&self, slot: usize) -> String {
+        if let Some(reg) = self.slot_reg(slot) {
+            return reg.to_string();
+        }
+        if self.is_state_slot(slot) {
+            format!("[rip + __nexa_ui_state + {}]", slot * 8)
+        } else {
+            format!("[rbp - {}]", self.offset(slot))
+        }
+    }
+
+    /// The size prefix for a memory operand (`qword ptr `), or the empty
+    /// string for a register operand (which takes no size prefix).
+    fn size_prefix(&self, slot: usize) -> &'static str {
+        if self.slot_reg(slot).is_some() {
+            ""
+        } else {
+            "qword ptr "
+        }
+    }
+
+    /// All binding slots referenced by these statements (declarations,
+    /// assignments, and every variable read in an expression), including
+    /// nested blocks. Nested actions and UI apps are separate functions
+    /// and are NOT descended into.
+    fn slots_in_stmts(&self, stmts: &[Stmt]) -> HashSet<usize> {
+        let mut slots = HashSet::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, value, .. }
+                | Stmt::Var { name, value, .. }
+                | Stmt::Const { name, value, .. } => {
+                    slots.insert(self.binding(name.span));
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    self.slots_in_expr(target, &mut slots);
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Expr(expr) | Stmt::Return { value: Some(expr), .. } => {
+                    self.slots_in_expr(expr, &mut slots);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&then_branch.statements));
+                    if let Some(eb) = else_branch {
+                        slots.extend(self.slots_in_stmts(&eb.statements));
+                    }
+                }
+                Stmt::While { condition, body, .. } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    self.slots_in_expr(count, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Action { .. } | Stmt::UiApp { .. } => {}
+                Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::Return { value: None, .. } => {}
+            }
+        }
+        slots
+    }
+
+    /// Collect the binding slots read by an expression, recursively.
+    fn slots_in_expr(&self, expr: &Expr, out: &mut HashSet<usize>) {
+        match expr {
+            Expr::Variable { name } => {
+                out.insert(self.binding(name.span));
+            }
+            Expr::Literal { .. } => {}
+            Expr::Unary { expr, .. } => self.slots_in_expr(expr, out),
+            Expr::Binary { left, right, .. } => {
+                self.slots_in_expr(left, out);
+                self.slots_in_expr(right, out);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.slots_in_expr(arg, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, value) in fields {
+                    self.slots_in_expr(value, out);
+                }
+            }
+            Expr::Field { base, .. } => self.slots_in_expr(base, out),
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.slots_in_expr(element, out);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                self.slots_in_expr(base, out);
+                self.slots_in_expr(index, out);
+            }
+        }
+    }
+
+    /// The registers a set of slots is allocated to, split into the
+    /// callee-saved integer registers (to save/restore in the prologue
+    /// and epilogue) and the float registers (to spill around calls).
+    /// Both lists are in a deterministic order.
+    fn regs_for_slots(
+        &self,
+        slots: &HashSet<usize>,
+    ) -> (Vec<&'static str>, Vec<(usize, &'static str)>) {
+        let mut int_regs: Vec<&'static str> = Vec::new();
+        let mut float_regs: Vec<(usize, &'static str)> = Vec::new();
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if self.analyzed.slot_types.get(*slot) == Some(&Type::Float) {
+                    float_regs.push((*slot, reg));
+                } else {
+                    int_regs.push(reg);
+                }
+            }
+        }
+        int_regs.sort();
+        int_regs.dedup();
+        float_regs.sort_by_key(|(_, reg)| *reg);
+        float_regs.dedup_by_key(|(_, reg)| *reg);
+        (int_regs, float_regs)
+    }
+
+    /// The callee-saved register push list for a function: its used
+    /// registers, padded to an even count with r10 so the stack stays
+    /// 16-byte aligned.
+    fn padded_callee_saved(int_regs: &[&'static str]) -> Vec<&'static str> {
+        let mut regs: Vec<&'static str> = int_regs.to_vec();
+        if regs.len() % 2 == 1 {
+            regs.push("r10");
+        }
+        regs
+    }
+
+    /// Push the callee-saved registers this function uses, BEFORE `push
+    /// rbp`, so the frame layout is unchanged. Returns the push list,
+    /// for the matching pops after `leave`.
+    fn push_callee_saved(int_regs: &[&'static str], out: &mut String) -> Vec<&'static str> {
+        let regs = Self::padded_callee_saved(int_regs);
+        for reg in &regs {
+            out.push_str(&format!("    push {}\n", reg));
+        }
+        regs
+    }
+
+    /// Pop the registers pushed by `push_callee_saved`, in reverse order
+    /// (after `leave`, before `ret`).
+    fn pop_callee_saved(regs: &[&'static str], out: &mut String) {
+        for reg in regs.iter().rev() {
+            out.push_str(&format!("    pop {}\n", reg));
+        }
+    }
+
+    /// Push the float registers this function uses, BEFORE `push rbp`
+    /// (like the integer callee-saved registers). xmm6-xmm9 are
+    /// callee-saved on Windows, so a function that uses them must save
+    /// them here and restore them in the epilogue. There is no `push`
+    /// for an xmm register: each one costs a `sub rsp, 8` plus a store.
+    /// The list is padded to an even count (with a bare `sub rsp, 8`)
+    /// so the stack stays 16-byte aligned. Returns the number of 8-byte
+    /// slots pushed, including the padding slot if one was added.
+    fn push_float_regs(float_regs: &[(usize, &'static str)], out: &mut String) -> usize {
+        let mut count = 0;
+        for (_, reg) in float_regs {
+            out.push_str(&format!("    sub rsp, 8\n    movsd [rsp], {}\n", reg));
+            count += 1;
+        }
+        if count % 2 == 1 {
+            out.push_str("    sub rsp, 8\n");
+            count += 1;
+        }
+        count
+    }
+
+    /// Pop the float registers pushed by `push_float_regs`, in reverse
+    /// order (after `leave`, before the integer pops). `count` is the
+    /// value `push_float_regs` returned, including any padding slot.
+    fn pop_float_regs(count: usize, float_regs: &[(usize, &'static str)], out: &mut String) {
+        // The padding slot, if one was added, is on top of the stack.
+        if float_regs.len() % 2 == 1 {
+            out.push_str("    add rsp, 8\n");
+        }
+        for (_, reg) in float_regs.iter().rev() {
+            out.push_str(&format!("    movsd {}, [rsp]\n    add rsp, 8\n", reg));
+        }
+        debug_assert_eq!(count, float_regs.len() + float_regs.len() % 2);
+    }
+
+    /// Zero the registers holding this function's heap values
+    /// (Struct/Array), so the first store's release is a null no-op.
+    /// Called at function entry, after the frame is set up.
+    fn zero_heap_regs(&self, slots: &HashSet<usize>, out: &mut String) {
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if matches!(
+                    self.analyzed.slot_types.get(*slot),
+                    Some(Type::Struct(_)) | Some(Type::Array(_))
+                ) {
+                    out.push_str(&format!("    xor {}, {}\n", reg, reg));
+                }
+            }
+        }
+    }
+
+    /// On Linux the float registers are caller-saved, so they are
+    /// spilled to their home slots around calls. On Windows xmm6-xmm9 are
+    /// callee-saved: a function saves the ones it uses in its prologue
+    /// (`push_float_regs`) and restores them in its epilogue, so the
+    /// callee preserves them and no spilling around calls is needed.
+    fn spill_float_regs(&self, _out: &mut String) {}
+
+    /// Reload this function's float registers from their home slots.
+    /// A no-op on Windows; see `spill_float_regs`.
+    fn reload_float_regs(&self, _out: &mut String) {}
+
+    /// Peephole: `x = x +/- <expr>` on an integer or float variable updates
+    /// the variable in place instead of loading, computing and storing it.
+    /// For strings, `s = s + e` appends in place when the buffer is
+    /// uniquely owned (see `__nexa_str_append`).
+    /// Returns true when the assignment was emitted (or is a no-op).
+    /// Bounds-checked element store for `a[i] = v`. The base, index and
+    /// value are evaluated into temps first, then the same bounds check as
+    /// the element load runs before the store. The value goes through `rcx`
+    /// (or `xmm0` for floats) so `rax` keeps the index for the address.
+    fn gen_index_assign(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        value: &Expr,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let base_ty = self.gen_expr(base, depth, out);
+        let base_temp = self.temp_offset(depth);
+        store_temp(out, &base_ty, base_temp);
+        let _index_ty = self.gen_expr(index, depth + 1, out);
+        let index_temp = self.temp_offset(depth + 1);
+        store_temp(out, &Type::Int, index_temp);
+        let value_ty = self.gen_expr(value, depth + 2, out);
+        let value_temp = self.temp_offset(depth + 2);
+        store_temp(out, &value_ty, value_temp);
+        let bounds = self.label("bounds");
+        let done = self.label("index_ok");
+        out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+        out.push_str("    test rax, rax\n");
+        out.push_str(&format!("    js {}\n", bounds));
+        out.push_str(&format!("    mov rbx, [rbp - {}]\n", base_temp));
+        out.push_str("    cmp rax, [rbx - 24]\n");
+        out.push_str(&format!("    jae {}\n", bounds));
+        if value_ty == Type::Float {
+            out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", value_temp));
+            out.push_str("    movsd [rbx + rax * 8], xmm0\n");
+        } else {
+            out.push_str(&format!("    mov rcx, [rbp - {}]\n", value_temp));
+            out.push_str("    mov [rbx + rax * 8], rcx\n");
+        }
+        out.push_str(&format!("    jmp {}\n", done));
+        out.push_str(&format!("{}:\n", bounds));
+        out.push_str(
+            "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
+        );
+        out.push_str(&format!("{}:\n", done));
+    }
+
+    fn try_gen_self_assign(&mut self, slot: usize, value: &Expr, out: &mut String) -> bool {
+        let slot_ty = self.analyzed.slot_types.get(slot);
+        if slot_ty != Some(&Type::Int)
+            && slot_ty != Some(&Type::Float)
+            && slot_ty != Some(&Type::String)
+        {
+            return false;
+        }
+        let is_float = slot_ty == Some(&Type::Float);
+        let Expr::Binary { left, op, right, .. } = value else {
+            return false;
+        };
+        if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            return false;
+        }
+        let is_add = *op == BinaryOp::Add;
+        let is_self = |e: &Expr, slot: usize, this: &GenCtx| -> bool {
+            matches!(e, Expr::Variable { name } if this.binding(name.span) == slot)
+        };
+        // `x = x +/- e` or (for Add) `x = e + x`.
+        let other = if is_self(left, slot, self) {
+            right
+        } else if is_add && is_self(right, slot, self) {
+            left
+        } else {
+            return false;
+        };
+        let loc = self.slot_location(slot);
+        if slot_ty == Some(&Type::String) {
+            // Only `s = s + e` appends in place; `s = e + s` is a fresh
+            // string. The helper appends in place when the buffer is
+            // uniquely owned and falls back to a fresh string otherwise.
+            if !is_add || !is_self(left, slot, self) {
+                return false;
+            }
+            self.gen_expr(other, 0, out);
+            self.spill_float_regs(out);
+            out.push_str(&format!(
+                "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
+            ));
+            self.reload_float_regs(out);
+            return true;
+        }
+        if is_float {
+            return self.try_gen_float_self_assign(slot, &loc, is_add, other, out);
+        }
+        match const_eval(other) {
+            Some(ConstVal::Int(c)) => {
+                // `x = x + 0` is a no-op; anything else is one instruction.
+                if c != 0 {
+                    let instr = if is_add { "add" } else { "sub" };
+                    out.push_str(&format!(
+                        "    {} {}{}, {}\n    jo __nexa_int_overflow\n",
+                        instr,
+                        self.size_prefix(slot),
+                        loc,
+                        c
+                    ));
+                }
+                true
+            }
+            _ => {
+                self.gen_expr(other, 0, out);
+                let instr = if is_add { "add" } else { "sub" };
+                out.push_str(&format!(
+                    "    {} {}{}, rax\n    jo __nexa_int_overflow\n",
+                    instr,
+                    self.size_prefix(slot),
+                    loc
+                ));
+                true
+            }
+        }
+    }
+
+    /// Field assignment: `p.x = v`. The base is evaluated into a temp at
+    /// depth (so it survives the value), the value is evaluated at
+    /// depth + 1, a borrowed heap value is retained first, the field's old
+    /// heap value is released, and the new value is stored. The base
+    /// variable need not be mutable: the struct is a heap object, so the
+    /// assignment mutates the object, not the binding.
+    fn gen_field_assign(&mut self, target: &Expr, value: &Expr, depth: usize, out: &mut String) {
+        let Expr::Field { base, field, .. } = target else {
+            unreachable!("gen_field_assign is only called on a Field target")
+        };
+        let base_ty = self.gen_expr(base, depth, out);
+        let (field_index, field_ty) = self.field_info(&base_ty, &field.name);
+        let off = 8 * field_index;
+        // The base pointer goes in a temp at depth; the value is evaluated
+        // at depth + 1 so its temps do not collide with it.
+        let temp = self.temp_offset(depth);
+        out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+        let value_ty = self.gen_expr(value, depth + 1, out);
+        debug_assert_eq!(value_ty, field_ty);
+        if matches!(value_ty, Type::String | Type::Struct(_))
+            && self.owned_heap_type(value).is_none()
+        {
+            self.spill_float_regs(out);
+            out.push_str(
+                "    push rax\n    mov rcx, rax\n    call __nexa_retain\n    pop rax\n",
+            );
+            self.reload_float_regs(out);
+        }
+        out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
+        if matches!(field_ty, Type::String | Type::Struct(_)) {
+            // Save the new value (in rax) across the release of the old
+            // field value. It is stored above the 32-byte shadow space
+            // (sub 40 keeps the stack aligned), so the release helper's
+            // shadow-space use cannot overwrite it.
+            out.push_str("    sub rsp, 40\n    mov [rsp + 32], rax\n");
+            out.push_str(&format!("    mov rcx, [rbx + {}]\n", off));
+            self.emit_release_rcx(&field_ty, out);
+            out.push_str("    mov rax, [rsp + 32]\n    add rsp, 40\n");
+        }
+        if field_ty == Type::Float {
+            out.push_str(&format!("    movsd [rbx + {}], xmm0\n", off));
+        } else {
+            out.push_str(&format!("    mov [rbx + {}], rax\n", off));
+        }
+    }
+
+    /// Float half of the self-assign peephole: `x = x +/- e` becomes a
+    /// load, one `addsd`/`subsd`, and a store. Unlike the integer case,
+    /// `x + 0.0` is never skipped: it flips the sign of `-0.0`. When the
+    /// variable lives in a register, the operation runs on the register
+    /// directly (one instruction, no load/store).
+    fn try_gen_float_self_assign(
+        &mut self,
+        slot: usize,
+        loc: &str,
+        is_add: bool,
+        other: &Expr,
+        out: &mut String,
+    ) -> bool {
+        let instr = if is_add { "addsd" } else { "subsd" };
+        if let Some(reg) = self.slot_reg(slot) {
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!("    {} {}, [rip + {}]\n", instr, reg, label));
+                    true
+                }
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    out.push_str(&format!("    {} {}, xmm0\n", instr, reg));
+                    true
+                }
+            }
+        } else {
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!(
+                        "    movsd xmm0, {loc}\n    {instr} xmm0, [rip + {label}]\n    movsd {loc}, xmm0\n"
+                    ));
+                    true
+                }
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    if is_add {
+                        out.push_str(&format!(
+                            "    {instr} xmm0, {loc}\n    movsd {loc}, xmm0\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    movsd xmm1, xmm0\n    movsd xmm0, {loc}\n    subsd xmm0, xmm1\n    movsd {loc}, xmm0\n"
+                        ));
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Emit `rax = rax / c` or `rax = rax % c` for a constant divisor `c`
+    /// (c != 0) without `idiv`: powers of two become shifts, other
+    /// constants become a multiply by a magic number. Division by -1 traps
+    /// on `i64::MIN` and division by `i64::MIN` folds to a comparison,
+    /// exactly like the `__nexa_div` runtime helper. For modulo, the
+    /// quotient is computed first and `r = n - (n / c) * c` follows.
+    fn gen_const_divmod(&mut self, op: BinaryOp, c: i64, out: &mut String) {
+        if c == 1 {
+            if op == BinaryOp::Mod {
+                out.push_str("    xor eax, eax\n");
+            }
+            return;
+        }
+        if c == -1 {
+            if op == BinaryOp::Mod {
+                out.push_str("    xor eax, eax\n");
+                return;
+            }
+            let trap = self.label("div_overflow");
+            let done = self.label("div_done");
+            out.push_str("    mov rcx, 0x8000000000000000\n");
+            out.push_str("    cmp rax, rcx\n");
+            out.push_str(&format!("    je {trap}\n"));
+            out.push_str("    neg rax\n");
+            out.push_str(&format!("    jmp {done}\n"));
+            out.push_str(&format!("{trap}:\n"));
+            out.push_str(
+                "    lea rcx, [rip + .Lerr_div_overflow]\n    mov rdx, 26\n    call __nexa_runtime_error\n",
+            );
+            out.push_str(&format!("{done}:\n"));
+            return;
+        }
+        if c == i64::MIN {
+            // n / MIN is 1 only for n == MIN, else 0; n % MIN is 0 only
+            // for n == MIN, else n.
+            if op == BinaryOp::Div {
+                out.push_str("    mov rcx, 0x8000000000000000\n");
+                out.push_str("    cmp rax, rcx\n");
+                out.push_str("    sete al\n    movzx rax, al\n");
+            } else {
+                out.push_str("    mov rcx, 0x8000000000000000\n");
+                out.push_str("    xor edx, edx\n");
+                out.push_str("    cmp rax, rcx\n");
+                out.push_str("    cmove rax, rdx\n");
+            }
+            return;
+        }
+        let is_mod = op == BinaryOp::Mod;
+        // For modulo, keep the dividend around: r = n - (n / c) * c.
+        if is_mod {
+            out.push_str("    push rax\n");
+        }
+        let ac = c.unsigned_abs();
+        if ac.is_power_of_two() {
+            let k = ac.trailing_zeros();
+            out.push_str("    mov rcx, rax\n");
+            out.push_str("    sar rcx, 63\n");
+            out.push_str(&format!("    mov rdx, 0x{:x}\n", ac - 1));
+            out.push_str("    and rcx, rdx\n");
+            out.push_str("    add rax, rcx\n");
+            out.push_str(&format!("    sar rax, {k}\n"));
+            if c < 0 {
+                out.push_str("    neg rax\n");
+            }
+        } else {
+            let (magic, shift) = unsigned_div_magic(ac);
+            out.push_str("    mov rcx, rax\n");
+            out.push_str("    mov rdx, rax\n");
+            out.push_str("    sar rdx, 63\n");
+            out.push_str("    xor rax, rdx\n");
+            out.push_str("    sub rax, rdx\n");
+            out.push_str(&format!("    mov rbx, 0x{magic:x}\n"));
+            out.push_str("    mul rbx\n");
+            out.push_str(&format!("    shr rdx, {shift}\n"));
+            let done = self.label("div_done");
+            out.push_str("    test rcx, rcx\n");
+            out.push_str(&format!("    jns {done}\n"));
+            out.push_str("    neg rdx\n");
+            out.push_str(&format!("{done}:\n"));
+            out.push_str("    mov rax, rdx\n");
+            if c < 0 {
+                out.push_str("    neg rax\n");
+            }
+        }
+        if is_mod {
+            out.push_str(&format!("    mov rdx, 0x{:x}\n", c as u64));
+            out.push_str("    imul rax, rdx\n");
+            out.push_str("    pop rcx\n");
+            out.push_str("    sub rcx, rax\n");
+            out.push_str("    mov rax, rcx\n");
+        }
+    }
+
+    /// Emit `cmp` for an integer/boolean comparison in its cheapest form
+    /// (memory vs. immediate when one side is a variable and the other a
+    /// constant) and return the effective operator after any operand flip.
+    fn gen_int_cmp(
+        &mut self,
+        left: &Expr,
+        op: BinaryOp,
+        right: &Expr,
+        depth: usize,
+        out: &mut String,
+    ) -> BinaryOp {
+        if let Expr::Variable { name } = left {
+            if let Some(ConstVal::Int(c)) = const_eval(right) {
+                let slot = self.binding(name.span);
+                let loc = self.slot_location(slot);
+                out.push_str(&format!(
+                    "    cmp {}{}, {}\n",
+                    self.size_prefix(slot),
+                    loc,
+                    c
+                ));
+                return op;
+            }
+        }
+        if let Expr::Variable { name } = right {
+            if let Some(ConstVal::Int(c)) = const_eval(left) {
+                let slot = self.binding(name.span);
+                let loc = self.slot_location(slot);
+                out.push_str(&format!(
+                    "    cmp {}{}, {}\n",
+                    self.size_prefix(slot),
+                    loc,
+                    c
+                ));
+                return flip_cmp_op(op);
+            }
+        }
+        if let Expr::Variable { name } = left {
+            let slot = self.binding(name.span);
+            let loc = self.slot_location(slot);
+            self.gen_expr(right, depth, out);
+            out.push_str("    mov rbx, rax\n");
+            out.push_str(&format!(
+                "    cmp {}{}, rbx\n",
+                self.size_prefix(slot),
+                loc
+            ));
+            return op;
+        }
+        if let Expr::Variable { name } = right {
+            let slot = self.binding(name.span);
+            let loc = self.slot_location(slot);
+            self.gen_expr(left, depth, out);
+            out.push_str(&format!(
+                "    cmp rax, {}{}\n",
+                self.size_prefix(slot),
+                loc
+            ));
+            return op;
+        }
+        let left_ty = self.gen_expr(left, depth, out);
+        let temp = self.temp_offset(depth);
+        store_temp(out, &left_ty, temp);
+        self.gen_expr(right, depth + 1, out);
+        out.push_str("    mov rbx, rax\n");
+        out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
+        out.push_str("    cmp rax, rbx\n");
+        op
+    }
+
+    /// Emit a conditional jump to `label` when `expr` evaluates to
+    /// `jump_when`. Integer comparisons jump directly off the flags
+    /// instead of materializing a 0/1 in rax first.
+    fn gen_branch(
+        &mut self,
+        expr: &Expr,
+        label: &str,
+        jump_when: bool,
+        depth: usize,
+        out: &mut String,
+    ) {
+        if let Some(ConstVal::Bool(b)) = const_eval(expr) {
+            if b == jump_when {
+                out.push_str(&format!("    jmp {}\n", label));
+            }
+            return;
+        }
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+                ..
+            } => {
+                self.gen_branch(inner, label, !jump_when, depth, out);
+            }
+            Expr::Binary { left, op, right, .. }
+                if matches!(
+                    op,
+                    BinaryOp::Equal
+                        | BinaryOp::NotEqual
+                        | BinaryOp::Less
+                        | BinaryOp::LessEq
+                        | BinaryOp::Greater
+                        | BinaryOp::GreaterEq
+                ) && (self.expr_type(left) == Type::Int
+                    || self.expr_type(left) == Type::Bool) =>
+            {
+                let eff = self.gen_int_cmp(left, *op, right, depth, out);
+                let jmp = match (eff, jump_when) {
+                    (BinaryOp::Equal, true) => "je",
+                    (BinaryOp::Equal, false) => "jne",
+                    (BinaryOp::NotEqual, true) => "jne",
+                    (BinaryOp::NotEqual, false) => "je",
+                    (BinaryOp::Less, true) => "jl",
+                    (BinaryOp::Less, false) => "jge",
+                    (BinaryOp::LessEq, true) => "jle",
+                    (BinaryOp::LessEq, false) => "jg",
+                    (BinaryOp::Greater, true) => "jg",
+                    (BinaryOp::Greater, false) => "jle",
+                    (BinaryOp::GreaterEq, true) => "jge",
+                    (BinaryOp::GreaterEq, false) => "jl",
+                    _ => unreachable!(),
+                };
+                out.push_str(&format!("    {} {}\n", jmp, label));
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } => {
+                if jump_when {
+                    let next = self.label("and_next");
+                    self.gen_branch(left, &next, false, depth, out);
+                    self.gen_branch(right, label, true, depth, out);
+                    out.push_str(&format!("{}:\n", next));
+                } else {
+                    self.gen_branch(left, label, false, depth, out);
+                    self.gen_branch(right, label, false, depth, out);
+                }
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+                ..
+            } => {
+                if jump_when {
+                    self.gen_branch(left, label, true, depth, out);
+                    self.gen_branch(right, label, true, depth, out);
+                } else {
+                    let next = self.label("or_next");
+                    self.gen_branch(left, &next, true, depth, out);
+                    self.gen_branch(right, label, false, depth, out);
+                    out.push_str(&format!("{}:\n", next));
+                }
+            }
+            _ => {
+                self.gen_expr(expr, depth, out);
+                out.push_str("    test rax, rax\n");
+                out.push_str(&format!(
+                    "    {} {}\n",
+                    if jump_when { "jnz" } else { "jz" },
+                    label
+                ));
+            }
+        }
+    }
+
+    fn intern_string(&mut self, value: &str) -> String {
+        let label = self.label("str");
+        self.strings.push((label.clone(), value.to_string()));
+        label
+    }
+
+
+
+    /// Evaluate an expression into the stack temp at `depth`.
+    fn eval_to_temp(&mut self, expr: &Expr, depth: usize, out: &mut String) -> Type {
+        let ty = self.gen_expr(expr, depth, out);
+        let temp = self.temp_offset(depth);
+        store_temp(out, &ty, temp);
+        ty
+    }
+
+
+
+
+
+    fn gen_stmt(&mut self, stmt: &Stmt, depth: usize, out: &mut String) {
+        match stmt {
+            Stmt::Import { .. } => {
+                // The module loader removes top-level imports, and the
+                // analyzer rejects any that survive; unreachable here.
+            }
+            Stmt::StructDecl { .. } => {
+                // Struct declarations are resolved by the analyzer; they
+                // emit no code (their release helpers are emitted once per
+                // program).
+            }
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
+                let ty = self.gen_expr(value, depth, out);
+                let slot = self.binding(name.span);
+                self.store_replacing(value, &ty, slot, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    Expr::Variable { name } => {
+                        let slot = self.binding(name.span);
+                        if !self.try_gen_self_assign(slot, value, out) {
+                            let ty = self.gen_expr(value, depth, out);
+                            self.store_replacing(value, &ty, slot, out);
+                        }
+                    }
+                    Expr::Field { .. } => {
+                        self.gen_field_assign(target, value, depth, out);
+                    }
+                    Expr::Index { base, index, .. } => {
+                        self.gen_index_assign(base, index, value, depth, out);
+                    }
+                    _ => unreachable!("the parser only builds Variable, Field or Index targets"),
+                }
+            }
+            Stmt::UiApp { .. } => {
+                // A UI application is rejected by generate_analyzed, not
+                // compiled as a statement inside a function body.
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                // A constant condition keeps only the taken branch.
+                if let Some(ConstVal::Bool(b)) = const_eval(condition) {
+                    let branch = if b {
+                        Some(then_branch)
+                    } else {
+                        else_branch.as_ref()
+                    };
+                    if let Some(block) = branch {
+                        for s in &block.statements {
+                            self.gen_stmt(s, depth, out);
+                        }
+                    }
+                    return;
+                }
+                let else_lbl = self.label("else");
+                let end_lbl = self.label("endif");
+                self.gen_branch(
+                    condition,
+                    if else_branch.is_some() {
+                        &else_lbl
+                    } else {
+                        &end_lbl
+                    },
+                    false,
+                    depth,
+                    out,
+                );
+                for s in &then_branch.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                if let Some(eb) = else_branch {
+                    out.push_str(&format!("    jmp {}\n{}:\n", end_lbl, else_lbl));
+                    for s in &eb.statements {
+                        self.gen_stmt(s, depth, out);
+                    }
+                }
+                out.push_str(&format!("{}:\n", end_lbl));
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                // `while false` never runs; anything else keeps looping.
+                if const_eval(condition) == Some(ConstVal::Bool(false)) {
+                    return;
+                }
+                let start = self.label("while_start");
+                let end = self.label("while_end");
+                out.push_str(&format!("{}:\n", start));
+                self.gen_branch(condition, &end, false, depth, out);
+                for s in &body.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                out.push_str(&format!("    jmp {}\n{}:\n", start, end));
+            }
+            Stmt::Repeat { count, body, span } => {
+                let start = self.label("repeat_start");
+                let end = self.label("repeat_end");
+                let slot = self.analyzed.repeat_counters[span];
+                let off = self.offset(slot);
+                self.gen_expr(count, depth, out);
+                out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                out.push_str(&format!("{}:\n", start));
+                out.push_str(&format!("    mov rax, [rbp - {}]\n", off));
+                out.push_str("    test rax, rax\n");
+                out.push_str(&format!("    jle {}\n", end));
+                for s in &body.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                out.push_str(&format!("    sub qword ptr [rbp - {}], 1\n", off));
+                out.push_str(&format!("    jmp {}\n{}:\n", start, end));
+            }
+            Stmt::Expr(expr) => {
+                let ty = self.gen_expr(expr, depth, out);
+                if let Some(owned_ty) = self.owned_heap_type(expr) {
+                    debug_assert_eq!(ty, owned_ty);
+                    out.push_str("    mov rcx, rax\n");
+                    self.emit_release_rcx(&owned_ty, out);
+                }
+            }
+            Stmt::Return { value, .. } => {
+                // The value is already in rax (or xmm0 for Float); jump to
+                // the enclosing function epilogue, which leaves it there.
+                if let Some(expr) = value {
+                    self.gen_expr(expr, depth, out);
+                    // A heap value borrowed from a slot (a variable or a
+                    // field) is released by the function's exit code, so
+                    // retain it here: the caller owns the returned
+                    // reference. A fresh heap value is transferred as-is.
+                    let ty = self.expr_type(expr);
+                    if matches!(ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(expr).is_none()
+                    {
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rcx, rax\n    call __nexa_retain\n");
+                        self.reload_float_regs(out);
+                    }
+                }
+                if let Some(label) = &self.return_label {
+                    out.push_str(&format!("    jmp {}\n", label));
+                }
+            }
+            Stmt::Action { .. } => {}
+        }
+    }
+
+    fn gen_expr(&mut self, expr: &Expr, depth: usize, out: &mut String) -> Type {
+        let result_ty = self.expr_type(expr);
+        // Constant folding: a wholly constant expression is evaluated at
+        // compile time, so no code is emitted for it at all.
+        if let Some(folded) = const_eval(expr) {
+            self.emit_const(&folded, out);
+            return result_ty;
+        }
+        match expr {
+            Expr::Literal { lit, .. } => match lit {
+                Literal::Int(v) => out.push_str(&format!("    mov rax, {}\n", v)),
+                Literal::Bool(v) => {
+                    out.push_str(&format!("    mov rax, {}\n", if *v { 1 } else { 0 }))
+                }
+                Literal::Str(s) => {
+                    let label = self.label("str");
+                    self.strings.push((label.clone(), s.clone()));
+                    out.push_str(&format!("    lea rax, [rip + {}]\n", label));
+                }
+                Literal::Float(v) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), v.to_bits()));
+                    out.push_str(&format!("    movsd xmm0, [rip + {}]\n", label));
+                }
+            },
+            Expr::Variable { name } => {
+                let slot = self.binding(name.span);
+                if self.is_state_slot(slot) {
+                    if result_ty == Type::Float {
+                        out.push_str(&format!(
+                            "    movsd xmm0, [rip + __nexa_ui_state + {}]\n",
+                            slot * 8
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    mov rax, [rip + __nexa_ui_state + {}]\n",
+                            slot * 8
+                        ));
+                    }
+                } else if let Some(reg) = self.slot_reg(slot) {
+                    if result_ty == Type::Float {
+                        out.push_str(&format!("    movsd xmm0, {}\n", reg));
+                    } else {
+                        out.push_str(&format!("    mov rax, {}\n", reg));
+                    }
+                } else {
+                    let off = self.offset(slot);
+                    load_rax(out, &result_ty, off);
+                }
+            }
+            Expr::Unary { op, expr, .. } => {
+                let ty = self.gen_expr(expr, depth, out);
+                match op {
+                    UnaryOp::Negate if ty == Type::Float => {
+                        out.push_str(
+                            "    movsd xmm1, [rip + .LC_sign_mask]\n    xorpd xmm0, xmm1\n",
+                        );
+                    }
+                    UnaryOp::Negate => {
+                        out.push_str("    neg rax\n    jo __nexa_int_overflow\n")
+                    }
+                    UnaryOp::Not => {
+                        out.push_str("    test rax, rax\n    sete al\n    movzx rax, al\n")
+                    }
+                }
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let short = self.label("logic_short");
+                    let end = self.label("logic_end");
+                    self.gen_expr(left, depth, out);
+                    out.push_str("    test rax, rax\n");
+                    out.push_str(&format!(
+                        "    {} {}\n",
+                        if *op == BinaryOp::And { "jz" } else { "jnz" },
+                        short
+                    ));
+                    self.gen_expr(right, depth, out);
+                    out.push_str(&format!(
+                        "    jmp {}\n{}:\n    mov rax, {}\n{}:\n",
+                        end,
+                        short,
+                        if *op == BinaryOp::And { 0 } else { 1 },
+                        end
+                    ));
+                    return Type::Bool;
+                }
+
+                // Integer/boolean comparisons use the peephole path:
+                // no operand is materialized when a cheaper `cmp` exists.
+                let left_ty_static = self.expr_type(left);
+                if (left_ty_static == Type::Int || left_ty_static == Type::Bool)
+                    && matches!(
+                        op,
+                        BinaryOp::Equal
+                            | BinaryOp::NotEqual
+                            | BinaryOp::Less
+                            | BinaryOp::LessEq
+                            | BinaryOp::Greater
+                            | BinaryOp::GreaterEq
+                    )
+                {
+                    let eff = self.gen_int_cmp(left, *op, right, depth, out);
+                    let set = match eff {
+                        BinaryOp::Equal => "sete",
+                        BinaryOp::NotEqual => "setne",
+                        BinaryOp::Less => "setl",
+                        BinaryOp::LessEq => "setle",
+                        BinaryOp::Greater => "setg",
+                        BinaryOp::GreaterEq => "setge",
+                        _ => unreachable!(),
+                    };
+                    out.push_str(&format!("    {} al\n    movzx rax, al\n", set));
+                    return result_ty;
+                }
+
+                // Division/modulo by a constant divisor: strength-reduce
+                // to a multiply/shift sequence instead of `idiv`. The
+                // divisor expression is pure when it folds to a constant,
+                // so it is never evaluated. A zero divisor keeps the
+                // generic path, which traps at runtime.
+                if left_ty_static == Type::Int
+                    && matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                {
+                    if let Some(ConstVal::Int(c)) = const_eval(right) {
+                        if c != 0 {
+                            self.gen_expr(left, depth, out);
+                            self.gen_const_divmod(*op, c, out);
+                            return result_ty;
+                        }
+                    }
+                }
+
+                let left_ty = self.gen_expr(left, depth, out);
+                let temp = self.temp_offset(depth);
+                store_temp(out, &left_ty, temp);
+                self.gen_expr(right, depth + 1, out);
+                if left_ty == Type::Float {
+                    out.push_str("    movsd xmm1, xmm0\n");
+                    out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", temp));
+                } else {
+                    out.push_str("    mov rbx, rax\n");
+                    out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
+                }
+
+                if left_ty == Type::String {
+                    // Operands that are themselves concatenations are owned
+                    // temporaries: the comparison/concatenation has read
+                    // them, so they are released now. The left operand
+                    // still sits in its temp slot; the right one is in rbx
+                    // (callee-saved, preserved by the helper call). The
+                    // result in rax is saved across the releases.
+                    let left_owns = self.expr_owns_string(left);
+                    let right_owns = self.expr_owns_string(right);
+                    match op {
+                        BinaryOp::Add => {
+                            self.spill_float_regs(out);
+                            out.push_str(
+                                "    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_concat\n",
+                            );
+                            self.reload_float_regs(out);
+                        }
+                        BinaryOp::Equal | BinaryOp::NotEqual => {
+                            self.spill_float_regs(out);
+                            out.push_str(
+                                "    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_str_eq\n",
+                            );
+                            self.reload_float_regs(out);
+                        }
+                        _ => unreachable!("string ordering rejected by semantics"),
+                    }
+                    if left_owns || right_owns {
+                        // Save the result above the shadow space; the
+                        // release helper tail-calls free, whose shadow
+                        // space would overwrite a pushed value.
+                        out.push_str("    sub rsp, 40\n    mov [rsp + 32], rax\n");
+                        self.spill_float_regs(out);
+                        if left_owns {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbp - {}]\n    call __nexa_release\n",
+                                temp
+                            ));
+                        }
+                        if right_owns {
+                            out.push_str("    mov rcx, rbx\n    call __nexa_release\n");
+                        }
+                        self.reload_float_regs(out);
+                        out.push_str("    mov rax, [rsp + 32]\n    add rsp, 40\n");
+                    }
+                    if *op == BinaryOp::NotEqual {
+                        out.push_str("    xor eax, 1\n");
+                    }
+                    return result_ty;
+                }
+
+                if left_ty == Type::Float {
+                    match op {
+                        BinaryOp::Add => out.push_str("    addsd xmm0, xmm1\n"),
+                        BinaryOp::Sub => out.push_str("    subsd xmm0, xmm1\n"),
+                        BinaryOp::Mul => out.push_str("    mulsd xmm0, xmm1\n"),
+                        BinaryOp::Div => out.push_str("    divsd xmm0, xmm1\n"),
+                        BinaryOp::Mod => {
+                            // fmod is provided by libm; keep the call ABI aligned.
+                            self.spill_float_regs(out);
+                            out.push_str("    call fmod\n");
+                            self.reload_float_regs(out);
+                        }
+                        _ => {
+                            let false_lbl = self.label("cmp_false");
+                            let end = self.label("cmp_end");
+                            out.push_str("    ucomisd xmm0, xmm1\n");
+                            out.push_str(&format!("    jp {}\n", false_lbl));
+                            let set = match op {
+                                BinaryOp::Equal => "sete",
+                                BinaryOp::NotEqual => "setne",
+                                BinaryOp::Less => "setb",
+                                BinaryOp::LessEq => "setbe",
+                                BinaryOp::Greater => "seta",
+                                BinaryOp::GreaterEq => "setae",
+                                _ => unreachable!(),
+                            };
+                            out.push_str(&format!("    {} al\n    movzx rax, al\n    jmp {}\n{}:\n    xor eax, eax\n{}:\n", set, end, false_lbl, end));
+                        }
+                    }
+                    return result_ty;
+                }
+
+                match op {
+                    BinaryOp::Add => out.push_str(
+                        "    add rax, rbx\n    jo __nexa_int_overflow\n",
+                    ),
+                    BinaryOp::Sub => out.push_str(
+                        "    sub rax, rbx\n    jo __nexa_int_overflow\n",
+                    ),
+                    BinaryOp::Mul => out.push_str(
+                        "    imul rax, rbx\n    jo __nexa_int_overflow\n",
+                    ),
+                    BinaryOp::Div => {
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_div\n");
+                        self.reload_float_regs(out);
+                    }
+                    BinaryOp::Mod => {
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_mod\n");
+                        self.reload_float_regs(out);
+                    }
+                    _ => unreachable!("integer comparisons use the peephole path"),
+                }
+            }
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                if callee.name == "assert" {
+                    let ok = self.label("assert_ok");
+                    self.gen_expr(&args[0], depth, out);
+                    out.push_str("    test rax, rax\n");
+                    out.push_str(&format!("    jnz {}\n", ok));
+                    out.push_str(
+                        "    lea rcx, [rip + .Lerr_assert]\n    mov rdx, 17\n    call __nexa_runtime_error\n",
+                    );
+                    out.push_str(&format!("{}:\n", ok));
+                    out.push_str("    xor eax, eax\n");
+                    return Type::Void;
+                }
+
+                if callee.name == "print" {
+                    let ty = self.gen_expr(&args[0], depth, out);
+                    self.spill_float_regs(out);
+                    match ty {
+                        Type::Float => out.push_str("    call __nexa_print_float\n"),
+                        Type::String => {
+                            if self.expr_owns_string(&args[0]) {
+                                // A concatenation printed directly is a
+                                // temporary: print borrows it, then it is
+                                // released.
+                                out.push_str(
+                                    "    sub rsp, 40\n    mov [rsp + 32], rax\n    mov rcx, rax\n    call __nexa_print_string\n    mov rcx, [rsp + 32]\n    call __nexa_release\n    add rsp, 40\n",
+                                );
+                            } else {
+                                out.push_str("    mov rcx, rax\n    call __nexa_print_string\n")
+                            }
+                        }
+                        Type::Bool => {
+                            out.push_str("    mov rcx, rax\n    call __nexa_print_bool\n")
+                        }
+                        _ => out.push_str("    mov rcx, rax\n    call __nexa_print_int\n"),
+                    }
+                    self.reload_float_regs(out);
+                    out.push_str("    xor eax, eax\n");
+                    return Type::Void;
+                }
+
+                if callee.name == "len" {
+                    // Arrays keep their length in the header at -24; strings
+                    // are NUL-terminated, so their length comes from strlen.
+                    let arg_ty = self.gen_expr(&args[0], depth, out);
+                    match arg_ty {
+                        Type::String => {
+                            self.spill_float_regs(out);
+                            out.push_str("    mov rcx, rax\n    call strlen\n");
+                            self.reload_float_regs(out);
+                        }
+                        _ => {
+                            out.push_str("    mov rax, [rax - 24]\n");
+                        }
+                    }
+                    return Type::Int;
+                }
+
+                let overloads = &self.analyzed.actions[&callee.name];
+                let target = self
+                    .analyzed
+                    .call_targets
+                    .get(span)
+                    .copied()
+                    .unwrap_or(0);
+                let sig = &overloads[target];
+                for (i, arg) in args.iter().enumerate() {
+                    let ty = self.gen_expr(arg, depth + i, out);
+                    let temp = self.temp_offset(depth + i);
+                    store_temp(out, &ty, temp);
+                }
+                // A heap argument copied from a variable or a field aliases
+                // the caller's buffer: retain it, so the callee's exit
+                // release does not free the caller's value. A fresh heap
+                // value (a concatenation, a struct literal) is transferred
+                // to the callee, which releases it at exit. Spill the
+                // float registers first: the retain calls may clobber them.
+                self.spill_float_regs(out);
+                for (i, (arg, ty)) in args.iter().zip(sig.params.iter()).enumerate() {
+                    if matches!(ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(arg).is_none()
+                    {
+                        let temp = self.temp_offset(depth + i);
+                        out.push_str(&format!(
+                            "    mov rax, [rbp - {}]\n    mov rcx, rax\n    call __nexa_retain\n",
+                            temp
+                        ));
+                    }
+                }
+                // Windows passes four integer arguments (rcx, rdx,
+                // r8, r9) and four float arguments (xmm0-xmm3); the rest
+                // go on the stack at [rsp + 32 + 8*i], above the 32-byte
+                // shadow space the frame reserves at [rsp].
+                let int_regs = ["rcx", "rdx", "r8", "r9"];
+                let float_regs = ["xmm0", "xmm1", "xmm2", "xmm3"];
+                let mut int_i = 0;
+                let mut float_i = 0;
+                let mut stack_i = 0;
+                for (i, ty) in sig.params.iter().enumerate() {
+                    let temp = self.temp_offset(depth + i);
+                    match ty {
+                        Type::Float => {
+                            if float_i < 4 {
+                                out.push_str(&format!(
+                                    "    movsd {}, [rbp - {}]\n",
+                                    float_regs[float_i], temp
+                                ));
+                                float_i += 1;
+                            } else {
+                                out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
+                                out.push_str(&format!(
+                                    "    mov [rsp + {}], rax\n",
+                                    32 + stack_i * 8
+                                ));
+                                stack_i += 1;
+                            }
+                        }
+                        _ => {
+                            if int_i < 4 {
+                                out.push_str(&format!(
+                                    "    mov {}, [rbp - {}]\n",
+                                    int_regs[int_i], temp
+                                ));
+                                int_i += 1;
+                            } else {
+                                out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
+                                out.push_str(&format!(
+                                    "    mov [rsp + {}], rax\n",
+                                    32 + stack_i * 8
+                                ));
+                                stack_i += 1;
+                            }
+                        }
+                    }
+                }
+                out.push_str(&format!(
+                    "    call {}\n",
+                    Self::action_label(&callee.name, overloads.len(), target)
+                ));
+                self.reload_float_regs(out);
+                // A void action leaves nothing in rax; a valued action
+                // leaves its result in rax (or xmm0 for Float), so only
+                // zero it for void calls.
+                if sig.ret == Type::Void {
+                    out.push_str("    xor eax, eax\n");
+                }
+                return sig.ret.clone();
+            }
+            Expr::StructLit { name, fields, .. } => {
+                // Allocate the block (an 8-byte refcount header plus 8
+                // bytes per field) and fill it in field order. The value
+                // is the pointer to the first field (block + 8). The block
+                // pointer is kept in a temp at depth while the field values
+                // are evaluated at depth + 1.
+                let nfields = self.analyzed.structs[&name.name].fields.len();
+                let size = 8 + 8 * nfields;
+                self.spill_float_regs(out);
+                out.push_str(&format!(
+                    "    mov ecx, {}\n    call __nexa_alloc_struct\n",
+                    size
+                ));
+                self.reload_float_regs(out);
+                let temp = self.temp_offset(depth);
+                out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+                for (i, (_, value)) in fields.iter().enumerate() {
+                    let field_ty = self.gen_expr(value, depth + 1, out);
+                    if matches!(field_ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(value).is_none()
+                    {
+                        self.spill_float_regs(out);
+                        out.push_str(
+                            "    push rax\n    mov rcx, rax\n    call __nexa_retain\n    pop rax\n",
+                        );
+                        self.reload_float_regs(out);
+                    }
+                    out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
+                    let off = 8 + 8 * i;
+                    if field_ty == Type::Float {
+                        out.push_str(&format!("    movsd [rbx + {}], xmm0\n", off));
+                    } else {
+                        out.push_str(&format!("    mov [rbx + {}], rax\n", off));
+                    }
+                }
+                out.push_str(&format!("    mov rax, [rbp - {}]\n    add rax, 8\n", temp));
+            }
+            Expr::Field { base, field, .. } => {
+                let base_ty = self.gen_expr(base, depth, out);
+                let (field_index, field_ty) = self.field_info(&base_ty, &field.name);
+                let off = 8 * field_index;
+                if self.owned_heap_type(base).is_some() {
+                    // The base is a fresh struct literal: load the field,
+                    // then release the base (it is a temporary). The base
+                    // pointer is kept in rbx, and the field value is saved
+                    // in a temp across the release call, so the stack stays
+                    // aligned for it.
+                    out.push_str("    mov rbx, rax\n");
+                    let temp = self.temp_offset(depth);
+                    if field_ty == Type::Float {
+                        out.push_str(&format!("    movsd xmm0, [rbx + {}]\n", off));
+                        out.push_str(&format!("    movsd [rbp - {}], xmm0\n", temp));
+                        out.push_str("    mov rcx, rbx\n");
+                        self.emit_release_rcx(&base_ty, out);
+                        out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", temp));
+                    } else {
+                        out.push_str(&format!("    mov rax, [rbx + {}]\n", off));
+                        out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+                        out.push_str("    mov rcx, rbx\n");
+                        self.emit_release_rcx(&base_ty, out);
+                        out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
+                    }
+                } else if field_ty == Type::Float {
+                    out.push_str(&format!("    movsd xmm0, [rax + {}]\n", off));
+                } else {
+                    out.push_str(&format!("    mov rax, [rax + {}]\n", off));
+                }
+            }
+            Expr::Array { elements, .. } => {
+                // Heap layout: a 24-byte header (len, capacity, shared)
+                // before the element data, exactly like strings. The value
+                // is the data pointer, so `len()` reads the same slot.
+                let elem_ty = match &result_ty {
+                    Type::Array(elem) => (**elem).clone(),
+                    _ => unreachable!("array literal must have an array type"),
+                };
+                for (i, element) in elements.iter().enumerate() {
+                    let ty = self.gen_expr(element, depth + i, out);
+                    let temp = self.temp_offset(depth + i);
+                    store_temp(out, &ty, temp);
+                }
+                let n = elements.len();
+                self.spill_float_regs(out);
+                out.push_str(&format!("    mov ecx, {}\n    call malloc\n", 24 + n * 8));
+                self.reload_float_regs(out);
+                out.push_str(&format!("    mov qword ptr [rax], {}\n", n));
+                out.push_str(&format!("    mov qword ptr [rax + 8], {}\n", n));
+                out.push_str("    mov qword ptr [rax + 16], 0\n");
+                for i in 0..n {
+                    let temp = self.temp_offset(depth + i);
+                    if elem_ty == Type::Float {
+                        out.push_str(&format!(
+                            "    movsd xmm0, [rbp - {}]\n    movsd [rax + {}], xmm0\n",
+                            temp,
+                            24 + i * 8
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    mov rbx, [rbp - {}]\n    mov [rax + {}], rbx\n",
+                            temp,
+                            24 + i * 8
+                        ));
+                    }
+                }
+                out.push_str("    lea rax, [rax + 24]\n");
+            }
+            Expr::Index { base, index, .. } => {
+                // Bounds-checked element load: the length lives in the
+                // header at -24. A negative index or one past the end traps
+                // with "index out of bounds" instead of reading memory.
+                let elem_ty = result_ty.clone();
+                let base_ty = self.gen_expr(base, depth, out);
+                let base_temp = self.temp_offset(depth);
+                store_temp(out, &base_ty, base_temp);
+                let _index_ty = self.gen_expr(index, depth + 1, out);
+                let index_temp = self.temp_offset(depth + 1);
+                store_temp(out, &Type::Int, index_temp);
+                let bounds = self.label("bounds");
+                let done = self.label("index_ok");
+                out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                out.push_str("    test rax, rax\n");
+                out.push_str(&format!("    js {}\n", bounds));
+                out.push_str(&format!("    mov rbx, [rbp - {}]\n", base_temp));
+                out.push_str("    cmp rax, [rbx - 24]\n");
+                out.push_str(&format!("    jae {}\n", bounds));
+                if elem_ty == Type::Float {
+                    out.push_str("    movsd xmm0, [rbx + rax * 8]\n");
+                } else {
+                    out.push_str("    mov rax, [rbx + rax * 8]\n");
+                }
+                out.push_str(&format!("    jmp {}\n", done));
+                out.push_str(&format!("{}:\n", bounds));
+                out.push_str(
+                    "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
+                );
+                out.push_str(&format!("{}:\n", done));
+            }
+        }
+        result_ty
+    }
+}
+
+use crate::span::Span;
+
+fn store_rax(out: &mut String, ty: &Type, off: usize) {
+    if *ty == Type::Float {
+        out.push_str(&format!("    movsd [rbp - {}], xmm0\n", off));
+    } else {
+        out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+    }
+}
+
+fn load_rax(out: &mut String, ty: &Type, off: usize) {
+    if *ty == Type::Float {
+        out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", off));
+    } else {
+        out.push_str(&format!("    mov rax, [rbp - {}]\n", off));
+    }
+}
+
+fn store_temp(out: &mut String, ty: &Type, off: usize) {
+    if *ty == Type::Float {
+        out.push_str(&format!("    movsd [rbp - {}], xmm0\n", off));
+    } else {
+        out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+    }
+}
+
+fn emit_bytes(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.chunks(16) {
+        out.push_str("    .byte ");
+        for (i, b) in chunk.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&b.to_string());
+        }
+        out.push('\n');
+    }
+}
+
+fn max_expr_depth_program(program: &Program) -> usize {
+    let mut max = 0;
+    for stmt in &program.statements {
+        max = max.max(max_stmt_depth(stmt));
+    }
+    max
+}
+
+fn max_stmt_depth(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Let { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Expr(value) => max_expr_depth(value),
+        Stmt::Assign { target, value, .. } => match target {
+            Expr::Field { .. } => {
+                (1 + max_expr_depth(value)).max(max_expr_depth(target))
+            }
+            Expr::Index { .. } => {
+                // gen_index_assign evaluates the base at depth, the index
+                // at depth+1 and the value at depth+2.
+                (2 + max_expr_depth(value)).max(max_expr_depth(target))
+            }
+            _ => max_expr_depth(value),
+        },
+        Stmt::Return { value, .. } => value.as_ref().map_or(0, max_expr_depth),
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut m = max_expr_depth(condition);
+            for s in &then_branch.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            if let Some(b) = else_branch {
+                for s in &b.statements {
+                    m = m.max(max_stmt_depth(s));
+                }
+            }
+            m
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            let mut m = max_expr_depth(condition);
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::Repeat { count, body, .. } => {
+            let mut m = max_expr_depth(count);
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::Action { body, .. } => {
+            let mut m = 0;
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::UiApp { app, .. } => max_ui_app_depth(app),
+    }
+}
+
+fn max_ui_app_depth(app: &UiApp) -> usize {
+    let mut m = 0;
+    for state in &app.states {
+        m = m.max(max_expr_depth(&state.value));
+    }
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            m = m.max(max_ui_item_depth(item));
+        }
+    }
+    m
+}
+
+fn max_ui_item_depth(item: &UiItem) -> usize {
+    match item {
+        UiItem::Property(prop) => prop
+            .args
+            .iter()
+            .map(max_expr_depth)
+            .max()
+            .unwrap_or(0),
+        UiItem::Component(comp) => max_ui_component_depth(comp),
+        UiItem::EventHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_stmt_depth)
+            .max()
+            .unwrap_or(0),
+        UiItem::ChangeHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_stmt_depth)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn max_ui_component_depth(comp: &UiComponent) -> usize {
+    match comp {
+        UiComponent::Layout { items, .. } => items
+            .iter()
+            .map(max_ui_item_depth)
+            .max()
+            .unwrap_or(0),
+        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
+            max_expr_depth(value)
+        }
+        UiComponent::Button {
+            label, handler, ..
+        } => {
+            let mut m = max_expr_depth(label);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::TextField {
+            bound, handler, ..
+        }
+        | UiComponent::Checkbox {
+            bound, handler, ..
+        } => {
+            let mut m = max_expr_depth(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+    }
+}
+
+fn max_expr_depth(expr: &Expr) -> usize {
+    match expr {
+        Expr::Literal { .. } | Expr::Variable { .. } => 0,
+        Expr::Unary { expr, .. } => max_expr_depth(expr),
+        Expr::Binary { left, right, .. } => 1 + max_expr_depth(left).max(max_expr_depth(right)),
+        Expr::Index { base, index, .. } => {
+            1 + max_expr_depth(base).max(max_expr_depth(index))
+        }
+        Expr::Array { elements, .. } => {
+            let mut m = elements.len();
+            for (i, e) in elements.iter().enumerate() {
+                m = m.max(i + max_expr_depth(e));
+            }
+            m
+        }
+        Expr::Call { args, .. } => {
+            let mut m = args.len();
+            for (i, a) in args.iter().enumerate() {
+                m = m.max(i + max_expr_depth(a));
+            }
+            m
+        }
+        Expr::StructLit { fields, .. } => {
+            // The block pointer sits in a temp at depth while the field
+            // values are evaluated at depth + 1.
+            1 + fields
+                .iter()
+                .map(|(_, v)| max_expr_depth(v))
+                .max()
+                .unwrap_or(0)
+        }
+        Expr::Field { base, .. } => {
+            // A fresh struct literal as the base needs a temp to save the
+            // field value across the base's release.
+            1 + max_expr_depth(base)
+        }
+    }
+}
+
+fn max_call_stack_args(program: &Program) -> usize {
+    let mut max = 0;
+    for stmt in &program.statements {
+        max = max.max(max_call_stmt(stmt));
+    }
+    max
+}
+
+fn max_call_stmt(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Let { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Expr(value) => max_call_expr(value),
+        Stmt::Assign { target, value, .. } => {
+            max_call_expr(value).max(max_call_expr(target))
+        }
+        Stmt::Return { value, .. } => value.as_ref().map_or(0, max_call_expr),
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut m = max_call_expr(condition);
+            for s in &then_branch.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            if let Some(b) = else_branch {
+                for s in &b.statements {
+                    m = m.max(max_call_stmt(s));
+                }
+            }
+            m
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            let mut m = max_call_expr(condition);
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::Repeat { count, body, .. } => {
+            let mut m = max_call_expr(count);
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::Action { body, .. } => {
+            let mut m = 0;
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::UiApp { app, .. } => max_call_ui_app(app),
+    }
+}
+
+fn max_call_ui_app(app: &UiApp) -> usize {
+    let mut m = 0;
+    for state in &app.states {
+        m = m.max(max_call_expr(&state.value));
+    }
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            m = m.max(max_call_ui_item(item));
+        }
+    }
+    m
+}
+
+fn max_call_ui_item(item: &UiItem) -> usize {
+    match item {
+        UiItem::Property(prop) => prop
+            .args
+            .iter()
+            .map(max_call_expr)
+            .max()
+            .unwrap_or(0),
+        UiItem::Component(comp) => max_call_ui_component(comp),
+        UiItem::EventHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_call_stmt)
+            .max()
+            .unwrap_or(0),
+        UiItem::ChangeHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_call_stmt)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn max_call_ui_component(comp: &UiComponent) -> usize {
+    match comp {
+        UiComponent::Layout { items, .. } => items
+            .iter()
+            .map(max_call_ui_item)
+            .max()
+            .unwrap_or(0),
+        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
+            max_call_expr(value)
+        }
+        UiComponent::Button {
+            label, handler, ..
+        } => {
+            let mut m = max_call_expr(label);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::TextField {
+            bound, handler, ..
+        }
+        | UiComponent::Checkbox {
+            bound, handler, ..
+        } => {
+            let mut m = max_call_expr(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+    }
+}
+
+fn max_call_expr(expr: &Expr) -> usize {
+    match expr {
+        Expr::Call { args, .. } => {
+            let mut m = args.len();
+            for a in args {
+                m = m.max(max_call_expr(a));
+            }
+            m
+        }
+        Expr::Unary { expr, .. } => max_call_expr(expr),
+        Expr::Binary { left, right, .. } => max_call_expr(left).max(max_call_expr(right)),
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| max_call_expr(v))
+            .max()
+            .unwrap_or(0),
+        Expr::Field { base, .. } => max_call_expr(base),
+        Expr::Index { base, index, .. } => {
+            max_call_expr(base).max(max_call_expr(index))
+        }
+        Expr::Array { elements, .. } => elements
+            .iter()
+            .map(max_call_expr)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn runtime_asm() -> &'static str {
+    r#"
+.globl __nexa_runtime_error
+__nexa_runtime_error:
+    // rcx = message, rdx = length. Write it to stderr (fd 2) via the
+    // MinGW CRT, then exit(1). The 40 bytes are the 32-byte shadow
+    // space plus 8 for alignment.
+    sub rsp, 40
+    mov r8, rdx
+    mov rdx, rcx
+    mov ecx, 2
+    call write
+    mov ecx, 1
+    call exit
+
+.globl __nexa_div
+__nexa_div:
+    // rcx = dividend, rdx = divisor. Returns the quotient in rax.
+    test rdx, rdx
+    jz .Ldiv_zero
+    mov rax, -1
+    cmp rdx, rax
+    jne .Ldiv_ok
+    mov rax, 0x8000000000000000
+    cmp rcx, rax
+    je .Ldiv_overflow
+.Ldiv_ok:
+    mov rax, rcx
+    cqo
+    idiv rdx
+    ret
+.Ldiv_zero:
+    sub rsp, 40
+    lea rcx, [rip + .Lerr_div_zero]
+    mov rdx, 23
+    call __nexa_runtime_error
+.Ldiv_overflow:
+    sub rsp, 40
+    lea rcx, [rip + .Lerr_div_overflow]
+    mov rdx, 26
+    call __nexa_runtime_error
+
+.globl __nexa_mod
+__nexa_mod:
+    // rcx = dividend, rdx = divisor. Returns the remainder in rax.
+    test rdx, rdx
+    jz .Lmod_zero
+    mov rax, -1
+    cmp rdx, rax
+    jne .Lmod_ok
+    mov rax, 0x8000000000000000
+    cmp rcx, rax
+    je .Lmod_overflow
+.Lmod_ok:
+    mov rax, rcx
+    cqo
+    idiv rdx
+    mov rax, rdx
+    ret
+.Lmod_zero:
+    sub rsp, 40
+    lea rcx, [rip + .Lerr_div_zero]
+    mov rdx, 23
+    call __nexa_runtime_error
+.Lmod_overflow:
+    sub rsp, 40
+    lea rcx, [rip + .Lerr_div_overflow]
+    mov rdx, 26
+    call __nexa_runtime_error
+
+.globl __nexa_int_overflow
+__nexa_int_overflow:
+    sub rsp, 40
+    lea rcx, [rip + .Lerr_int_overflow]
+    mov rdx, 17
+    call __nexa_runtime_error
+
+.globl __nexa_str_eq
+__nexa_str_eq:
+    // rcx = a, rdx = b. Returns 1 when the strings are equal, else 0.
+    sub rsp, 40
+    call strcmp
+    add rsp, 40
+    test eax, eax
+    sete al
+    movzx eax, al
+    ret
+
+.globl __nexa_concat
+__nexa_concat:
+    // rcx = a, rdx = b (data pointers; a 24-byte header holds len, cap,
+    // refcount at -24, -16, -8). Returns a fresh string with spare capacity
+    // for future appends and a reference count of 1; inputs are never
+    // mutated, so aliasing is safe. The frame reserves 56 bytes: the
+    // 32-byte shadow space, a slot for the total length at [rsp + 32]
+    // and one for the capacity at [rsp + 40] (saved across malloc, whose
+    // shadow-space use would overwrite pushed values), plus padding.
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    mov r12, rcx
+    mov r13, rdx
+    mov r14, [r12 - 24]
+    mov r15, [r13 - 24]
+    mov rax, r14
+    add rax, r15
+    jo .Lconcat_overflow
+    mov [rsp + 32], rax
+    mov rcx, rax
+    add rcx, rcx
+    jo .Lconcat_overflow
+    cmp rcx, 16
+    jae .Lconcat_cap_ok
+    mov rcx, 16
+.Lconcat_cap_ok:
+    mov [rsp + 40], rcx
+    add rcx, 25
+    jo .Lconcat_overflow
+    call malloc
+    test rax, rax
+    jz .Lconcat_oom
+    mov rbx, rax
+    mov rcx, [rsp + 40]
+    mov rax, [rsp + 32]
+    mov [rbx], rax
+    mov [rbx + 8], rcx
+    mov qword ptr [rbx + 16], 1
+    lea rcx, [rbx + 24]
+    mov rdx, r12
+    mov r8, r14
+    call memcpy
+    lea rcx, [rbx + r14 + 24]
+    mov rdx, r13
+    mov r8, r15
+    call memcpy
+    lea rax, [r14 + r15]
+    mov byte ptr [rbx + rax + 24], 0
+    lea rax, [rbx + 24]
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    leave
+    ret
+.Lconcat_overflow:
+    lea rcx, [rip + .Lerr_str_size]
+    mov rdx, 30
+    call __nexa_runtime_error
+.Lconcat_oom:
+    lea rcx, [rip + .Lerr_oom]
+    mov rdx, 14
+    call __nexa_runtime_error
+
+.globl __nexa_retain
+__nexa_retain:
+    // Increments the reference count at [rcx - 8]. A count of 0 means the
+    // string is immortal (a literal in .data) and is never counted.
+    // Null-safe.
+    test rcx, rcx
+    jz .Lretain_done
+    cmp qword ptr [rcx - 8], 0
+    je .Lretain_done
+    inc qword ptr [rcx - 8]
+.Lretain_done:
+    ret
+
+.globl __nexa_release
+__nexa_release:
+    // Decrements the reference count at [rcx - 8]; when it reaches 0 the
+    // 24-byte header and the data are freed. A count of 0 means the string
+    // is immortal (a literal). Null-safe. This function saves no
+    // registers, so it must TAIL-CALL free: a `call` would clobber the
+    // return address and the following `ret` would loop forever.
+    test rcx, rcx
+    jz .Lrelease_done
+    cmp qword ptr [rcx - 8], 0
+    je .Lrelease_done
+    dec qword ptr [rcx - 8]
+    jnz .Lrelease_done
+    lea rcx, [rcx - 24]
+    jmp free
+.Lrelease_done:
+    ret
+
+.globl __nexa_alloc_struct
+__nexa_alloc_struct:
+    // rcx = block size in bytes (8-byte refcount header + 8 per field).
+    // Returns the block pointer; the refcount at [rax] is set to 1. The
+    // struct value is the pointer to the first field (block + 8), so the
+    // refcount of a struct value lives at [ptr - 8], like a string's.
+    push rbp
+    push rbx
+    mov rbx, rcx
+    sub rsp, 40
+    mov rcx, rbx
+    call malloc
+    add rsp, 40
+    mov qword ptr [rax], 1
+    pop rbx
+    pop rbp
+    ret
+
+.globl __nexa_str_append
+__nexa_str_append:
+    // rcx = address of the slot holding the string, rdx = string to
+    // append. Appends in place when the buffer is uniquely owned and has
+    // room; otherwise allocates a fresh string (via __nexa_concat) and
+    // stores it in the slot. The frame reserves 56 bytes: the 32-byte
+    // shadow space, a slot for the fresh string at [rsp + 32] (saved
+    // across the release, whose tail-called free would overwrite a
+    // pushed value), plus padding.
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 56
+    mov r12, rcx
+    mov r13, rdx
+    mov rbx, [r12]
+    mov r14, [rbx - 24]
+    mov rcx, [rbx - 16]
+    mov rdx, [rbx - 8]
+    mov r15, [r13 - 24]
+    cmp rdx, 1
+    jne .Lappend_fresh
+    mov rax, r14
+    add rax, r15
+    jo .Lappend_overflow
+    cmp rcx, rax
+    jb .Lappend_fresh
+    lea rcx, [rbx + r14]
+    mov rdx, r13
+    mov r8, r15
+    call memcpy
+    mov rax, r14
+    add rax, r15
+    mov byte ptr [rbx + rax], 0
+    mov [rbx - 24], rax
+    jmp .Lappend_done
+.Lappend_fresh:
+    mov rcx, rbx
+    mov rdx, r13
+    call __nexa_concat
+    mov [rsp + 32], rax
+    mov rcx, rbx
+    call __nexa_release
+    mov rax, [rsp + 32]
+    mov [r12], rax
+.Lappend_done:
+    add rsp, 56
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    leave
+    ret
+.Lappend_overflow:
+    lea rcx, [rip + .Lerr_str_size]
+    mov rdx, 30
+    call __nexa_runtime_error
+
+__nexa_print_int:
+    // rcx = the integer. Prints it with printf("%ld\n").
+    sub rsp, 40
+    mov rdx, rcx
+    lea rcx, [rip + .LC_fmt_int]
+    call printf
+    add rsp, 40
+    ret
+
+__nexa_print_float:
+    // xmm0 = the double. Prints it with printf("%.17g\n"). A Windows
+    // variadic call takes a float argument in the XMM register AND in
+    // the corresponding integer register (the MSVCRT reads the vararg
+    // from the GPR), so the bits are duplicated into rdx (the 2nd
+    // argument register); xmm0 alone prints garbage.
+    sub rsp, 40
+    movq rdx, xmm0
+    lea rcx, [rip + .LC_fmt_float]
+    call printf
+    add rsp, 40
+    ret
+
+__nexa_print_string:
+    // rcx = the string. Tail-call puts, like the Linux backend.
+    jmp puts
+
+__nexa_print_bool:
+    // rcx = the boolean. Prints "true" or "false" with puts.
+    test rcx, rcx
+    jz .Lprint_false
+    lea rcx, [rip + .LC_bool_true]
+    jmp puts
+.Lprint_false:
+    lea rcx, [rip + .LC_bool_false]
+    jmp puts
+
+.section .rodata
+.Lerr_div_zero:
+    .ascii "integer divide by zero\n"
+.Lerr_div_zero_len = . - .Lerr_div_zero
+.Lerr_div_overflow:
+    .ascii "integer division overflow\n"
+.Lerr_div_overflow_len = . - .Lerr_div_overflow
+.Lerr_assert:
+    .ascii "assertion failed\n"
+.Lerr_assert_len = . - .Lerr_assert
+.Lerr_int_overflow:
+    .ascii "integer overflow\n"
+.Lerr_int_overflow_len = . - .Lerr_int_overflow
+.Lerr_str_size:
+    .ascii "string concatenation overflow\n"
+.Lerr_str_size_len = . - .Lerr_str_size
+.Lerr_oom:
+    .ascii "out of memory\n"
+.Lerr_oom_len = . - .Lerr_oom
+.Lerr_index:
+    .ascii "index out of bounds\n"
+.Lerr_index_len = . - .Lerr_index
+.text
+"#
+}
+
+/// A compile-time constant value, for constant folding.
+#[derive(Debug, Clone, PartialEq)]
+enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
+/// Evaluate a pure expression at compile time. Returns `None` for anything
+/// that is not a constant (variables, calls) or whose evaluation could trap
+/// (integer division/modulo by zero or overflow, which the runtime reports
+/// as an error and must keep trapping).
+fn const_eval(expr: &Expr) -> Option<ConstVal> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(v) => ConstVal::Int(*v),
+            Literal::Float(v) => ConstVal::Float(*v),
+            Literal::Str(v) => ConstVal::Str(v.clone()),
+            Literal::Bool(v) => ConstVal::Bool(*v),
+        }),
+        Expr::Unary { op, expr, .. } => {
+            let v = const_eval(expr)?;
+            match (op, v) {
+                (UnaryOp::Negate, ConstVal::Int(v)) => Some(ConstVal::Int(v.checked_neg()?)),
+                (UnaryOp::Negate, ConstVal::Float(v)) => Some(ConstVal::Float(-v)),
+                (UnaryOp::Not, ConstVal::Bool(v)) => Some(ConstVal::Bool(!v)),
+                _ => None,
+            }
+        }
+        Expr::Binary { left, op, right, .. } => {
+            if *op == BinaryOp::And {
+                return match (const_eval(left)?, const_eval(right)?) {
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
+                    _ => None,
+                };
+            }
+            if *op == BinaryOp::Or {
+                return match (const_eval(left)?, const_eval(right)?) {
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
+                    _ => None,
+                };
+            }
+            let l = const_eval(left)?;
+            let r = const_eval(right)?;
+            match (l, r) {
+                (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Int(a.checked_add(b)?)),
+                    BinaryOp::Sub => Some(ConstVal::Int(a.checked_sub(b)?)),
+                    BinaryOp::Mul => Some(ConstVal::Int(a.checked_mul(b)?)),
+                    BinaryOp::Div => Some(ConstVal::Int(a.checked_div(b)?)),
+                    BinaryOp::Mod => Some(ConstVal::Int(a.checked_rem(b)?)),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    BinaryOp::Less => Some(ConstVal::Bool(a < b)),
+                    BinaryOp::LessEq => Some(ConstVal::Bool(a <= b)),
+                    BinaryOp::Greater => Some(ConstVal::Bool(a > b)),
+                    BinaryOp::GreaterEq => Some(ConstVal::Bool(a >= b)),
+                    _ => None,
+                },
+                (ConstVal::Float(a), ConstVal::Float(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Float(a + b)),
+                    BinaryOp::Sub => Some(ConstVal::Float(a - b)),
+                    BinaryOp::Mul => Some(ConstVal::Float(a * b)),
+                    BinaryOp::Div => Some(ConstVal::Float(a / b)),
+                    BinaryOp::Mod => Some(ConstVal::Float(a % b)),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    BinaryOp::Less => Some(ConstVal::Bool(a < b)),
+                    BinaryOp::LessEq => Some(ConstVal::Bool(a <= b)),
+                    BinaryOp::Greater => Some(ConstVal::Bool(a > b)),
+                    BinaryOp::GreaterEq => Some(ConstVal::Bool(a >= b)),
+                    _ => None,
+                },
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    _ => None,
+                },
+                (ConstVal::Str(a), ConstVal::Str(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Str(format!("{}{}", a, b))),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Swap a comparison's operands (used when the constant is on the left).
+fn flip_cmp_op(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Less => BinaryOp::Greater,
+        BinaryOp::LessEq => BinaryOp::GreaterEq,
+        BinaryOp::Greater => BinaryOp::Less,
+        BinaryOp::GreaterEq => BinaryOp::LessEq,
+        other => other,
+    }
+}
+
+/// Magic number for unsigned division by a constant `d`: returns
+/// `(magic, shift)` such that for every `u64` `n`,
+/// `n / d == ((magic as u128 * n as u128) >> 64) as u64 >> shift`.
+/// Requires `d >= 2` and `d` not a power of two (powers of two use
+/// shifts). This is the Granlund-Montgomery "round up" magic: with
+/// `s = floor(log2 d)`, `magic = floor(2^(64+s) / d) + 1` fits in 64 bits
+/// (for non-powers of two the quotient is never an integer, so the `+ 1`
+/// is exactly the ceiling) and the formula is exact for all `n`.
+fn unsigned_div_magic(d: u64) -> (u64, u32) {
+    debug_assert!(d >= 2 && !d.is_power_of_two());
+    let s = 63 - d.leading_zeros();
+    let m = ((1u128 << (64 + s)) / d as u128 + 1) as u64;
+    (m, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference implementation of the signed constant-division sequence
+    /// emitted by `gen_const_divmod`, for tests: `n / d` with `d != 0`.
+    fn magic_div_i64(n: i64, d: i64) -> i64 {
+        assert_ne!(d, 0);
+        if d == 1 {
+            return n;
+        }
+        if d == -1 {
+            assert_ne!(n, i64::MIN);
+            return -n;
+        }
+        if d == i64::MIN {
+            return if n == i64::MIN { 1 } else { 0 };
+        }
+        let ad = d.unsigned_abs();
+        let q = if ad.is_power_of_two() {
+            let k = ad.trailing_zeros();
+            let bias = if n < 0 { (ad - 1) as i64 } else { 0 };
+            n.wrapping_add(bias) >> k
+        } else {
+            let (m, s) = unsigned_div_magic(ad);
+            let a = n.unsigned_abs();
+            let q_u = (((m as u128 * a as u128) >> 64) as u64) >> s;
+            if n < 0 {
+                -(q_u as i64)
+            } else {
+                q_u as i64
+            }
+        };
+        if d < 0 {
+            -q
+        } else {
+            q
+        }
+    }
+
+    #[test]
+    fn magic_division_matches_native_division() {
+        let divisors: Vec<i64> = (2..=100)
+            .chain([127, 255, 256, 1000, 12345, 1 << 20, 1 << 31, (1 << 62) - 1, i64::MAX])
+            .chain((2..=100).map(|d| -d))
+            .chain([-1, 1, i64::MIN])
+            .collect();
+        let mut dividends: Vec<i64> = vec![
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000_000,
+            -999,
+            -100,
+            -7,
+            -1,
+            0,
+            1,
+            7,
+            100,
+            999,
+            1_000_000,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        // A deterministic spread across the whole range.
+        let mut x: u64 = 0x9E3779B97F4A7C15;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            dividends.push(x as i64);
+        }
+        for &d in &divisors {
+            for &n in &dividends {
+                if d == -1 && n == i64::MIN {
+                    continue; // Overflows; the emitter traps instead.
+                }
+                assert_eq!(magic_div_i64(n, d), n / d, "n={}, d={}", n, d);
+                // Modulo follows from the quotient: n % d == n - (n / d) * d.
+                assert_eq!(
+                    n - magic_div_i64(n, d) * d,
+                    n % d,
+                    "n={}, d={}",
+                    n, d
+                );
+            }
+        }
+    }
+}

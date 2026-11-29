@@ -14,17 +14,20 @@ pub mod types;
 pub mod ui;
 pub mod vm;
 
-use codegen::{AArch64CodeGen, X86_64CodeGen};
+use codegen::{AArch64CodeGen, Win64CodeGen, X86_64CodeGen};
 
 /// Compilation target. The default is the host x86-64; `Aarch64` emits
 /// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
 /// the `NEXA_AARCH64_CC` environment variable (default
 /// `aarch64-linux-gnu-gcc`) and the sysroot named by
-/// `NEXA_AARCH64_SYSROOT` when set.
+/// `NEXA_AARCH64_SYSROOT` when set. `Win64` emits Windows x86-64 code
+/// (PE32+), linked with the MinGW cross-compiler named by
+/// `NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     X86_64,
     Aarch64,
+    Win64,
 }
 
 impl Target {
@@ -32,6 +35,7 @@ impl Target {
         match s {
             "x86_64" | "x86_64-linux-gnu" | "x86-64" => Some(Target::X86_64),
             "aarch64" | "aarch64-linux-gnu" | "arm64" => Some(Target::Aarch64),
+            "win64" | "x86_64-windows" | "windows" => Some(Target::Win64),
             _ => None,
         }
     }
@@ -40,6 +44,7 @@ impl Target {
         match self {
             Target::X86_64 => "x86_64-linux-gnu",
             Target::Aarch64 => "aarch64-linux-gnu",
+            Target::Win64 => "x86_64-windows",
         }
     }
 }
@@ -102,6 +107,10 @@ pub fn compile_to_assembly_for_target(
             let codegen = AArch64CodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
+        Target::Win64 => {
+            let codegen = Win64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
     }
 }
 
@@ -158,6 +167,10 @@ pub fn compile_program_to_assembly_for_target(
         }
         Target::Aarch64 => {
             let codegen = AArch64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Win64 => {
+            let codegen = Win64CodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
     }
@@ -329,7 +342,8 @@ fn link_attempt(
     target: Target,
 ) -> Result<(), String> {
     // The C compiler that assembles and links. For AArch64 this is the
-    // cross-compiler (plus its sysroot); for x86-64 it is the host `cc`.
+    // cross-compiler (plus its sysroot); for Win64 the MinGW cross-compiler;
+    // for x86-64 it is the host `cc`.
     let (cc, sysroot): (String, Option<String>) = match target {
         Target::X86_64 => ("cc".to_string(), None),
         Target::Aarch64 => (
@@ -337,14 +351,25 @@ fn link_attempt(
                 .unwrap_or_else(|_| "aarch64-linux-gnu-gcc".to_string()),
             std::env::var("NEXA_AARCH64_SYSROOT").ok(),
         ),
+        Target::Win64 => (
+            std::env::var("NEXA_WIN64_CC")
+                .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc-posix".to_string()),
+            None,
+        ),
     };
-    let mut args: Vec<String> = vec![
-        // Position-independent executable with full RELRO and an
-        // immediate binding of lazy symbols (hardening; see README).
-        "-pie".to_string(),
-        "-fPIE".to_string(),
-        "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
-    ];
+    // The Linux-only hardening flags (PIE, full RELRO, noexecstack) do not
+    // apply to a Windows PE link; MinGW handles the PE executable.
+    let mut args: Vec<String> = if target == Target::Win64 {
+        vec![]
+    } else {
+        vec![
+            // Position-independent executable with full RELRO and an
+            // immediate binding of lazy symbols (hardening; see README).
+            "-pie".to_string(),
+            "-fPIE".to_string(),
+            "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
+        ]
+    };
     if let Some(root) = &sysroot {
         args.push(format!("--sysroot={}", root));
     }

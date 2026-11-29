@@ -233,6 +233,25 @@ Select the target through the library API
 `qemu-aarch64-static` when the toolchain is present, and passes vacuously
 otherwise.
 
+## Windows x86-64
+
+NEXA also targets 64-bit Windows through a third native backend,
+`src/codegen/win64.rs`, a port of the x86-64 code generator to the
+Windows calling convention: integer arguments in rcx, rdx, r8, r9, float
+arguments in xmm0–xmm3, a 32-byte shadow space below the return address,
+and the same string/array/struct heap layouts, so programs behave
+identically on Linux and Windows. The first four float variables live in
+xmm6–xmm9, which are callee-saved on Windows (unlike Linux), so they are
+never spilled around calls. The runtime helpers call the MinGW CRT
+instead of raw syscalls. UI programs are not supported on Windows yet.
+
+Select the target through the library API
+(`compile_to_binary_for_target(..., Target::Win64)`); the CLI
+`--target` flag is not wired yet. Linking uses the cross-compiler in
+`NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). The
+`tests/win64_test.rs` suite builds small programs and runs them under
+Wine when the toolchain is present, and passes vacuously otherwise.
+
 ## Structs
 
 A struct groups named fields of different types under one name. Field
