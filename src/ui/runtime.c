@@ -471,8 +471,10 @@ void nexa_ui_run(void) {
 
 void nexa_ui_begin_render(void) {
     g_headless_count = 0;
+#ifndef NEXA_UI_NO_GTK
     g_slot_index = 0;
     g_stack_top = 0;
+#endif
 }
 
 void nexa_ui_window(const char *title, int w, int h) {
