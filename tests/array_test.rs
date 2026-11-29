@@ -1,0 +1,406 @@
+//! Array tests: literals, indexing, element assignment, `len`, nested
+//! arrays, bounds traps and the semantic rejections. Assembly assertions
+//! pin the emitted instructions; native runs pin the behavior.
+
+use nexa::{analyze_source, compile_to_assembly, compile_to_binary};
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn asm(source: &str) -> String {
+    compile_to_assembly("test.nexa", source).expect("compiles")
+}
+
+fn accepts(source: &str) {
+    let result = analyze_source("test.nexa", source);
+    assert!(
+        result.is_ok(),
+        "Expected valid source, got: {:?}",
+        result.err()
+    );
+}
+
+fn rejects(source: &str) {
+    let result = analyze_source("test.nexa", source);
+    assert!(
+        result.is_err(),
+        "Expected semantic error, but source was accepted:\n{}",
+        source
+    );
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, "Semantic Error");
+}
+
+fn run_native(name: &str, source: &str) -> Output {
+    let dir = PathBuf::from(format!(
+        "target/array-tests/{}-{}-{}",
+        name,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("program");
+    compile_to_binary(&format!("{}.nexa", name), source, bin.to_str().unwrap())
+        .unwrap_or_else(|e| panic!("compilation failed for {}:\n{}", name, e));
+    let output = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("execute binary");
+    let _ = fs::remove_dir_all(&dir);
+    output
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn reads_elements_and_len() {
+    let out = run_native(
+        "reads",
+        r#"
+let scores = [90, 80, 70]
+print(scores[0])
+print(scores[1])
+print(scores[2])
+print(len(scores))
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "90\n80\n70\n3\n");
+}
+
+#[test]
+fn assigns_elements_in_place() {
+    let out = run_native(
+        "assign",
+        r#"
+var scores = [1, 2, 3]
+scores[1] = 20
+scores[2] = scores[0] + scores[1]
+print(scores[0])
+print(scores[1])
+print(scores[2])
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "1\n20\n21\n");
+}
+
+#[test]
+fn sums_an_array_in_a_loop() {
+    let out = run_native(
+        "sum_loop",
+        r#"
+let scores = [10, 20, 30, 40]
+var total = 0
+var i = 0
+while i < len(scores) {
+    total = total + scores[i]
+    i = i + 1
+}
+print(total)
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "100\n");
+}
+
+#[test]
+fn works_with_strings_and_floats() {
+    let out = run_native(
+        "other_types",
+        r#"
+let words = ["a", "b", "c"]
+print(words[1])
+print(len(words))
+let temps = [1.5, 2.5]
+print(temps[0] + temps[1])
+print(len(temps))
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "b\n3\n4\n2\n");
+}
+
+#[test]
+fn nested_arrays_index_twice() {
+    let out = run_native(
+        "nested",
+        r#"
+let grid = [[1, 2], [3, 4]]
+print(grid[0][1])
+print(grid[1][0])
+grid[1][1] = 9
+print(grid[1][1])
+print(len(grid))
+print(len(grid[0]))
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "2\n3\n9\n2\n2\n");
+}
+
+#[test]
+fn array_parameter_inferred_from_literal_call() {
+    let out = run_native(
+        "param_literal",
+        r#"
+action sum(arr) {
+    var total = 0
+    var i = 0
+    while i < len(arr) {
+        total = total + arr[i]
+        i = i + 1
+    }
+    print(total)
+}
+sum([5, 6, 7])
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "18\n");
+}
+
+#[test]
+fn array_parameter_inferred_from_variable_call() {
+    let out = run_native(
+        "param_variable",
+        r#"
+action first(arr) {
+    print(arr[0])
+}
+let scores = [42, 43]
+first(scores)
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "42\n");
+}
+
+#[test]
+fn array_parameter_inferred_from_element_write() {
+    let out = run_native(
+        "param_write",
+        r#"
+action set_first(arr) {
+    arr[0] = 99
+}
+let scores = [1, 2, 3]
+set_first(scores)
+print(scores[0])
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "99\n");
+}
+
+#[test]
+fn len_works_on_strings_too() {
+    let out = run_native(
+        "len_string",
+        r#"
+print(len("hello"))
+print(len(""))
+"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "5\n0\n");
+}
+
+#[test]
+fn out_of_bounds_traps() {
+    let out = run_native(
+        "oob",
+        r#"
+let a = [1, 2, 3]
+print(a[3])
+"#,
+    );
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index out of bounds"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn negative_index_traps() {
+    let out = run_native(
+        "negative",
+        r#"
+let a = [1, 2, 3]
+print(a[0 - 1])
+"#,
+    );
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index out of bounds"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn out_of_bounds_store_traps() {
+    let out = run_native(
+        "oob_store",
+        r#"
+var a = [1, 2, 3]
+a[3] = 9
+print(a[0])
+"#,
+    );
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index out of bounds"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn rejects_mixed_element_types() {
+    rejects(
+        r#"
+let a = [1, "x"]
+print(a[0])
+"#,
+    );
+}
+
+#[test]
+fn rejects_empty_array_literal() {
+    rejects(
+        r#"
+let a = []
+print(len(a))
+"#,
+    );
+}
+
+#[test]
+fn rejects_indexing_a_non_array() {
+    rejects(
+        r#"
+let x = 5
+print(x[0])
+"#,
+    );
+}
+
+#[test]
+fn rejects_non_int_index() {
+    rejects(
+        r#"
+let a = [1, 2]
+print(a["x"])
+"#,
+    );
+}
+
+#[test]
+fn rejects_wrong_element_type_on_assign() {
+    rejects(
+        r#"
+var a = [1, 2]
+a[0] = "x"
+"#,
+    );
+}
+
+#[test]
+fn rejects_printing_an_array() {
+    rejects(
+        r#"
+let a = [1, 2]
+print(a)
+"#,
+    );
+}
+
+#[test]
+fn rejects_comparing_arrays() {
+    rejects(
+        r#"
+let a = [1, 2]
+let b = [1, 2]
+print(a == b)
+"#,
+    );
+}
+
+#[test]
+fn rejects_uninferrable_array_parameter() {
+    // The parameter is indexed, but no call site pins down its element
+    // type, so the compiler must say so instead of guessing.
+    rejects(
+        r#"
+action first(arr) {
+    print(arr[0])
+}
+"#,
+    );
+}
+
+#[test]
+fn accepts_len_on_string_parameter() {
+    accepts(
+        r#"
+action shout(msg) {
+    print(len(msg))
+}
+shout("hi")
+"#,
+    );
+}
+
+#[test]
+fn index_load_uses_bounds_checked_load() {
+    let out = asm(
+        r#"
+let a = [1, 2, 3]
+print(a[1])
+"#,
+    );
+    assert!(
+        out.contains("cmp rax, [rbx - 24]"),
+        "index load compares against the header length"
+    );
+    assert!(
+        out.contains("lea rdi, [rip + .Lerr_index]"),
+        "index load traps on out-of-bounds"
+    );
+    assert!(
+        out.contains("mov rax, [rbx + rax * 8]"),
+        "index load reads the element slot"
+    );
+}
+
+#[test]
+fn array_literal_allocates_header_and_data() {
+    let out = asm(
+        r#"
+let a = [10, 20]
+print(a[0])
+"#,
+    );
+    assert!(out.contains("call malloc"), "array literal allocates");
+    assert!(
+        out.contains("mov qword ptr [rax], 2"),
+        "array literal stores its length in the header"
+    );
+    assert!(
+        out.contains("lea rax, [rax + 24]"),
+        "array value is the data pointer past the header"
+    );
+}

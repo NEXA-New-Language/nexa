@@ -21,12 +21,35 @@ pub struct AnalyzedProgram {
     /// native backend stores these in a global state array instead of the
     /// stack frame, so handlers and the render function can share them.
     pub state_slots: HashSet<usize>,
+    /// Struct declarations, by name, in declaration order of their fields.
+    /// The native backend uses this to lay out struct values and to emit
+    /// a release helper per struct type.
+    pub structs: HashMap<String, StructDef>,
+}
+
+/// A struct declaration's resolved fields: (field name, field type).
+#[derive(Debug, Clone)]
+pub struct StructDef {
+    pub fields: Vec<(String, Type)>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActionSignature {
     pub params: Vec<Type>,
     pub ret: Type,
+}
+
+/// Where a `return` statement is allowed to appear, and what it may return.
+/// The analyzer tracks this while walking action and handler bodies.
+#[derive(Clone)]
+enum RetContext {
+    /// Top level of a program: `return` is not allowed at all.
+    TopLevel,
+    /// A UI event handler: only a bare `return` (early exit) is allowed.
+    Handler,
+    /// Inside an action: the action's inferred return type.
+    Action(Type),
 }
 
 #[derive(Clone)]
@@ -46,6 +69,11 @@ pub struct SemanticAnalyzer {
     action_seen: HashMap<String, usize>,
     analyzed: Option<AnalyzedProgram>,
     state_slots: HashSet<usize>,
+    /// Struct declarations, by name. Resolved before inference, so a
+    /// struct literal's type and a field access's type are known while
+    /// inferring action parameters.
+    structs: HashMap<String, StructDef>,
+    ret_context: RetContext,
 }
 
 impl SemanticAnalyzer {
@@ -58,6 +86,8 @@ impl SemanticAnalyzer {
             action_seen: HashMap::new(),
             analyzed: None,
             state_slots: HashSet::new(),
+            structs: HashMap::new(),
+            ret_context: RetContext::TopLevel,
         }
     }
 
@@ -72,11 +102,13 @@ impl SemanticAnalyzer {
         self.actions.clear();
         self.action_seen.clear();
         self.state_slots.clear();
+        self.structs.clear();
 
         // A UI application is the whole program (spec section 7), apart from
-        // action declarations — which is how a UI program shares code, and
-        // how its handlers call overloaded helpers. Ordinary top-level
-        // statements cannot be mixed with an app.
+        // action and struct declarations — which is how an imported helper
+        // file shares code with a UI program, and how its handlers call
+        // overloaded helpers. Ordinary top-level statements cannot be mixed
+        // with an app.
         if let Some((app_index, _)) = program
             .statements
             .iter()
@@ -84,7 +116,10 @@ impl SemanticAnalyzer {
             .find(|(_, s)| matches!(s, Stmt::UiApp { .. }))
         {
             for (i, stmt) in program.statements.iter().enumerate() {
-                if i != app_index && !matches!(stmt, Stmt::Action { .. }) {
+                if i != app_index
+                    && !matches!(stmt, Stmt::Action { .. } | Stmt::StructDecl { .. })
+                {
+                    self.set_source_file(program, i);
                     return Err(self.error(
                         stmt.span(),
                         "A UI program can only contain the app and action declarations.",
@@ -94,10 +129,18 @@ impl SemanticAnalyzer {
             }
         }
 
+        // Struct declarations are resolved before inference: a struct
+        // literal's type and a field access's type must be known while
+        // inferring action parameters. Field types are resolved after all
+        // names are collected, so a struct may refer to one declared
+        // later in the program.
+        self.resolve_structs(program)?;
+
         let mut declarations = Vec::new();
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" {
                     return Err(self.error(
                         name.span,
                         format!("The name '{}' is reserved.", name.name),
@@ -134,10 +177,12 @@ impl SemanticAnalyzer {
             actions: self.actions.clone(),
             call_targets: self.call_targets.clone(),
             state_slots: HashSet::new(),
+            structs: self.structs.clone(),
         };
         self.analyzed = Some(analyzed);
 
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             self.analyze_stmt(stmt)?;
         }
 
@@ -146,13 +191,108 @@ impl SemanticAnalyzer {
         Ok(analyzed)
     }
 
+    /// Point diagnostics at the file a top-level statement came from (the
+    /// module loader records one per statement; a program parsed from a
+    /// single source repeats that file, so this is a no-op there).
+    fn set_source_file(&mut self, program: &Program, index: usize) {
+        if let Some(file) = program.sources.get(index) {
+            self.file_name = file.clone();
+        }
+    }
+
+    /// Collect the top-level struct declarations and resolve their field
+    /// types. Names are collected first, so a struct may refer to one
+    /// declared later; a field type that names no known type is an error.
+    fn resolve_structs(&mut self, program: &Program) -> Result<(), Diagnostic> {
+        let mut decls: Vec<(&Ident, &[StructField], Span)> = Vec::new();
+        for (i, stmt) in program.statements.iter().enumerate() {
+            if let Stmt::StructDecl {
+                name, fields, span,
+            } = stmt
+            {
+                self.set_source_file(program, i);
+                if self.structs.contains_key(&name.name) || decls.iter().any(|(n, _, _)| n.name == name.name) {
+                    return Err(self.error(
+                        name.span,
+                        format!("Struct '{}' is already declared.", name.name),
+                        Some("Choose another struct name.".into()),
+                    ));
+                }
+                let mut seen = Vec::new();
+                for field in fields {
+                    if seen.contains(&field.name.name) {
+                        return Err(self.error(
+                            field.name.span,
+                            format!(
+                                "Struct '{}' has two fields named '{}'.",
+                                name.name, field.name.name
+                            ),
+                            None,
+                        ));
+                    }
+                    seen.push(field.name.name.clone());
+                }
+                decls.push((name, fields.as_slice(), *span));
+            }
+        }
+        // Register the names first so field types may refer forward.
+        for (name, _, span) in &decls {
+            self.structs.insert(
+                name.name.clone(),
+                StructDef {
+                    fields: Vec::new(),
+                    span: *span,
+                },
+            );
+        }
+        for (name, fields, _) in &decls {
+            let mut resolved = Vec::new();
+            for field in fields.iter() {
+                let ty = self.resolve_type_name(&field.ty_name)?;
+                resolved.push((field.name.name.clone(), ty));
+            }
+            self.structs.get_mut(&name.name).unwrap().fields = resolved;
+        }
+        Ok(())
+    }
+
+    /// A field type name: `Int`, `Float`, `String`, `Bool`, or a struct
+    /// name declared in this program.
+    fn resolve_type_name(&self, ty_name: &Ident) -> Result<Type, Diagnostic> {
+        match ty_name.name.as_str() {
+            "Int" => Ok(Type::Int),
+            "Float" => Ok(Type::Float),
+            "String" => Ok(Type::String),
+            "Bool" => Ok(Type::Bool),
+            other => {
+                if self.structs.contains_key(other) {
+                    Ok(Type::Struct(other.to_string()))
+                } else {
+                    Err(self.error(
+                        ty_name.span,
+                        format!("Unknown type '{}'.", other),
+                        Some("Use Int, Float, String, Bool, or a declared struct name.".into()),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// The fields of a struct type, if the type is a struct.
+    fn struct_fields(&self, ty: &Type) -> Option<&Vec<(String, Type)>> {
+        match ty {
+            Type::Struct(name) => self.structs.get(name).map(|d| &d.fields),
+            _ => None,
+        }
+    }
+
     fn infer_actions(
         &mut self,
         declarations: &[(&Ident, &[Ident], &Stmt)],
         program: &Program,
     ) -> Result<HashMap<String, Vec<ActionSignature>>, Diagnostic> {
         let mut solver = Inference::default();
-        let top_scope = infer_top_scope(program);
+        let top_scope = infer_top_scope(program, &self.structs);
 
         // Group the definitions by name, in definition order: each one is
         // an overload, and its parameters get their own solver entries.
@@ -168,8 +308,8 @@ impl SemanticAnalyzer {
             let oi = *overload_index.entry(name.name.clone()).or_insert(0);
             overload_index.insert(name.name.clone(), oi + 1);
             let mut param_ids = Vec::new();
-            for (index, _) in params.iter().enumerate() {
-                solver.add_param(&name.name, oi, index);
+            for (index, param) in params.iter().enumerate() {
+                solver.add_param(&name.name, oi, index, &param.name);
                 param_ids.push(
                     solver.ids[&(name.name.clone(), oi, index)],
                 );
@@ -196,6 +336,7 @@ impl SemanticAnalyzer {
                         scope: top_scope.clone(),
                         solver: &mut solver,
                         resolver: &mut resolver,
+                        structs: &self.structs,
                     };
                     for statement in &body.statements {
                         ctx.walk_stmt(statement);
@@ -211,6 +352,7 @@ impl SemanticAnalyzer {
                         scope: top_scope.clone(),
                         solver: &mut solver,
                         resolver: &mut resolver,
+                        structs: &self.structs,
                     };
                     ctx.walk_stmt(stmt);
                 }
@@ -233,11 +375,54 @@ impl SemanticAnalyzer {
                         callee
                     ),
                     Some("Make the overloads' parameter types differ, or pass arguments of a known type.".into()),
-                ));
-            }
+                ));            }
         }
 
         solver.solve()?;
+
+        // Two overloads of one name with identical parameter types can
+        // never be told apart, so they are an error. This also keeps the
+        // old "duplicate action" rejection for identical definitions,
+        // including across imported files.
+        let mut seen: HashMap<String, Vec<Vec<Type>>> = HashMap::new();
+        for (name, oi, params, stmt) in &overload_decls {
+            let types: Vec<Type> = params
+                .iter()
+                .enumerate()
+                .map(|(i, _)| solver.param_type(name, *oi, i))
+                .collect();
+            let prev = seen.entry(name.to_string()).or_default();
+            if prev.iter().any(|t| *t == types) {
+                let file = program
+                    .statements
+                    .iter()
+                    .position(|s| std::ptr::eq(s, *stmt))
+                    .and_then(|i| program.sources.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| "<inference>".to_string());
+                return Err(Diagnostic::error(
+                    "Semantic Error",
+                    &file,
+                    stmt.span(),
+                    format!(
+                        "Action '{}' has two overloads with the same parameter types.",
+                        name
+                    ),
+                    Some("Give the overloads different parameter types, or remove one.".into()),
+                ));
+            }
+            prev.push(types);
+        }
+
+        // A return type is inferred per overload from the `return`
+        // statements in that overload's body.
+        let ret_types = infer_return_types(
+            &overload_decls,
+            program,
+            &solver,
+            &resolver.resolved,
+            &self.structs,
+        )?;
 
         let mut result: HashMap<String, Vec<ActionSignature>> = HashMap::new();
         for (name, oi, params, _) in &overload_decls {
@@ -248,7 +433,10 @@ impl SemanticAnalyzer {
                 .collect();
             result.entry(name.to_string()).or_default().push(ActionSignature {
                 params: types,
-                ret: Type::Void,
+                ret: ret_types
+                    .get(&(name.to_string(), *oi))
+                    .cloned()
+                    .unwrap_or(Type::Void),
             });
         }
         // Record the resolutions for the main pass and the code generator.
@@ -258,38 +446,160 @@ impl SemanticAnalyzer {
 
     fn analyze_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         match stmt {
+            Stmt::Import { span, .. } => {
+                // The module loader removes top-level imports before
+                // analysis, so one that reaches here is either nested
+                // inside an action (scopes.len() > 1) or the program was
+                // analyzed from a bare source string without a file.
+                if self.scopes.len() == 1 {
+                    return Err(self.error(
+                        *span,
+                        "import requires a file: it cannot be resolved from a bare source string.",
+                        Some("Build the project with `nexa build`, or use the file-based API.".into()),
+                    ));
+                }
+                return Err(self.error(
+                    *span,
+                    "import is only allowed at the top level of a file.",
+                    Some("Move the import out of the action body.".into()),
+                ));
+            }
             Stmt::Let { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, false, *span)?;
             }
             Stmt::Var { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, true, *span)?;
             }
             Stmt::Const { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
+                if ty == Type::Void {
+                    return Err(self.error(
+                        *span,
+                        "Cannot use a void value.",
+                        Some("Only actions that return a value can be used in an expression.".into()),
+                    ));
+                }
                 self.declare(name, ty, false, *span)?;
+            }
+            Stmt::StructDecl { name, span, .. } => {
+                // Resolved by resolve_structs before inference; a struct
+                // declaration nested in a block is not supported.
+                if self.scopes.len() != 1 {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "Struct '{}' must be declared at the top level.",
+                            name.name
+                        ),
+                        None,
+                    ));
+                }
             }
             Stmt::Assign { target, value, .. } => {
                 let value_type = self.analyze_expr(value)?;
-                let variable = self.lookup_variable(&target.name).ok_or_else(|| {
-                    self.error(
-                        target.span,
-                        format!("Undefined variable '{}'.", target.name),
-                        Some("Declare the variable before assigning to it.".into()),
-                    )
-                })?;
-                if !variable.mutable {
-                    return Err(self.error(
-                        target.span,
-                        format!("Cannot assign to immutable variable '{}'.", target.name),
-                        Some("Use 'var' when the variable needs reassignment.".into()),
-                    ));
+                match target {
+                    Expr::Variable { name } => {
+                        let variable = self.lookup_variable(&name.name).ok_or_else(|| {
+                            self.error(
+                                name.span,
+                                format!("Undefined variable '{}'.", name.name),
+                                Some("Declare the variable before assigning to it.".into()),
+                            )
+                        })?;
+                        if !variable.mutable {
+                            return Err(self.error(
+                                name.span,
+                                format!("Cannot assign to immutable variable '{}'.", name.name),
+                                Some("Use 'var' when the variable needs reassignment.".into()),
+                            ));
+                        }
+                        if variable.ty != value_type {
+                            return Err(self.type_error(name.span, &variable.ty, &value_type));
+                        }
+                        self.record_binding(name.span, variable.slot);
+                    }
+                    Expr::Field { base, field, span } => {
+                        // Field assignment mutates the heap object, not the
+                        // binding, so the base variable need not be mutable
+                        // (like element assignment through a `let` binding).
+                        let base_type = self.analyze_expr(base)?;
+                        let fields = self.struct_fields(&base_type).ok_or_else(|| {
+                            self.error(
+                                *span,
+                                "Field assignment requires a struct value.",
+                                Some("Assign to a variable, or to a field of a struct.".into()),
+                            )
+                        })?;
+                        let field_ty = fields
+                            .iter()
+                            .find(|(n, _)| n == &field.name)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| {
+                                self.error(
+                                    field.span,
+                                    format!(
+                                        "Struct '{}' has no field '{}'.",
+                                        match &base_type {
+                                            Type::Struct(n) => n.clone(),
+                                            _ => unreachable!(),
+                                        },
+                                        field.name
+                                    ),
+                                    None,
+                                )
+                            })?;
+                        if field_ty != value_type {
+                            return Err(self.type_error(field.span, &field_ty, &value_type));
+                        }
+                    }
+                    Expr::Index {
+                        base, index, span, ..
+                    } => {
+                        // Element assignment: `a[i] = v`. The elements are
+                        // mutable through the array reference even when the
+                        // binding itself is `let` (only rebinding is
+                        // immutable), so no mutability check on the base.
+                        let base_type = self.analyze_expr(base)?;
+                        let elem_type = match &base_type {
+                            Type::Array(elem) => (**elem).clone(),
+                            other => {
+                                return Err(self.error(
+                                    *span,
+                                    format!("Cannot index a non-array value of type {:?}.", other),
+                                    Some("Indexing needs an array, e.g. a[0].".into()),
+                                ));
+                            }
+                        };
+                        let index_type = self.analyze_expr(index)?;
+                        self.require_type(&index_type, &Type::Int, index.span())?;
+                        if elem_type != value_type {
+                            return Err(self.type_error(value.span(), &elem_type, &value_type));
+                        }
+                    }
+                    other => {
+                        return Err(self.error(
+                            other.span(),
+                            "Invalid assignment target.",
+                            Some("Assign to a variable (x = ...), a struct field (p.x = ...) or an array element (a[i] = ...).".into()),
+                        ));
+                    }
                 }
-                if variable.ty != value_type {
-                    return Err(self.type_error(target.span, &variable.ty, &value_type));
-                }
-                self.record_binding(target.span, variable.slot);
             }
             Stmt::Action {
                 name, params, body, ..
@@ -304,6 +614,10 @@ impl SemanticAnalyzer {
                 let index = *self.action_seen.entry(name.name.clone()).or_insert(0);
                 self.action_seen.insert(name.name.clone(), index + 1);
                 let signature = self.actions.get(&name.name).cloned().unwrap()[index].clone();
+                let prev_context = std::mem::replace(
+                    &mut self.ret_context,
+                    RetContext::Action(signature.ret.clone()),
+                );
                 self.push_scope();
                 for (param, ty) in params.iter().zip(signature.params.iter()) {
                     self.declare(param, ty.clone(), true, param.span)?;
@@ -312,6 +626,66 @@ impl SemanticAnalyzer {
                     self.analyze_stmt(statement)?;
                 }
                 self.pop_scope();
+                self.ret_context = prev_context;
+                if signature.ret != Type::Void && !block_definitely_returns(body) {
+                    return Err(self.error(
+                        name.span,
+                        format!(
+                            "Action '{}' may finish without returning a value.",
+                            name.name
+                        ),
+                        Some(
+                            "Add a return at the end of the action, or make every branch return a value."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+            Stmt::Return { value, span } => {
+                // Clone the context: analyzing the returned expression
+                // needs `&mut self`, which cannot coexist with a borrow
+                // of the context.
+                let ctx = self.ret_context.clone();
+                match (&ctx, value) {
+                    (RetContext::TopLevel, _) => {
+                        return Err(self.error(
+                            *span,
+                            "return outside of an action.",
+                            Some("Move the return inside an action.".into()),
+                        ));
+                    }
+                    (RetContext::Handler, Some(_)) => {
+                        return Err(self.error(
+                            *span,
+                            "An event handler cannot return a value.",
+                            Some(
+                                "Handlers run for their side effects; store the value in a state variable instead."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    (RetContext::Handler, None) => {}
+                    (RetContext::Action(ret), None) => {
+                        if *ret != Type::Void {
+                            return Err(self.error(
+                                *span,
+                                format!("Action returns {:?}, but this return has no value.", ret),
+                                None,
+                            ));
+                        }
+                    }
+                    (RetContext::Action(ret), Some(expr)) => {
+                        let ty = self.analyze_expr(expr)?;
+                        if ty == Type::Void {
+                            return Err(self.error(
+                                expr.span(),
+                                "Cannot return a void value.",
+                                None,
+                            ));
+                        }
+                        self.require_type(&ty, ret, expr.span())?;
+                    }
+                }
             }
             Stmt::If {
                 condition,
@@ -380,12 +754,12 @@ impl SemanticAnalyzer {
         for state in &app.states {
             let ty = self.analyze_expr(&state.value)?;
             match ty {
-                Type::Int | Type::Float | Type::String | Type::Bool => {}
+                Type::Int | Type::Float | Type::String | Type::Bool | Type::Struct(_) => {}
                 _ => {
                     return Err(self.error(
                         state.value.span(),
                         format!(
-                            "state '{}' must start as Int, Float, String or Bool, found {:?}.",
+                            "state '{}' must start as Int, Float, String, Bool or a struct, found {:?}.",
                             state.name.name, ty
                         ),
                         None,
@@ -649,6 +1023,7 @@ impl SemanticAnalyzer {
         body: &Block,
         param: Option<(&Ident, Type)>,
     ) -> Result<(), Diagnostic> {
+        let prev_context = std::mem::replace(&mut self.ret_context, RetContext::Handler);
         self.push_scope();
         if let Some((name, ty)) = param {
             self.declare(name, ty, true, name.span)?;
@@ -657,6 +1032,7 @@ impl SemanticAnalyzer {
             self.analyze_stmt(stmt)?;
         }
         self.pop_scope();
+        self.ret_context = prev_context;
         Ok(())
     }
 
@@ -736,6 +1112,24 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
+                        if matches!(left_type, Type::Struct(_))
+                            || matches!(right_type, Type::Struct(_))
+                        {
+                            return Err(self.error(
+                                *span,
+                                "Struct values cannot be compared with == yet.",
+                                Some("Compare their fields instead.".into()),
+                            ));
+                        }
+                        if matches!(left_type, Type::Array(_))
+                            || matches!(right_type, Type::Array(_))
+                        {
+                            return Err(self.error(
+                                *span,
+                                "Arrays cannot be compared with == yet.",
+                                Some("Compare their elements instead, e.g. a[0] == b[0].".into()),
+                            ));
+                        }
                         if left_type == right_type && left_type != Type::Void {
                             Type::Bool
                         } else {
@@ -790,7 +1184,44 @@ impl SemanticAnalyzer {
                     if argument_type == Type::Void {
                         return Err(self.error(args[0].span(), "Cannot print a void value.", None));
                     }
+                    if matches!(argument_type, Type::Struct(_)) {
+                        return Err(self.error(
+                            args[0].span(),
+                            "Cannot print a struct value.",
+                            Some("Print a field instead, e.g. `print(point.x)`."
+                                .into()),
+                        ));
+                    }
+                    if matches!(argument_type, Type::Array(_)) {
+                        return Err(self.error(
+                            args[0].span(),
+                            "Cannot print an array value.",
+                            Some("Print its elements instead, e.g. print(a[0]).".into()),
+                        ));
+                    }
                     Type::Void
+                } else if callee.name == "len" {
+                    // `len` accepts arrays (length header) and strings
+                    // (NUL-terminated); the code generator picks the right
+                    // way to read the length from the argument's type.
+                    if args.len() != 1 {
+                        return Err(self.error(
+                            *span,
+                            "len() requires exactly one argument.",
+                            Some("Example: len(scores)".into()),
+                        ));
+                    }
+                    let argument_type = self.analyze_expr(&args[0])?;
+                    match argument_type {
+                        Type::Array(_) | Type::String => Type::Int,
+                        other => {
+                            return Err(self.error(
+                                args[0].span(),
+                                format!("len() requires an array or a string, found {:?}.", other),
+                                None,
+                            ));
+                        }
+                    }
                 } else {
                     let overloads = self.actions.get(&callee.name).cloned().ok_or_else(|| {
                         self.error(
@@ -828,8 +1259,133 @@ impl SemanticAnalyzer {
                             return Err(self.type_error(arg.span(), expected, &actual));
                         }
                     }
-                    Type::Void
+                    signature.ret.clone()
                 }
+            }
+            Expr::StructLit { name, fields, span } => {
+                let def = self.structs.get(&name.name).cloned().ok_or_else(|| {
+                    self.error(
+                        name.span,
+                        format!("Undefined struct '{}'.", name.name),
+                        Some("Declare the struct with `struct Name { ... }` first.".into()),
+                    )
+                })?;
+                // Every declared field exactly once.
+                for (decl_name, decl_ty) in &def.fields {
+                    let provided: Vec<&Expr> = fields
+                        .iter()
+                        .filter(|(n, _)| &n.name == decl_name)
+                        .map(|(_, v)| v)
+                        .collect();
+                    if provided.len() != 1 {
+                        return Err(self.error(
+                            *span,
+                            format!(
+                                "Struct '{}' field '{}' must be given exactly once.",
+                                name.name, decl_name
+                            ),
+                            None,
+                        ));
+                    }
+                    let actual = self.analyze_expr(provided[0])?;
+                    if actual != *decl_ty {
+                        return Err(self.type_error(provided[0].span(), decl_ty, &actual));
+                    }
+                }
+                for (field_name, _) in fields {
+                    if !def.fields.iter().any(|(n, _)| n == &field_name.name) {
+                        return Err(self.error(
+                            field_name.span,
+                            format!(
+                                "Struct '{}' has no field '{}'.",
+                                name.name, field_name.name
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                Type::Struct(name.name.clone())
+            }
+            Expr::Field { base, field, span } => {
+                let base_type = self.analyze_expr(base)?;
+                let fields = self.struct_fields(&base_type).ok_or_else(|| {
+                    self.error(
+                        *span,
+                        "Field access requires a struct value.",
+                        Some("Use '.' on a struct value, e.g. `point.x`.".into()),
+                    )
+                })?;
+                fields
+                    .iter()
+                    .find(|(n, _)| n == &field.name)
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        self.error(
+                            field.span,
+                            format!(
+                                "Struct '{}' has no field '{}'.",
+                                match &base_type {
+                                    Type::Struct(n) => n.clone(),
+                                    _ => unreachable!(),
+                                },
+                                field.name
+                            ),
+                            None,
+                        )
+                    })?
+            }
+            Expr::Array { elements, span } => {
+                if elements.is_empty() {
+                    return Err(self.error(
+                        *span,
+                        "Cannot infer the element type of an empty array literal.",
+                        Some("Write at least one element, e.g. [0].".into()),
+                    ));
+                }
+                let mut elem_type = None;
+                for element in elements {
+                    let ty = self.analyze_expr(element)?;
+                    if ty == Type::Void {
+                        return Err(self.error(
+                            element.span(),
+                            "Cannot use a void value.",
+                            None,
+                        ));
+                    }
+                    match &elem_type {
+                        None => elem_type = Some(ty),
+                        Some(first) if *first == ty => {}
+                        Some(first) => {
+                            return Err(self.error(
+                                element.span(),
+                                format!(
+                                    "Array elements must all have the same type: expected {:?}, found {:?}.",
+                                    first, ty
+                                ),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                Type::Array(Box::new(elem_type.unwrap()))
+            }
+            Expr::Index {
+                base, index, span, ..
+            } => {
+                let base_type = self.analyze_expr(base)?;
+                let elem_type = match &base_type {
+                    Type::Array(elem) => (**elem).clone(),
+                    other => {
+                        return Err(self.error(
+                            *span,
+                            format!("Cannot index a non-array value of type {:?}.", other),
+                            Some("Indexing needs an array, e.g. a[0].".into()),
+                        ));
+                    }
+                };
+                let index_type = self.analyze_expr(index)?;
+                self.require_type(&index_type, &Type::Int, index.span())?;
+                elem_type
             }
         };
         self.analyzed
@@ -930,24 +1486,35 @@ struct Inference {
     parent: Vec<usize>,
     ty: Vec<Option<Type>>,
     numeric: Vec<bool>,
+    /// Set when a parameter is indexed (`arr[i]`) or assigned through an
+    /// index (`arr[i] = v`): it must be an array. If no constraint pins
+    /// down the element type, `solve` reports that instead of guessing.
+    is_array: Vec<bool>,
     allow_call_constraints: Vec<bool>,
     /// (action name, overload index, parameter index) -> union-find id.
     /// Overloads of one name are separate entries: each definition's
     /// parameters are inferred independently, and call sites pick one.
     ids: HashMap<(String, usize, usize), usize>,
+    /// Parameter names, for error messages that name the parameter.
+    param_names: HashMap<(String, usize, usize), String>,
     constraints: Vec<(usize, Type, Span)>,
     conflicts: Vec<(Type, Type, Span)>,
 }
 
 impl Inference {
-    fn add_param(&mut self, action: &str, overload: usize, index: usize) {
+    fn add_param(&mut self, action: &str, overload: usize, index: usize, name: &str) {
         let id = self.parent.len();
         self.parent.push(id);
         self.ty.push(None);
         self.numeric.push(false);
+        self.is_array.push(false);
         self.allow_call_constraints.push(false);
         self.ids
             .insert((action.to_string(), overload, index), id);
+        self.param_names.insert(
+            (action.to_string(), overload, index),
+            name.to_string(),
+        );
     }
 
     fn find(&mut self, id: usize) -> usize {
@@ -972,6 +1539,7 @@ impl Inference {
         }
         self.parent[rb] = ra;
         self.numeric[ra] |= self.numeric[rb];
+        self.is_array[ra] |= self.is_array[rb];
         self.allow_call_constraints[ra] |= self.allow_call_constraints[rb];
         if self.ty[ra].is_none() {
             self.ty[ra] = self.ty[rb].clone();
@@ -996,6 +1564,11 @@ impl Inference {
     fn mark_numeric(&mut self, id: usize) {
         let root = self.find(id);
         self.numeric[root] = true;
+    }
+
+    fn mark_array(&mut self, id: usize) {
+        let root = self.find(id);
+        self.is_array[root] = true;
     }
 
     fn solve(&mut self) -> Result<(), Diagnostic> {
@@ -1051,6 +1624,63 @@ impl Inference {
                 }
             }
         }
+        for i in 0..self.parent.len() {
+            let root = self.find(i);
+            if !self.is_array[root] {
+                continue;
+            }
+            match &self.ty[root] {
+                Some(Type::Array(_)) => {}
+                Some(other) => {
+                    return Err(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        Span::new(0, 0, 1, 1),
+                        format!(
+                            "Action parameter is used both as an array and as {:?}.",
+                            other
+                        ),
+                        Some("Use separate actions for different parameter types.".into()),
+                    ));
+                }
+                None => {
+                    // The parameter is indexed, but nothing pins down its
+                    // element type, so there is no honest default to pick.
+                    // Collect first: the closure below calls self.find,
+                    // which needs unique access to self.
+                    let ids: Vec<((String, usize, usize), usize)> = self
+                        .ids
+                        .iter()
+                        .map(|(k, v)| (k.clone(), *v))
+                        .collect();
+                    let (action, name) = ids
+                        .iter()
+                        .find(|(_, id)| self.find(*id) == root)
+                        .map(|((action, overload, index), _)| {
+                            let name = self
+                                .param_names
+                                .get(&(action.clone(), *overload, *index))
+                                .cloned()
+                                .unwrap_or_else(|| format!("parameter {}", index + 1));
+                            (action.clone(), name)
+                        })
+                        .unwrap_or_else(|| ("<unknown>".to_string(), "parameter 1".to_string()));
+                    return Err(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        Span::new(0, 0, 1, 1),
+                        format!(
+                            "Cannot infer the element type of array parameter '{}' of action '{}'.",
+                            name, action
+                        ),
+                        Some(
+                            "Pass an array literal (e.g. [1, 2, 3]) or a variable with a known element type at the call site."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1100,6 +1730,9 @@ struct InferCtx<'a> {
     scope: HashMap<String, Type>,
     solver: &'a mut Inference,
     resolver: &'a mut OverloadResolver,
+    /// Struct declarations, for resolving a struct literal's type and a
+    /// field access's type while inferring parameters.
+    structs: &'a HashMap<String, StructDef>,
 }
 
 impl<'a> InferCtx<'a> {
@@ -1117,6 +1750,7 @@ impl<'a> InferCtx<'a> {
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
@@ -1127,10 +1761,43 @@ impl<'a> InferCtx<'a> {
             }
             Stmt::Assign { target, value, .. } => {
                 self.walk_expr(value);
-                if let Some(id) = self.param_id(&target.name) {
-                    if let Some(t) = self.simple_type(value) {
-                        self.solver.constrain(id, t, target.span);
+                match target {
+                    Expr::Variable { name } => {
+                        if let Some(id) = self.param_id(&name.name) {
+                            if let Some(t) = self.simple_type(value) {
+                                self.solver.constrain(id, t, name.span);
+                            }
+                        }
                     }
+                    Expr::Field { base, .. } => {
+                        // Walk the base (a call in it must be recorded).
+                        // The value's type constrains the field, not the
+                        // parameter directly: the parameter's struct type
+                        // is pinned by the call site.
+                        self.walk_expr(base);
+                    }
+                    Expr::Index { base, index, .. } => {
+                        // `a[i] = v`: the index must be Int, and the value
+                        // pins down the array's element type.
+                        self.walk_expr(index);
+                        if let Some(id) = variable_param(index).and_then(|n| self.param_id(n)) {
+                            self.solver.constrain(id, Type::Int, index.span());
+                        }
+                        if let Expr::Variable { name } = base.as_ref() {
+                            if let Some(id) = self.param_id(&name.name) {
+                                self.solver.mark_array(id);
+                                if let Some(t) = self.simple_type(value) {
+                                    self.solver.constrain(
+                                        id,
+                                        Type::Array(Box::new(t)),
+                                        name.span,
+                                    );
+                                }
+                            }
+                        }
+                        self.walk_expr(base);
+                    }
+                    _ => {}
                 }
             }
             Stmt::Expr(expr) => self.walk_expr(expr),
@@ -1171,6 +1838,13 @@ impl<'a> InferCtx<'a> {
                 }
                 for s in &body.statements {
                     self.walk_stmt(s);
+                }
+            }
+            Stmt::Return { value, .. } => {
+                // A return expression constrains the parameters it uses, just
+                // like any other expression (e.g. `return a + b`).
+                if let Some(expr) = value {
+                    self.walk_expr(expr);
                 }
             }
             Stmt::Action { .. } => {}
@@ -1348,7 +2022,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" {
                     return;
                 }
                 // Record the call site (once) for the unresolved check.
@@ -1471,6 +2145,32 @@ impl<'a> InferCtx<'a> {
                 }
                 self.resolver.resolved.insert(*span, target);
             }
+            Expr::StructLit { fields, .. } => {
+                for (_, value) in fields {
+                    self.walk_expr(value);
+                }
+            }
+            Expr::Field { base, .. } => {
+                self.walk_expr(base);
+            }
+            Expr::Index { base, index, .. } => {
+                // `a[i]`: the base is an array, the index is an Int.
+                self.walk_expr(base);
+                self.walk_expr(index);
+                if let Some(id) = variable_param(index).and_then(|n| self.param_id(n)) {
+                    self.solver.constrain(id, Type::Int, index.span());
+                }
+                if let Expr::Variable { name } = base.as_ref() {
+                    if let Some(id) = self.param_id(&name.name) {
+                        self.solver.mark_array(id);
+                    }
+                }
+            }
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.walk_expr(element);
+                }
+            }
             _ => {}
         }
     }
@@ -1488,6 +2188,21 @@ impl<'a> InferCtx<'a> {
                 ids.extend(self.add_param_ids(right));
             }
             Expr::Unary { expr, .. } => ids.extend(self.add_param_ids(expr)),
+            Expr::Field { base, .. } => ids.extend(self.add_param_ids(base)),
+            Expr::StructLit { fields, .. } => {
+                for (_, value) in fields {
+                    ids.extend(self.add_param_ids(value));
+                }
+            }
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    ids.extend(self.add_param_ids(element));
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                ids.extend(self.add_param_ids(base));
+                ids.extend(self.add_param_ids(index));
+            }
             _ => {}
         }
         ids
@@ -1531,6 +2246,35 @@ impl<'a> InferCtx<'a> {
                     _ => Some(Type::Bool),
                 }
             }
+            Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
+            Expr::Field { base, field, .. } => {
+                let base_ty = self.simple_type(base)?;
+                match base_ty {
+                    Type::Struct(ref n) => self.structs.get(n).and_then(|d| {
+                        d.fields
+                            .iter()
+                            .find(|(f, _)| f == &field.name)
+                            .map(|(_, t)| t.clone())
+                    }),
+                    _ => None,
+                }
+            }
+            Expr::Array { elements, .. } => {
+                let mut elem_type = None;
+                for element in elements {
+                    let ty = self.simple_type(element)?;
+                    match &elem_type {
+                        None => elem_type = Some(ty),
+                        Some(first) if *first == ty => {}
+                        Some(_) => return None,
+                    }
+                }
+                elem_type.map(|t| Type::Array(Box::new(t)))
+            }
+            Expr::Index { base, .. } => match self.simple_type(base)? {
+                Type::Array(elem) => Some(*elem),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1539,14 +2283,17 @@ impl<'a> InferCtx<'a> {
 /// Types of the top-level variables, computed in program order. The
 /// inference walker seeds its scope with these, so a call argument that is
 /// a top-level variable (or an expression over one) has a known type.
-fn infer_top_scope(program: &Program) -> HashMap<String, Type> {
+fn infer_top_scope(
+    program: &Program,
+    structs: &HashMap<String, StructDef>,
+) -> HashMap<String, Type> {
     let mut scope = HashMap::new();
     for stmt in &program.statements {
         if let Stmt::Let { name, value, .. }
         | Stmt::Var { name, value, .. }
         | Stmt::Const { name, value, .. } = stmt
         {
-            if let Some(t) = simple_expr_type(value, &scope) {
+            if let Some(t) = simple_expr_type(value, &scope, structs) {
                 scope.insert(name.name.clone(), t);
             }
         }
@@ -1558,7 +2305,11 @@ fn infer_top_scope(program: &Program) -> HashMap<String, Type> {
 /// literals, variables already in scope, and same-typed binary operations.
 /// Calls have no value on this branch (all actions are void), so they
 /// contribute nothing.
-fn simple_expr_type(expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> {
+fn simple_expr_type(
+    expr: &Expr,
+    scope: &HashMap<String, Type>,
+    structs: &HashMap<String, StructDef>,
+) -> Option<Type> {
     match expr {
         Expr::Literal { lit, .. } => Some(match lit {
             Literal::Int(_) => Type::Int,
@@ -1567,15 +2318,15 @@ fn simple_expr_type(expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> 
             Literal::Bool(_) => Type::Bool,
         }),
         Expr::Variable { name } => scope.get(&name.name).cloned(),
-        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope).map(|t| match op {
+        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope, structs).map(|t| match op {
             UnaryOp::Not => Type::Bool,
             UnaryOp::Negate => t,
         }),
         Expr::Binary {
             left, op, right, ..
         } => {
-            let l = simple_expr_type(left, scope)?;
-            let r = simple_expr_type(right, scope)?;
+            let l = simple_expr_type(left, scope, structs)?;
+            let r = simple_expr_type(right, scope, structs)?;
             if l != r {
                 return None;
             }
@@ -1588,6 +2339,35 @@ fn simple_expr_type(expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> 
                 _ => Some(Type::Bool),
             }
         }
+        Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
+        Expr::Field { base, field, .. } => {
+            let base_ty = simple_expr_type(base, scope, structs)?;
+            match base_ty {
+                Type::Struct(ref n) => structs.get(n).and_then(|d| {
+                    d.fields
+                        .iter()
+                        .find(|(f, _)| f == &field.name)
+                        .map(|(_, t)| t.clone())
+                }),
+                _ => None,
+            }
+        }
+        Expr::Array { elements, .. } => {
+            let mut elem_type = None;
+            for element in elements {
+                let ty = simple_expr_type(element, scope, structs)?;
+                match &elem_type {
+                    None => elem_type = Some(ty),
+                    Some(first) if *first == ty => {}
+                    Some(_) => return None,
+                }
+            }
+            elem_type.map(|t| Type::Array(Box::new(t)))
+        }
+        Expr::Index { base, .. } => match simple_expr_type(base, scope, structs)? {
+            Type::Array(elem) => Some(*elem),
+            _ => None,
+        },
         Expr::Call { .. } => None,
     }
 }
@@ -1620,4 +2400,345 @@ fn is_rrggbb(value: &str) -> bool {
     value.len() == 7
         && value.starts_with('#')
         && value[1..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+// ---------------------------------------------------------------------------
+// Return-type inference for actions.
+//
+// An action's return type is the type of the expressions in its `return`
+// statements: no returns (or only bare `return`) means Void, and every
+// valued return in one action must agree. The inference runs to a fixpoint
+// so that chains (`a` returns `b()`) and recursion (`fib` returns
+// `fib(n - 1) + fib(n - 2)`) resolve: a return whose type is not known yet
+// is simply retried on the next pass. The main analysis phase re-checks
+// every return expression against the inferred signature, so this pass only
+// ever picks the signature — it cannot let a mistyped program through.
+// ---------------------------------------------------------------------------
+
+fn infer_return_types(
+    overload_decls: &[(&str, usize, &[Ident], &Stmt)],
+    program: &Program,
+    solver: &Inference,
+    resolved: &HashMap<Span, usize>,
+    structs: &HashMap<String, StructDef>,
+) -> Result<HashMap<(String, usize), Type>, Diagnostic> {
+    let mut ret: HashMap<(String, usize), Option<Type>> = overload_decls
+        .iter()
+        .map(|(name, oi, _, _)| ((name.to_string(), *oi), None))
+        .collect();
+
+    loop {
+        let mut changed = false;
+        // Top-level variables are visible inside actions, so rebuild their
+        // types from the current knowledge each pass.
+        let top_scope = infer_top_scope_for_returns(program, solver, &ret, resolved, structs);
+        for (name, oi, params, stmt) in overload_decls {
+            if let Stmt::Action { body, .. } = stmt {
+                let mut ctx = RetInferCtx {
+                    action: name,
+                    overload: *oi,
+                    params,
+                    solver,
+                    ret: &mut ret,
+                    resolved,
+                    structs,
+                    top_scope: &top_scope,
+                    scope: HashMap::new(),
+                    changed: false,
+                };
+                for statement in &body.statements {
+                    ctx.walk_stmt(statement)?;
+                }
+                changed |= ctx.changed;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    Ok(ret
+        .into_iter()
+        .map(|(name, ty)| (name, ty.unwrap_or(Type::Void)))
+        .collect())
+}
+
+fn infer_top_scope_for_returns(
+    program: &Program,
+    solver: &Inference,
+    ret: &HashMap<(String, usize), Option<Type>>,
+    resolved: &HashMap<Span, usize>,
+    structs: &HashMap<String, StructDef>,
+) -> HashMap<String, Type> {
+    let mut scope = HashMap::new();
+    for stmt in &program.statements {
+        let (name, value) = match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => (name, value),
+            _ => continue,
+        };
+        if let Some(ty) = infer_expr_type(
+            value, "__top", 0, &[], solver, &scope, &scope, ret, resolved, structs,
+        ) {
+            scope.insert(name.name.clone(), ty);
+        }
+    }
+    scope
+}
+
+/// The type of an expression, as far as the return-type inference can tell.
+/// Returns None when the type depends on an action return type that is not
+/// resolved yet (a later fixpoint pass retries it), or when the expression
+/// is mistyped (the main analysis phase reports that error).
+#[allow(clippy::too_many_arguments)]
+fn infer_expr_type(
+    expr: &Expr,
+    action: &str,
+    overload: usize,
+    params: &[Ident],
+    solver: &Inference,
+    scope: &HashMap<String, Type>,
+    top_scope: &HashMap<String, Type>,
+    ret: &HashMap<(String, usize), Option<Type>>,
+    resolved: &HashMap<Span, usize>,
+    structs: &HashMap<String, StructDef>,
+) -> Option<Type> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(_) => Type::Int,
+            Literal::Float(_) => Type::Float,
+            Literal::Str(_) => Type::String,
+            Literal::Bool(_) => Type::Bool,
+        }),
+        Expr::Variable { name } => {
+            if let Some(index) = params.iter().position(|p| p.name == name.name) {
+                return Some(solver.param_type(action, overload, index));
+            }
+            scope
+                .get(&name.name)
+                .or_else(|| top_scope.get(&name.name))
+                .cloned()
+        }
+        Expr::Unary { op, expr, .. } => match op {
+            UnaryOp::Not => Some(Type::Bool),
+            UnaryOp::Negate => infer_expr_type(
+                expr, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+            ),
+        },
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let l = infer_expr_type(
+                left, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+            )?;
+            let r = infer_expr_type(
+                right, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+            )?;
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    if l == r {
+                        Some(l)
+                    } else {
+                        None
+                    }
+                }
+                BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessEq
+                | BinaryOp::Greater
+                | BinaryOp::GreaterEq
+                | BinaryOp::And
+                | BinaryOp::Or => Some(Type::Bool),
+            }
+        }
+        Expr::Call { callee, span, .. } => {
+            if callee.name == "print" || callee.name == "assert" {
+                return Some(Type::Void);
+            }
+            let target = resolved.get(span)?;
+            ret.get(&(callee.name.clone(), *target))
+                .and_then(|ty| ty.clone())
+        }
+        Expr::StructLit { name, .. } => {
+            if structs.contains_key(&name.name) {
+                Some(Type::Struct(name.name.clone()))
+            } else {
+                None
+            }
+        }
+        Expr::Field { base, field, .. } => {
+            let base_ty = infer_expr_type(
+                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+            )?;
+            match &base_ty {
+                Type::Struct(name) => structs.get(name).and_then(|def| {
+                    def.fields
+                        .iter()
+                        .find(|(n, _)| n == &field.name)
+                        .map(|(_, t)| t.clone())
+                }),
+                _ => None,
+            }
+        }
+        Expr::Array { elements, .. } => {
+            let mut elem_type = None;
+            for element in elements {
+                let ty = infer_expr_type(
+                    element, action, overload, params, solver, scope, top_scope, ret, resolved,
+                    structs,
+                )?;
+                match &elem_type {
+                    None => elem_type = Some(ty),
+                    Some(first) if *first == ty => {}
+                    Some(_) => return None,
+                }
+            }
+            elem_type.map(|t| Type::Array(Box::new(t)))
+        }
+        Expr::Index { base, .. } => {
+            let base_ty = infer_expr_type(
+                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+            )?;
+            match base_ty {
+                Type::Array(elem) => Some(*elem),
+                _ => None,
+            }
+        }
+    }
+}
+
+struct RetInferCtx<'a> {
+    action: &'a str,
+    overload: usize,
+    params: &'a [Ident],
+    solver: &'a Inference,
+    ret: &'a mut HashMap<(String, usize), Option<Type>>,
+    resolved: &'a HashMap<Span, usize>,
+    structs: &'a HashMap<String, StructDef>,
+    top_scope: &'a HashMap<String, Type>,
+    scope: HashMap<String, Type>,
+    changed: bool,
+}
+
+impl<'a> RetInferCtx<'a> {
+    fn walk_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
+        match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
+                if let Some(ty) = self.expr_type(value) {
+                    self.scope.insert(name.name.clone(), ty);
+                }
+            }
+            Stmt::Assign { .. } => {
+                // An assignment cannot change a variable's type (the
+                // analyzer enforces that), so it cannot affect the return
+                // type either.
+            }
+            Stmt::Return { value, span } => {
+                let ty = match value {
+                    None => Type::Void,
+                    Some(expr) => match self.expr_type(expr) {
+                        Some(ty) => ty,
+                        // Type not known yet (it depends on a return type
+                        // that is still unresolved): retry on the next pass.
+                        None => return Ok(()),
+                    },
+                };
+                self.constrain_return(ty, *span)?;
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                for s in &then_branch.statements {
+                    self.walk_stmt(s)?;
+                }
+                if let Some(block) = else_branch {
+                    for s in &block.statements {
+                        self.walk_stmt(s)?;
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                for s in &body.statements {
+                    self.walk_stmt(s)?;
+                }
+            }
+            Stmt::Action { .. } => {}
+            Stmt::UiApp { .. } => {}
+            Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+            Stmt::Expr(_) => {}
+        }
+        Ok(())
+    }
+
+    fn expr_type(&self, expr: &Expr) -> Option<Type> {
+        infer_expr_type(
+            expr,
+            self.action,
+            self.overload,
+            self.params,
+            self.solver,
+            &self.scope,
+            self.top_scope,
+            self.ret,
+            self.resolved,
+            self.structs,
+        )
+    }
+
+    fn constrain_return(&mut self, ty: Type, span: Span) -> Result<(), Diagnostic> {
+        let slot = self
+            .ret
+            .entry((self.action.to_string(), self.overload))
+            .or_insert(None);
+        match slot {
+            None => {
+                *slot = Some(ty);
+                self.changed = true;
+                Ok(())
+            }
+            Some(existing) if *existing == ty => Ok(()),
+            Some(existing) => Err(Diagnostic::error(
+                "Semantic Error",
+                "<inference>",
+                span,
+                format!(
+                    "Action '{}' returns incompatible types: {:?} and {:?}.",
+                    self.action, existing, ty
+                ),
+                Some("Make every return in an action produce the same type.".into()),
+            )),
+        }
+    }
+}
+
+/// Does this block guarantee to return (its last statement is a `return`,
+/// or an `if`/`else` whose branches both guarantee to return)? Used to
+/// reject actions that declare a return type but can fall off the end.
+fn block_definitely_returns(block: &Block) -> bool {
+    block
+        .statements
+        .last()
+        .map_or(false, stmt_definitely_returns)
+}
+
+fn stmt_definitely_returns(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => else_branch
+            .as_ref()
+            .map_or(false, |e| {
+                block_definitely_returns(then_branch) && block_definitely_returns(e)
+            }),
+        _ => false,
+    }
 }

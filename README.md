@@ -132,10 +132,10 @@ repeat 3 {
 
 Semantic analysis enforces lexical scoping, immutable/mutable binding rules,
 matching operand types, boolean conditions, integer repeat counts, action arity,
-and action argument types. Actions are void. Because the current grammar has no
-parameter type annotations or return statements, action parameter types are
-inferred monomorphically from their uses and call sites; conflicting uses are
-rejected. Unconstrained parameters default to `String`.
+and action argument types. Because the current grammar has no parameter
+type annotations, action parameter types are inferred monomorphically from
+their uses and call sites; conflicting uses are rejected. Unconstrained
+parameters default to `String`.
 
 ## Overloading
 
@@ -160,6 +160,129 @@ log(41)       // the Int overload
 
 A UI program may contain action declarations alongside the app, so its
 event handlers can call overloaded helpers.
+
+## Return values
+
+An action can hand a value back with `return`, and the value can be bound
+or used in an expression. The return type is inferred from the `return`
+statements (every valued return in one action must agree, and a valued
+action must return on every path); a bare `return` exits a void action
+early. Returning a void value is an error, and a valued `return` inside a
+UI handler is an error (a bare `return` is allowed there).
+
+```nexa
+action add(a, b) {
+    return a + b
+}
+
+action fib(n) {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+let x = add(10, 20)  // 30
+print(fib(10))        // 55
+```
+
+## Memory freeing
+
+Strings are reference counted. Every string carries a 24-byte header
+(len, capacity, reference count) before its data; a count of 0 means
+the string is immortal (a literal). A fresh string starts at 1. Copying
+a string variable, or passing one as an action argument, retains it;
+reassigning a variable, returning from an action, or finishing a
+temporary (a concatenation printed or compared and then discarded)
+releases it, and the buffer is freed when the count reaches 0. A
+long-running program that rewrites a string in a loop therefore keeps
+a bounded amount of memory instead of leaking one buffer per rewrite.
+
+## Structs
+
+A struct groups named fields of different types under one name. Field
+types are `Int`, `Float`, `String`, `Bool`, or another struct name;
+fields are read with `.` and assigned the same way.
+
+```nexa
+struct Point {
+    x: Int
+    y: Int
+}
+
+struct Player {
+    name: String
+    pos: Point
+    hp: Int
+}
+
+let p = Point { x: 10, y: 20 }
+print(p.x)   // 10
+p.x = 30
+
+let player = Player { name: "rintaro", pos: p, hp: 100 }
+print(player.pos.x)  // 30
+```
+
+A struct value is a pointer to a heap block holding its fields, so
+`let q = p` aliases the same block (like an array): assigning a field
+through one name is visible through the other. Struct blocks are
+reference counted like strings, including their string and struct
+fields, so a struct created in a loop is freed when it is replaced.
+Structs can be action parameters (their type is inferred from the call
+site) and UI state. A struct cannot be printed or compared with `==`;
+print or compare its fields instead. Every declared field must be
+given exactly once in a literal.
+
+## Arrays
+
+An array literal holds elements of one type, and elements are read and
+written by index. Indexing is bounds-checked: a negative or out-of-range
+index traps with "index out of bounds" and exits 1. `len()` returns the
+length of an array or a string.
+
+```nexa
+let scores = [10, 20, 30]
+print(len(scores))  // 3
+print(scores[1])    // 20
+scores[0] = 99
+
+action sum(arr) {
+    var total = 0
+    var i = 0
+    while i < len(arr) {
+        total = total + arr[i]
+        i = i + 1
+    }
+    return total
+}
+print(sum(scores))  // 149
+```
+
+An array is a heap value with a length header, so `let b = a` aliases the
+same elements (like a struct): writing through one name is visible
+through the other. Arrays cannot be printed or compared with `==`; print
+or compare their elements instead. Empty literals are rejected (the
+element type cannot be inferred), and so are mixed element types. An
+array parameter's element type is inferred from the call site.
+
+## Modules (import)
+
+Split a program across files and reuse libraries:
+
+- `import "utils.nexa"` loads a file relative to the importing file.
+  `import "lib/helpers.nexa"` works for subdirectories.
+- `import mylib` loads a package declared in nexa.toml `[dependencies]`
+  (added with `nexa add mylib --path ../mylib`); it resolves to that
+  package's entry file, so the dependency system is now usable from code.
+
+The imported file's statements run at the import point, in program order,
+before the importing file's later statements, and its actions and
+declarations become part of the one program namespace (a file is loaded
+once, even when several files import it). Circular imports are an error.
+An imported file can also hold a UI program's helper actions: a UI program
+may contain the app and action declarations, but no other top-level
+statements. Errors name the file they live in, including imported files.
 
 ## NEXA UI 1.0
 
