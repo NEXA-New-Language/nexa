@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod codegen;
 pub mod diagnostics;
+pub mod imports;
 pub mod ir;
 pub mod lint;
 pub mod project;
@@ -67,6 +68,79 @@ pub fn compile_to_binary(
 ) -> Result<(), Diagnostic> {
     let ui = source_has_ui_app(source);
     let asm_code = compile_to_assembly(file_name, source)?;
+    link_asm(file_name, &asm_code, output_path, ui)
+}
+
+/// Render a diagnostic against the source of the file it names. The entry
+/// source is used when the diagnostic names the entry file; otherwise the
+/// named file is read (imported files live at absolute paths in diagnostics,
+/// so this works from any working directory).
+pub fn render_diagnostic(diag: &Diagnostic, entry_source: &str, entry_path: &Path) -> String {
+    if Path::new(&diag.file_name) == entry_path {
+        return diag.render(entry_source);
+    }
+    match fs::read_to_string(&diag.file_name) {
+        Ok(text) => diag.render(&text),
+        Err(_) => diag.render(entry_source),
+    }
+}
+
+/// Analyze and generate assembly from an already-loaded program (imports
+/// resolved by the module loader).
+pub fn compile_program_to_assembly(program: &Program, file_name: &str) -> Result<String, Diagnostic> {
+    let mut analyzer = SemanticAnalyzer::new(file_name);
+    let analyzed = analyzer.analyze_program(program)?;
+    let codegen = X86_64CodeGen::new();
+    Ok(codegen.generate_analyzed(&analyzed))
+}
+
+/// Load a program from a file (resolving its imports) and compile it to
+/// assembly.
+pub fn compile_file_to_assembly(path: &Path, ctx: &imports::ImportContext) -> Result<String, Diagnostic> {
+    let program = imports::load_program(path, ctx)?;
+    compile_program_to_assembly(&program, &path.display().to_string())
+}
+
+/// Load a program from a file (resolving its imports) and compile it to a
+/// native binary. The UI check runs on the loaded program, so an app living
+/// in an imported file is still detected.
+pub fn compile_file_to_binary(
+    path: &Path,
+    output_path: &str,
+    ctx: &imports::ImportContext,
+) -> Result<(), Diagnostic> {
+    let file_name = path.display().to_string();
+    let program = imports::load_program(path, ctx)?;
+    let ui = ui::is_ui_program(&program);
+    let asm_code = compile_program_to_assembly(&program, &file_name)?;
+    link_asm(&file_name, &asm_code, output_path, ui)
+}
+
+/// Analyze a program loaded from a file (resolving its imports).
+pub fn analyze_file(path: &Path, ctx: &imports::ImportContext) -> Result<Program, Diagnostic> {
+    let program = imports::load_program(path, ctx)?;
+    let mut analyzer = SemanticAnalyzer::new(path.display().to_string());
+    analyzer.analyze(&program)?;
+    Ok(program)
+}
+
+/// Lint a program loaded from a file (resolving its imports).
+pub fn lint_file(
+    path: &Path,
+    ctx: &imports::ImportContext,
+) -> Result<Vec<Diagnostic>, Diagnostic> {
+    let program = imports::load_program(path, ctx)?;
+    Ok(lint::lint_program(&path.display().to_string(), &program))
+}
+
+/// Write generated assembly to a temporary file and link it into a native
+/// binary, removing the temporary file afterwards.
+fn link_asm(
+    file_name: &str,
+    asm_code: &str,
+    output_path: &str,
+    ui: bool,
+) -> Result<(), Diagnostic> {
     if let Some(parent) = std::path::Path::new(output_path).parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {

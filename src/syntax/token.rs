@@ -13,10 +13,13 @@ pub enum TokenKind {
     Const,
 
     Action,
+    Import,
+    Struct,
     If,
     Else,
     While,
     Repeat,
+    Return,
 
     // NEXA UI 1.0 (see NEXA UI Language Specification 1.0, section 7).
     App,
@@ -43,8 +46,12 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Semicolon,
+    Dot,
+    Colon,
 
     Newline,
     Eof,

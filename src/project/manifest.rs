@@ -148,9 +148,12 @@ impl Manifest {
             ));
         }
 
-        if self.language.version != "1.0" && self.language.version != "1.0.0" {
+        if !matches!(
+            self.language.version.as_str(),
+            "1.0" | "1.0.0" | "1.1" | "1.1.0"
+        ) {
             return Err(format!(
-                "Error: Unsupported language version '{}' in {}\nSupported language version: '1.0'.",
+                "Error: Unsupported language version '{}' in {}\nSupported language versions: '1.0', '1.1'.",
                 self.language.version, filename
             ));
         }
