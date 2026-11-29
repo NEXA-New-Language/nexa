@@ -46,8 +46,8 @@ fn stdout(name: &str, source: &str) -> String {
 fn float_self_assign_add_const_uses_peephole() {
     let out = asm("var s = 0.0\ns = s + 0.5\nprint(s)\n");
     assert!(
-        out.contains("addsd xmm0, [rip +"),
-        "const float add should use the peephole:\n{}",
+        out.contains("addsd xmm0, [rip +") || out.contains("addsd xmm6, [rip +"),
+        "const float add should use the peephole (stack slot or register):\n{}",
         out
     );
 }
@@ -56,8 +56,8 @@ fn float_self_assign_add_const_uses_peephole() {
 fn float_self_assign_sub_const_uses_peephole() {
     let out = asm("var s = 1.0\ns = s - 0.25\nprint(s)\n");
     assert!(
-        out.contains("subsd xmm0, [rip +"),
-        "const float sub should use the peephole:\n{}",
+        out.contains("subsd xmm0, [rip +") || out.contains("subsd xmm6, [rip +"),
+        "const float sub should use the peephole (stack slot or register):\n{}",
         out
     );
 }
@@ -66,14 +66,16 @@ fn float_self_assign_sub_const_uses_peephole() {
 fn float_self_assign_var_uses_peephole() {
     let out = asm("var s = 1.0\nvar t = 2.0\ns = s + t\nprint(s)\n");
     assert!(
-        out.contains("addsd xmm0, [rbp - "),
-        "float add of a variable should add in place:\n{}",
+        out.contains("addsd xmm0, [rbp - ")
+            || out.contains("addsd xmm0, xmm")
+            || out.contains("addsd xmm6, xmm0"),
+        "float add of a variable should add in place (stack slot or register):\n{}",
         out
     );
     let out = asm("var s = 1.0\nvar t = 2.0\ns = s - t\nprint(s)\n");
     assert!(
-        out.contains("subsd xmm0, xmm1"),
-        "float sub of a variable should subtract in place:\n{}",
+        out.contains("subsd xmm0, xmm1") || out.contains("subsd xmm6, xmm0"),
+        "float sub of a variable should subtract in place (stack slot or register):\n{}",
         out
     );
 }

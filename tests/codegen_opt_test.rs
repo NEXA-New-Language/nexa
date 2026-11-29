@@ -86,13 +86,13 @@ print(j)
 "#,
     );
     assert!(
-        out.contains("add qword ptr [rbp - "),
-        "x = x + <expr> updates in place:\n{}",
+        out.contains("add qword ptr [rbp - ") || out.contains("add r1"),
+        "x = x + <expr> updates in place (stack slot or register):\n{}",
         out
     );
     assert!(
-        out.contains("sub qword ptr [rbp - "),
-        "x = x - <const> updates in place:\n{}",
+        out.contains("sub qword ptr [rbp - ") || out.contains("sub r1"),
+        "x = x - <const> updates in place (stack slot or register):\n{}",
         out
     );
 }
@@ -111,8 +111,8 @@ print(sum)
 "#,
     );
     assert!(
-        out.contains("cmp qword ptr [rbp - "),
-        "while condition compares the slot directly:\n{}",
+        out.contains("cmp qword ptr [rbp - ") || out.contains("cmp r1"),
+        "while condition compares the variable directly (stack slot or register):\n{}",
         out
     );
     assert!(
