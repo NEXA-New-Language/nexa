@@ -65,12 +65,16 @@ impl X86_64CodeGen {
 
         let mut functions_code = String::new();
         let mut main_body = String::new();
+        let mut overload_seen: HashMap<String, usize> = HashMap::new();
         for stmt in &analyzed.program.statements {
             if let Stmt::Action {
                 name, params, body, ..
             } = stmt
             {
-                ctx.gen_action(name, params, body, &mut functions_code);
+                let count = analyzed.actions[&name.name].len();
+                let index = *overload_seen.entry(name.name.clone()).or_insert(0);
+                overload_seen.insert(name.name.clone(), index + 1);
+                ctx.gen_action(name, params, body, index, count, &mut functions_code);
             } else {
                 ctx.gen_stmt(stmt, 0, &mut main_body);
             }
@@ -134,15 +138,18 @@ impl X86_64CodeGen {
         ctx.frame_size = (words * 8).div_ceil(16) * 16;
 
         let mut functions_code = String::new();
-        // Top-level actions (only reachable in a UI program through an
-        // import) are emitted like in a non-UI program, so handlers can
-        // call them.
+        // Top-level actions (including overloads) are emitted like in a
+        // non-UI program, so handlers can call them.
+        let mut overload_seen: HashMap<String, usize> = HashMap::new();
         for stmt in &analyzed.program.statements {
             if let Stmt::Action {
                 name, params, body, ..
             } = stmt
             {
-                ctx.gen_action(name, params, body, &mut functions_code);
+                let count = analyzed.actions[&name.name].len();
+                let index = *overload_seen.entry(name.name.clone()).or_insert(0);
+                overload_seen.insert(name.name.clone(), index + 1);
+                ctx.gen_action(name, params, body, index, count, &mut functions_code);
             }
         }
         for (i, handler) in handlers.iter().enumerate() {
@@ -305,17 +312,35 @@ impl<'a> GenCtx<'a> {
             .expect("analyzed expression type")
     }
 
-    fn action_label(name: &str) -> String {
-        format!("__nexa_action_{}", name)
+    /// The native label for an overload. A name with a single overload
+    /// keeps the plain label (`__nexa_action_log`); with several overloads
+    /// each gets a numeric suffix (`__nexa_action_log_0`, `_1`, ...).
+    fn action_label(name: &str, overload_count: usize, overload: usize) -> String {
+        if overload_count <= 1 {
+            format!("__nexa_action_{}", name)
+        } else {
+            format!("__nexa_action_{}_{}", name, overload)
+        }
     }
 
-    fn gen_action(&mut self, name: &Ident, params: &[Ident], body: &Block, out: &mut String) {
-        out.push_str(&format!("{}:\n", Self::action_label(&name.name)));
+    fn gen_action(
+        &mut self,
+        name: &Ident,
+        params: &[Ident],
+        body: &Block,
+        overload: usize,
+        overload_count: usize,
+        out: &mut String,
+    ) {
+        out.push_str(&format!(
+            "{}:\n",
+            Self::action_label(&name.name, overload_count, overload)
+        ));
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
         let int_regs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let float_regs = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
-        let sig = &self.analyzed.actions[&name.name];
+        let sig = &self.analyzed.actions[&name.name][overload];
         let mut int_i = 0;
         let mut float_i = 0;
         let mut stack_i = 0;
@@ -983,10 +1008,6 @@ impl<'a> GenCtx<'a> {
 
     fn gen_stmt(&mut self, stmt: &Stmt, depth: usize, out: &mut String) {
         match stmt {
-            Stmt::Import { .. } => {
-                // The module loader removes top-level imports, and the
-                // analyzer rejects any that survive; unreachable here.
-            }
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
@@ -1282,7 +1303,9 @@ impl<'a> GenCtx<'a> {
                     _ => unreachable!("integer comparisons use the peephole path"),
                 }
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
                 if callee.name == "assert" {
                     let ok = self.label("assert_ok");
                     self.gen_expr(&args[0], depth, out);
@@ -1312,7 +1335,14 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
-                let sig = &self.analyzed.actions[&callee.name];
+                let overloads = &self.analyzed.actions[&callee.name];
+                let target = self
+                    .analyzed
+                    .call_targets
+                    .get(span)
+                    .copied()
+                    .unwrap_or(0);
+                let sig = &overloads[target];
                 for (i, arg) in args.iter().enumerate() {
                     let ty = self.gen_expr(arg, depth + i, out);
                     let temp = self.temp_offset(depth + i);
@@ -1356,7 +1386,7 @@ impl<'a> GenCtx<'a> {
                 }
                 out.push_str(&format!(
                     "    call {}\n    xor eax, eax\n",
-                    Self::action_label(&callee.name)
+                    Self::action_label(&callee.name, overloads.len(), target)
                 ));
                 return Type::Void;
             }
@@ -1414,7 +1444,6 @@ fn max_expr_depth_program(program: &Program) -> usize {
 
 fn max_stmt_depth(stmt: &Stmt) -> usize {
     match stmt {
-        Stmt::Import { .. } => 0,
         Stmt::Let { value, .. }
         | Stmt::Var { value, .. }
         | Stmt::Const { value, .. }
@@ -1577,7 +1606,6 @@ fn max_call_stack_args(program: &Program) -> usize {
 
 fn max_call_stmt(stmt: &Stmt) -> usize {
     match stmt {
-        Stmt::Import { .. } => 0,
         Stmt::Let { value, .. }
         | Stmt::Var { value, .. }
         | Stmt::Const { value, .. }

@@ -60,7 +60,6 @@ impl<'a> Parser<'a> {
         let full_span = start_span.to(end_span);
 
         Ok(Program {
-            sources: vec![self.file_name.to_string(); statements.len()],
             statements,
             span: full_span,
         })
@@ -73,7 +72,6 @@ impl<'a> Parser<'a> {
             TokenKind::Var => self.parse_var_decl(DeclKind::Var),
             TokenKind::Const => self.parse_var_decl(DeclKind::Const),
             TokenKind::Action => self.parse_action_decl(),
-            TokenKind::Import => self.parse_import_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Repeat => self.parse_repeat_stmt(),
@@ -85,28 +83,6 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Expr(expr))
             }
         }
-    }
-
-    /// `import "utils.nexa"` loads a file relative to this file; `import
-    /// mylib` loads a package declared in nexa.toml `[dependencies]`.
-    fn parse_import_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        let start_span = self.advance().span;
-        let tok = self.advance();
-        let target = match tok.kind {
-            TokenKind::Str(path) => ImportTarget::File(path),
-            TokenKind::Ident(name) => ImportTarget::Package(name),
-            _ => {
-                return Err(Diagnostic::error(
-                    "Syntax Error",
-                    self.file_name,
-                    tok.span,
-                    "Expected a file path or a package name after 'import'.",
-                    Some("Write import \"utils.nexa\" or import mylib.".into()),
-                ));
-            }
-        };
-        let span = start_span.to(tok.span);
-        Ok(Stmt::Import { target, span })
     }
 
     fn parse_var_decl(&mut self, kind: DeclKind) -> Result<Stmt, Diagnostic> {

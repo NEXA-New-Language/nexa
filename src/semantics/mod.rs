@@ -13,7 +13,10 @@ pub struct AnalyzedProgram {
     pub bindings: HashMap<Span, usize>,
     pub slot_types: Vec<Type>,
     pub repeat_counters: HashMap<Span, usize>,
-    pub actions: HashMap<String, ActionSignature>,
+    /// One signature per overload of each action name, in definition order.
+    pub actions: HashMap<String, Vec<ActionSignature>>,
+    /// Which overload each call site resolved to (call span -> overload index).
+    pub call_targets: HashMap<Span, usize>,
     /// Slots of `state` variables declared inside an `app` block. The
     /// native backend stores these in a global state array instead of the
     /// stack frame, so handlers and the render function can share them.
@@ -36,7 +39,11 @@ struct Variable {
 pub struct SemanticAnalyzer {
     file_name: String,
     scopes: Vec<HashMap<String, Variable>>,
-    actions: HashMap<String, ActionSignature>,
+    actions: HashMap<String, Vec<ActionSignature>>,
+    call_targets: HashMap<Span, usize>,
+    /// How many definitions of each action name the main pass has already
+    /// analyzed — the overload index of the next definition, in order.
+    action_seen: HashMap<String, usize>,
     analyzed: Option<AnalyzedProgram>,
     state_slots: HashSet<usize>,
 }
@@ -47,6 +54,8 @@ impl SemanticAnalyzer {
             file_name: file_name.into(),
             scopes: vec![HashMap::new()],
             actions: HashMap::new(),
+            call_targets: HashMap::new(),
+            action_seen: HashMap::new(),
             analyzed: None,
             state_slots: HashSet::new(),
         }
@@ -61,12 +70,13 @@ impl SemanticAnalyzer {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
         self.actions.clear();
+        self.action_seen.clear();
         self.state_slots.clear();
 
         // A UI application is the whole program (spec section 7), apart from
-        // action declarations — which is how an imported helper file shares
-        // code with a UI program. Ordinary top-level statements cannot be
-        // mixed with an app.
+        // action declarations — which is how a UI program shares code, and
+        // how its handlers call overloaded helpers. Ordinary top-level
+        // statements cannot be mixed with an app.
         if let Some((app_index, _)) = program
             .statements
             .iter()
@@ -75,7 +85,6 @@ impl SemanticAnalyzer {
         {
             for (i, stmt) in program.statements.iter().enumerate() {
                 if i != app_index && !matches!(stmt, Stmt::Action { .. }) {
-                    self.set_source_file(program, i);
                     return Err(self.error(
                         stmt.span(),
                         "A UI program can only contain the app and action declarations.",
@@ -86,8 +95,7 @@ impl SemanticAnalyzer {
         }
 
         let mut declarations = Vec::new();
-        for (i, stmt) in program.statements.iter().enumerate() {
-            self.set_source_file(program, i);
+        for stmt in &program.statements {
             if let Stmt::Action { name, params, .. } = stmt {
                 if name.name == "print" || name.name == "assert" {
                     return Err(self.error(
@@ -96,13 +104,9 @@ impl SemanticAnalyzer {
                         Some("Choose another action name.".into()),
                     ));
                 }
-                if self.actions.contains_key(&name.name) {
-                    return Err(self.error(
-                        name.span,
-                        format!("Action '{}' is already declared.", name.name),
-                        None,
-                    ));
-                }
+                // Same name, different overload: allowed. The overloads are
+                // told apart by their inferred parameter types, in
+                // definition order.
                 let mut names = Vec::new();
                 for param in params {
                     if names.contains(&param.name) {
@@ -115,13 +119,6 @@ impl SemanticAnalyzer {
                     names.push(param.name.clone());
                 }
                 declarations.push((name, params.as_slice(), stmt));
-                self.actions.insert(
-                    name.name.clone(),
-                    ActionSignature {
-                        params: vec![Type::String; params.len()],
-                        ret: Type::Void,
-                    },
-                );
             }
         }
 
@@ -135,12 +132,12 @@ impl SemanticAnalyzer {
             slot_types: Vec::new(),
             repeat_counters: HashMap::new(),
             actions: self.actions.clone(),
+            call_targets: self.call_targets.clone(),
             state_slots: HashSet::new(),
         };
         self.analyzed = Some(analyzed);
 
-        for (i, stmt) in program.statements.iter().enumerate() {
-            self.set_source_file(program, i);
+        for stmt in &program.statements {
             self.analyze_stmt(stmt)?;
         }
 
@@ -149,91 +146,118 @@ impl SemanticAnalyzer {
         Ok(analyzed)
     }
 
-    /// Point diagnostics at the file a top-level statement came from (the
-    /// module loader records one per statement; a program parsed from a
-    /// single source repeats that file, so this is a no-op there).
-    fn set_source_file(&mut self, program: &Program, index: usize) {
-        if let Some(file) = program.sources.get(index) {
-            self.file_name = file.clone();
-        }
-    }
-
     fn infer_actions(
-        &self,
+        &mut self,
         declarations: &[(&Ident, &[Ident], &Stmt)],
         program: &Program,
-    ) -> Result<HashMap<String, ActionSignature>, Diagnostic> {
+    ) -> Result<HashMap<String, Vec<ActionSignature>>, Diagnostic> {
         let mut solver = Inference::default();
-        for (name, params, _) in declarations {
+        let top_scope = infer_top_scope(program);
+
+        // Group the definitions by name, in definition order: each one is
+        // an overload, and its parameters get their own solver entries.
+        let mut overload_index: HashMap<String, usize> = HashMap::new();
+        let mut overload_decls: Vec<(&str, usize, &[Ident], &Stmt)> = Vec::new();
+        let mut resolver = OverloadResolver {
+            overloads: HashMap::new(),
+            resolved: HashMap::new(),
+            calls: Vec::new(),
+            error: None,
+        };
+        for (name, params, stmt) in declarations {
+            let oi = *overload_index.entry(name.name.clone()).or_insert(0);
+            overload_index.insert(name.name.clone(), oi + 1);
+            let mut param_ids = Vec::new();
             for (index, _) in params.iter().enumerate() {
-                solver.add_param(&name.name, index);
+                solver.add_param(&name.name, oi, index);
+                param_ids.push(
+                    solver.ids[&(name.name.clone(), oi, index)],
+                );
             }
+            resolver
+                .overloads
+                .entry(name.name.clone())
+                .or_default()
+                .push(param_ids);
+            overload_decls.push((&name.name, oi, params, stmt));
         }
 
-        for (name, params, stmt) in declarations {
-            if let Stmt::Action { body, .. } = stmt {
-                let mut ctx = InferCtx {
-                    action: &name.name,
-                    params,
-                    solver: &mut solver,
-                };
-                for statement in &body.statements {
-                    ctx.walk_stmt(statement);
+        // Walk passes: each pass walks every overload body and the top
+        // level, resolving call sites as their argument types become known.
+        // A pass that resolves nothing new means the fixpoint is reached.
+        loop {
+            let resolved_before = resolver.resolved.len();
+            for (name, oi, params, stmt) in &overload_decls {
+                if let Stmt::Action { body, .. } = stmt {
+                    let mut ctx = InferCtx {
+                        action: name,
+                        overload: *oi,
+                        params,
+                        scope: top_scope.clone(),
+                        solver: &mut solver,
+                        resolver: &mut resolver,
+                    };
+                    for statement in &body.statements {
+                        ctx.walk_stmt(statement);
+                    }
                 }
             }
+            for stmt in &program.statements {
+                if !matches!(stmt, Stmt::Action { .. }) {
+                    let mut ctx = InferCtx {
+                        action: "__top",
+                        overload: 0,
+                        params: &[],
+                        scope: top_scope.clone(),
+                        solver: &mut solver,
+                        resolver: &mut resolver,
+                    };
+                    ctx.walk_stmt(stmt);
+                }
+            }
+            if resolver.error.is_some() || resolver.resolved.len() == resolved_before {
+                break;
+            }
         }
-
-        for stmt in &program.statements {
-            if !matches!(stmt, Stmt::Action { .. }) {
-                let mut ctx = InferCtx {
-                    action: "__top",
-                    params: &[],
-                    solver: &mut solver,
-                };
-                ctx.walk_stmt(stmt);
+        if let Some(err) = resolver.error.take() {
+            return Err(err);
+        }
+        for (span, callee, _) in &resolver.calls {
+            if !resolver.resolved.contains_key(span) {
+                return Err(Diagnostic::error(
+                    "Semantic Error",
+                    "<inference>",
+                    *span,
+                    format!(
+                        "Cannot determine which overload of '{}' to call: several overloads match, and nothing pins the argument types.",
+                        callee
+                    ),
+                    Some("Make the overloads' parameter types differ, or pass arguments of a known type.".into()),
+                ));
             }
         }
 
         solver.solve()?;
 
-        let mut result = HashMap::new();
-        for (name, params, _) in declarations {
+        let mut result: HashMap<String, Vec<ActionSignature>> = HashMap::new();
+        for (name, oi, params, _) in &overload_decls {
             let types = params
                 .iter()
                 .enumerate()
-                .map(|(i, _)| solver.param_type(&name.name, i))
+                .map(|(i, _)| solver.param_type(name, *oi, i))
                 .collect();
-            result.insert(
-                name.name.clone(),
-                ActionSignature {
-                    params: types,
-                    ret: Type::Void,
-                },
-            );
+            result.entry(name.to_string()).or_default().push(ActionSignature {
+                params: types,
+                ret: Type::Void,
+            });
         }
+        // Record the resolutions for the main pass and the code generator.
+        self.call_targets = resolver.resolved;
         Ok(result)
     }
 
     fn analyze_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         match stmt {
-            Stmt::Import { span, .. } => {
-                // The module loader removes top-level imports before
-                // analysis, so one that reaches here is either nested
-                // inside an action (scopes.len() > 1) or the program was
-                // analyzed from a bare source string without a file.
-                if self.scopes.len() == 1 {
-                    return Err(self.error(
-                        *span,
-                        "import requires a file: it cannot be resolved from a bare source string.",
-                        Some("Build the project with `nexa build`, or use the file-based API.".into()),
-                    ));
-                }
-                return Err(self.error(
-                    *span,
-                    "import is only allowed at the top level of a file.",
-                    Some("Move the import out of the action body.".into()),
-                ));
-            }
             Stmt::Let { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
                 self.declare(name, ty, false, *span)?;
@@ -277,7 +301,9 @@ impl SemanticAnalyzer {
                         None,
                     ));
                 }
-                let signature = self.actions.get(&name.name).cloned().unwrap();
+                let index = *self.action_seen.entry(name.name.clone()).or_insert(0);
+                self.action_seen.insert(name.name.clone(), index + 1);
+                let signature = self.actions.get(&name.name).cloned().unwrap()[index].clone();
                 self.push_scope();
                 for (param, ty) in params.iter().zip(signature.params.iter()) {
                     self.declare(param, ty.clone(), true, param.span)?;
@@ -766,13 +792,24 @@ impl SemanticAnalyzer {
                     }
                     Type::Void
                 } else {
-                    let signature = self.actions.get(&callee.name).cloned().ok_or_else(|| {
+                    let overloads = self.actions.get(&callee.name).cloned().ok_or_else(|| {
                         self.error(
                             callee.span,
                             format!("Undefined action '{}'.", callee.name),
                             None,
                         )
                     })?;
+                    let target = self.call_targets.get(span).copied().ok_or_else(|| {
+                        self.error(
+                            *span,
+                            format!(
+                                "Cannot determine which overload of '{}' to call.",
+                                callee.name
+                            ),
+                            Some("Make the overloads' parameter types differ.".into()),
+                        )
+                    })?;
+                    let signature = &overloads[target];
                     if args.len() != signature.params.len() {
                         return Err(self.error(
                             *span,
@@ -894,19 +931,23 @@ struct Inference {
     ty: Vec<Option<Type>>,
     numeric: Vec<bool>,
     allow_call_constraints: Vec<bool>,
-    ids: HashMap<(String, usize), usize>,
+    /// (action name, overload index, parameter index) -> union-find id.
+    /// Overloads of one name are separate entries: each definition's
+    /// parameters are inferred independently, and call sites pick one.
+    ids: HashMap<(String, usize, usize), usize>,
     constraints: Vec<(usize, Type, Span)>,
     conflicts: Vec<(Type, Type, Span)>,
 }
 
 impl Inference {
-    fn add_param(&mut self, action: &str, index: usize) {
+    fn add_param(&mut self, action: &str, overload: usize, index: usize) {
         let id = self.parent.len();
         self.parent.push(id);
         self.ty.push(None);
         self.numeric.push(false);
         self.allow_call_constraints.push(false);
-        self.ids.insert((action.to_string(), index), id);
+        self.ids
+            .insert((action.to_string(), overload, index), id);
     }
 
     fn find(&mut self, id: usize) -> usize {
@@ -1013,20 +1054,52 @@ impl Inference {
         Ok(())
     }
 
-    fn param_type(&self, action: &str, index: usize) -> Type {
-        let id = self.ids[&(action.to_string(), index)];
+    fn param_type(&self, action: &str, overload: usize, index: usize) -> Type {
+        let id = self.ids[&(action.to_string(), overload, index)];
         let mut root = id;
         while self.parent[root] != root {
             root = self.parent[root];
         }
         self.ty[root].clone().unwrap_or(Type::String)
     }
+
+    /// The type currently pinned to a parameter, if any. Used while
+    /// resolving overloads, before `solve()` finalizes the types.
+    /// Read-only (no path compression), so it works from `&self`. Pending
+    /// constraints count too: a call resolved earlier in this walk already
+    /// pins the parameter for the next call's compatibility check.
+    fn root_of(&self, id: usize) -> usize {
+        let mut root = id;
+        while self.parent[root] != root {
+            root = self.parent[root];
+        }
+        root
+    }
+
+    fn current_type(&self, id: usize) -> Option<Type> {
+        let root = self.root_of(id);
+        if let Some(t) = &self.ty[root] {
+            return Some(t.clone());
+        }
+        for (cid, ty, _) in &self.constraints {
+            if self.root_of(*cid) == root {
+                return Some(ty.clone());
+            }
+        }
+        None
+    }
 }
 
 struct InferCtx<'a> {
     action: &'a str,
+    /// Which overload of the action is being walked (0 for the top level).
+    overload: usize,
     params: &'a [Ident],
+    /// Local scope, seeded with the top-level variables and extended as the
+    /// walk declares locals, in program order.
+    scope: HashMap<String, Type>,
     solver: &'a mut Inference,
+    resolver: &'a mut OverloadResolver,
 }
 
 impl<'a> InferCtx<'a> {
@@ -1034,14 +1107,23 @@ impl<'a> InferCtx<'a> {
         self.params
             .iter()
             .position(|p| p.name == name)
-            .and_then(|i| self.solver.ids.get(&(self.action.to_string(), i)).copied())
+            .and_then(|i| {
+                self.solver
+                    .ids
+                    .get(&(self.action.to_string(), self.overload, i))
+                    .copied()
+            })
     }
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Import { .. } => {}
-            Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. } => {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
                 self.walk_expr(value);
+                if let Some(t) = self.simple_type(value) {
+                    self.scope.insert(name.name.clone(), t);
+                }
             }
             Stmt::Assign { target, value, .. } => {
                 self.walk_expr(value);
@@ -1093,7 +1175,12 @@ impl<'a> InferCtx<'a> {
             }
             Stmt::Action { .. } => {}
             Stmt::UiApp { app, .. } => {
+                // UI state variables are program-global: record their types
+                // so a handler call argument that reads one has a known type.
                 for state in &app.states {
+                    if let Some(t) = self.simple_type(&state.value) {
+                        self.scope.insert(state.name.name.clone(), t);
+                    }
                     self.walk_expr(&state.value);
                 }
                 if let Some(window) = &app.window {
@@ -1255,26 +1342,134 @@ impl<'a> InferCtx<'a> {
                     }
                 }
             }
-            Expr::Call { callee, args, .. } => {
+            Expr::Call {
+                callee, args, span, ..
+            } => {
                 for arg in args {
                     self.walk_expr(arg);
                 }
                 if callee.name == "print" || callee.name == "assert" {
                     return;
                 }
-                for (index, arg) in args.iter().enumerate() {
-                    let target = self.solver.ids.get(&(callee.name.clone(), index)).copied();
-                    if let Some(target) = target {
-                        if let Some(t) = self.simple_type(arg) {
-                            self.solver.constrain_call(target, t, arg.span());
-                        }
-                        if let Some(name) = variable_param(arg) {
-                            if let Some(source) = self.param_id(name) {
-                                self.solver.link(source, target);
+                // Record the call site (once) for the unresolved check.
+                if !self
+                    .resolver
+                    .calls
+                    .iter()
+                    .any(|(s, _, _)| s == span)
+                {
+                    self.resolver
+                        .calls
+                        .push((*span, callee.name.clone(), args.len()));
+                }
+                // Already resolved in an earlier pass, or an earlier
+                // resolution already failed: nothing more to do here.
+                if self.resolver.resolved.contains_key(span) || self.resolver.error.is_some() {
+                    return;
+                }
+                // Undefined action: the main pass reports it. The overload
+                // list is cloned so the resolver can be updated below.
+                let Some(overloads) = self.resolver.overloads.get(&callee.name).cloned() else {
+                    return;
+                };
+                let arg_types: Vec<Option<Type>> =
+                    args.iter().map(|a| self.simple_type(a)).collect();
+                // Candidates: overloads with matching arity whose parameters
+                // are compatible with the argument types known so far. An
+                // unknown argument type — or an unpinned parameter — matches
+                // anything. Score = how many parameters are already pinned
+                // to the argument's type: the most specific overload wins.
+                let mut candidates: Vec<(usize, usize)> = Vec::new();
+                let mut arity_matches = false;
+                for (oi, param_ids) in overloads.iter().enumerate() {
+                    if param_ids.len() != args.len() {
+                        continue;
+                    }
+                    arity_matches = true;
+                    let mut ok = true;
+                    let mut score = 0;
+                    for (i, id) in param_ids.iter().enumerate() {
+                        if let (Some(at), Some(kt)) =
+                            (&arg_types[i], &self.solver.current_type(*id))
+                        {
+                            if at != kt {
+                                ok = false;
+                                break;
                             }
+                            score += 1;
+                        }
+                    }
+                    if ok {
+                        candidates.push((oi, score));
+                    }
+                }
+                if !arity_matches {
+                    self.resolver.error = Some(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        *span,
+                        format!(
+                            "Action '{}' has no overload taking {} argument(s).",
+                            callee.name,
+                            args.len()
+                        ),
+                        Some(format!(
+                            "Available arities: {}.",
+                            overloads
+                                .iter()
+                                .map(|p| p.len().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )),
+                    ));
+                    return;
+                }
+                if candidates.is_empty() {
+                    self.resolver.error = Some(Diagnostic::error(
+                        "Semantic Error",
+                        "<inference>",
+                        *span,
+                        format!(
+                            "No overload of '{}' matches the argument types ({}).",
+                            callee.name,
+                            arg_types
+                                .iter()
+                                .map(|t| t
+                                    .as_ref()
+                                    .map(|t| format!("{:?}", t))
+                                    .unwrap_or_else(|| "?".to_string()))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        Some("Define an overload whose parameters have those types.".into()),
+                    ));
+                    return;
+                }
+                let best = candidates.iter().map(|(_, s)| s).max().copied().unwrap_or(0);
+                let winners: Vec<usize> = candidates
+                    .iter()
+                    .filter(|(_, s)| *s == best)
+                    .map(|(oi, _)| *oi)
+                    .collect();
+                if winners.len() != 1 {
+                    // Tied: a later pass may pin a parameter and break it;
+                    // if it never breaks, the unresolved check reports it.
+                    return;
+                }
+                let target = winners[0];
+                let param_ids = &overloads[target];
+                for (index, arg) in args.iter().enumerate() {
+                    let id = param_ids[index];
+                    if let Some(t) = self.simple_type(arg) {
+                        self.solver.constrain_call(id, t, arg.span());
+                    }
+                    if let Some(name) = variable_param(arg) {
+                        if let Some(source) = self.param_id(name) {
+                            self.solver.link(source, id);
                         }
                     }
                 }
+                self.resolver.resolved.insert(*span, target);
             }
             _ => {}
         }
@@ -1306,6 +1501,15 @@ impl<'a> InferCtx<'a> {
                 Literal::Str(_) => Type::String,
                 Literal::Bool(_) => Type::Bool,
             }),
+            Expr::Variable { name } => {
+                // A parameter of the enclosing action: its type so far, if
+                // pinned. Otherwise a local or top-level variable in scope.
+                if let Some(id) = self.param_id(&name.name) {
+                    self.solver.current_type(id)
+                } else {
+                    self.scope.get(&name.name).cloned()
+                }
+            }
             Expr::Unary { op, expr, .. } => self.simple_type(expr).map(|t| match op {
                 UnaryOp::Not => Type::Bool,
                 UnaryOp::Negate => t,
@@ -1330,6 +1534,78 @@ impl<'a> InferCtx<'a> {
             _ => None,
         }
     }
+}
+
+/// Types of the top-level variables, computed in program order. The
+/// inference walker seeds its scope with these, so a call argument that is
+/// a top-level variable (or an expression over one) has a known type.
+fn infer_top_scope(program: &Program) -> HashMap<String, Type> {
+    let mut scope = HashMap::new();
+    for stmt in &program.statements {
+        if let Stmt::Let { name, value, .. }
+        | Stmt::Var { name, value, .. }
+        | Stmt::Const { name, value, .. } = stmt
+        {
+            if let Some(t) = simple_expr_type(value, &scope) {
+                scope.insert(name.name.clone(), t);
+            }
+        }
+    }
+    scope
+}
+
+/// The type of a simple expression, if it can be known without inference:
+/// literals, variables already in scope, and same-typed binary operations.
+/// Calls have no value on this branch (all actions are void), so they
+/// contribute nothing.
+fn simple_expr_type(expr: &Expr, scope: &HashMap<String, Type>) -> Option<Type> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(_) => Type::Int,
+            Literal::Float(_) => Type::Float,
+            Literal::Str(_) => Type::String,
+            Literal::Bool(_) => Type::Bool,
+        }),
+        Expr::Variable { name } => scope.get(&name.name).cloned(),
+        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope).map(|t| match op {
+            UnaryOp::Not => Type::Bool,
+            UnaryOp::Negate => t,
+        }),
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            let l = simple_expr_type(left, scope)?;
+            let r = simple_expr_type(right, scope)?;
+            if l != r {
+                return None;
+            }
+            match op {
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod => Some(l),
+                _ => Some(Type::Bool),
+            }
+        }
+        Expr::Call { .. } => None,
+    }
+}
+
+/// Overload resolution state, shared across the inference walk passes.
+/// Each definition of a name is one overload, in definition order; a call
+/// site resolves to the most specific overload compatible with its
+/// argument types.
+struct OverloadResolver {
+    /// name -> per-overload parameter solver ids, in definition order.
+    overloads: HashMap<String, Vec<Vec<usize>>>,
+    /// Resolved call sites: call span -> overload index.
+    resolved: HashMap<Span, usize>,
+    /// Every call site seen (span, callee, argument count), for the
+    /// unresolved check after the walk passes.
+    calls: Vec<(Span, String, usize)>,
+    /// The first resolution error (reported after the walks).
+    error: Option<Diagnostic>,
 }
 
 fn variable_param(expr: &Expr) -> Option<&str> {
