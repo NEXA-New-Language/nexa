@@ -233,6 +233,28 @@ Select the target through the library API
 `qemu-aarch64-static` when the toolchain is present, and passes vacuously
 otherwise.
 
+## macOS (Intel, x86-64)
+
+NEXA also targets Intel Macs through a third native backend,
+`src/codegen/macos.rs`. The calling convention is the same System V as
+Linux x86-64, so argument passing, register allocation, and most of the
+code generation are identical; what changes is the output format: Mach-O
+sections (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`) instead of
+ELF ones, every C symbol prefixed with `_` (`_main`, `_printf`,
+`___nexa_runtime_error`), and the runtime helpers calling the macOS libc
+instead of raw syscalls. UI programs are not supported on macOS yet.
+
+Select the target through the library API
+(`compile_to_binary_for_target(..., Target::Macos)`); the CLI
+`--target` flag is not wired yet. Linking uses the compiler command in
+`NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`); Zig
+bundles the macOS SDK, so it can assemble and link Mach-O binaries on
+Linux. The `tests/macos_test.rs` suite pins the Mach-O conventions and
+checks that programs link into a valid Mach-O 64-bit x86_64 executable
+when the toolchain is present, and passes vacuously otherwise. Note that
+a Mach-O binary cannot be *run* on Linux — there is no Mac or macOS
+emulator here — so the tests verify assemble + link, not runtime output.
+
 ## Structs
 
 A struct groups named fields of different types under one name. Field

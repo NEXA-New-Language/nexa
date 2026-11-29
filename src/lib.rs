@@ -14,17 +14,20 @@ pub mod types;
 pub mod ui;
 pub mod vm;
 
-use codegen::{AArch64CodeGen, X86_64CodeGen};
+use codegen::{AArch64CodeGen, MacosCodeGen, X86_64CodeGen};
 
 /// Compilation target. The default is the host x86-64; `Aarch64` emits
 /// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
 /// the `NEXA_AARCH64_CC` environment variable (default
 /// `aarch64-linux-gnu-gcc`) and the sysroot named by
-/// `NEXA_AARCH64_SYSROOT` when set.
+/// `NEXA_AARCH64_SYSROOT` when set. `Macos` emits Intel macOS (x86_64)
+/// Mach-O code, linked with the compiler command named by
+/// `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     X86_64,
     Aarch64,
+    Macos,
 }
 
 impl Target {
@@ -32,6 +35,7 @@ impl Target {
         match s {
             "x86_64" | "x86_64-linux-gnu" | "x86-64" => Some(Target::X86_64),
             "aarch64" | "aarch64-linux-gnu" | "arm64" => Some(Target::Aarch64),
+            "macos" | "x86_64-macos" | "darwin" | "intel-mac" => Some(Target::Macos),
             _ => None,
         }
     }
@@ -40,6 +44,7 @@ impl Target {
         match self {
             Target::X86_64 => "x86_64-linux-gnu",
             Target::Aarch64 => "aarch64-linux-gnu",
+            Target::Macos => "x86_64-apple-darwin",
         }
     }
 }
@@ -102,6 +107,10 @@ pub fn compile_to_assembly_for_target(
             let codegen = AArch64CodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
+        Target::Macos => {
+            let codegen = MacosCodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
     }
 }
 
@@ -158,6 +167,10 @@ pub fn compile_program_to_assembly_for_target(
         }
         Target::Aarch64 => {
             let codegen = AArch64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Macos => {
+            let codegen = MacosCodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
     }
@@ -295,7 +308,8 @@ pub fn link_native_binary(
 /// from `NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) and the
 /// sysroot from `NEXA_AARCH64_SYSROOT` when set; the cross tools also need
 /// their host libraries (e.g. libopcodes/libbfd) on `LD_LIBRARY_PATH`,
-/// which the caller sets up.
+/// which the caller sets up. For `Macos` the compiler command comes from
+/// `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`).
 pub fn link_native_binary_for_target(
     asm_path: &Path,
     output_path: &Path,
@@ -329,7 +343,11 @@ fn link_attempt(
     target: Target,
 ) -> Result<(), String> {
     // The C compiler that assembles and links. For AArch64 this is the
-    // cross-compiler (plus its sysroot); for x86-64 it is the host `cc`.
+    // cross-compiler (plus its sysroot); for Macos it is the Zig driver
+    // command (program plus arguments, e.g. `zig cc -target
+    // x86_64-macos.11.0-none`); for x86-64 it is the host `cc`.
+    // The command string is split on whitespace: the first word is the
+    // program, the rest are leading arguments.
     let (cc, sysroot): (String, Option<String>) = match target {
         Target::X86_64 => ("cc".to_string(), None),
         Target::Aarch64 => (
@@ -337,14 +355,28 @@ fn link_attempt(
                 .unwrap_or_else(|_| "aarch64-linux-gnu-gcc".to_string()),
             std::env::var("NEXA_AARCH64_SYSROOT").ok(),
         ),
+        Target::Macos => (
+            std::env::var("NEXA_MACOS_CC")
+                .unwrap_or_else(|_| "zig cc -target x86_64-macos.11.0-none".to_string()),
+            None,
+        ),
     };
-    let mut args: Vec<String> = vec![
-        // Position-independent executable with full RELRO and an
-        // immediate binding of lazy symbols (hardening; see README).
-        "-pie".to_string(),
-        "-fPIE".to_string(),
-        "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
-    ];
+    let cc_parts: Vec<String> = cc.split_whitespace().map(|w| w.to_string()).collect();
+    let cc_prog = cc_parts.first().cloned().unwrap_or_else(|| "cc".to_string());
+    let cc_args: Vec<String> = cc_parts.iter().skip(1).cloned().collect();
+    // The Linux-only hardening flags (PIE, full RELRO, noexecstack) do not
+    // apply to a macOS Mach-O link; Zig handles the Mach-O executable.
+    let mut args: Vec<String> = if target == Target::Macos {
+        cc_args
+    } else {
+        vec![
+            // Position-independent executable with full RELRO and an
+            // immediate binding of lazy symbols (hardening; see README).
+            "-pie".to_string(),
+            "-fPIE".to_string(),
+            "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
+        ]
+    };
     if let Some(root) = &sysroot {
         args.push(format!("--sysroot={}", root));
     }
@@ -363,7 +395,7 @@ fn link_attempt(
         args.extend(gtk_link_args());
     }
 
-    let output = Command::new(&cc)
+    let output = Command::new(&cc_prog)
         .args(&args)
         .output()
         .map_err(|e| format!("Failed to invoke linker '{}': {}", cc, e))?;
