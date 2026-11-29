@@ -98,6 +98,20 @@ impl<'a> Lexer<'a> {
                         Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
                     ));
                 }
+                '.' => {
+                    self.advance_char();
+                    tokens.push(Token::new(
+                        TokenKind::Dot,
+                        Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
+                    ));
+                }
+                ':' => {
+                    self.advance_char();
+                    tokens.push(Token::new(
+                        TokenKind::Colon,
+                        Span::new(start_pos, self.current_byte_pos(), start_line, start_col),
+                    ));
+                }
                 '+' => {
                     self.advance_char();
                     tokens.push(Token::new(
@@ -398,6 +412,8 @@ impl<'a> Lexer<'a> {
             "var" => TokenKind::Var,
             "const" => TokenKind::Const,
             "action" => TokenKind::Action,
+            "import" => TokenKind::Import,
+            "struct" => TokenKind::Struct,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,

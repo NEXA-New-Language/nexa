@@ -32,6 +32,7 @@ impl<'a> Parser<'a> {
                     | Stmt::While { .. }
                     | Stmt::Repeat { .. }
                     | Stmt::Action { .. }
+                    | Stmt::StructDecl { .. }
                     | Stmt::UiApp { .. }
             );
             statements.push(stmt);
@@ -60,6 +61,7 @@ impl<'a> Parser<'a> {
         let full_span = start_span.to(end_span);
 
         Ok(Program {
+            sources: vec![self.file_name.to_string(); statements.len()],
             statements,
             span: full_span,
         })
@@ -72,17 +74,63 @@ impl<'a> Parser<'a> {
             TokenKind::Var => self.parse_var_decl(DeclKind::Var),
             TokenKind::Const => self.parse_var_decl(DeclKind::Const),
             TokenKind::Action => self.parse_action_decl(),
+            TokenKind::Struct => self.parse_struct_decl(),
+            TokenKind::Import => self.parse_import_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Repeat => self.parse_repeat_stmt(),
-            TokenKind::Ident(_) if self.peek_next_kind() == Some(&TokenKind::Assign) => {
-                self.parse_assign_stmt()
-            }
             _ => {
+                // An expression statement, or an assignment whose target is
+                // a variable (`x = ...`) or a field (`p.x = ...`).
                 let expr = self.parse_expression(0)?;
-                Ok(Stmt::Expr(expr))
+                if self.check(&TokenKind::Assign) {
+                    match &expr {
+                        Expr::Variable { .. } | Expr::Field { .. } => {}
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "Syntax Error",
+                                self.file_name,
+                                expr.span(),
+                                "Invalid assignment target.",
+                                Some("Assign to a variable (x = ...) or a struct field (p.x = ...).".into()),
+                            ));
+                        }
+                    }
+                    self.advance();
+                    let value = self.parse_expression(0)?;
+                    let span = expr.span().to(value.span());
+                    Ok(Stmt::Assign {
+                        target: expr,
+                        value,
+                        span,
+                    })
+                } else {
+                    Ok(Stmt::Expr(expr))
+                }
             }
         }
+    }
+
+    /// `import "utils.nexa"` loads a file relative to this file; `import
+    /// mylib` loads a package declared in nexa.toml `[dependencies]`.
+    fn parse_import_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.advance().span;
+        let tok = self.advance();
+        let target = match tok.kind {
+            TokenKind::Str(path) => ImportTarget::File(path),
+            TokenKind::Ident(name) => ImportTarget::Package(name),
+            _ => {
+                return Err(Diagnostic::error(
+                    "Syntax Error",
+                    self.file_name,
+                    tok.span,
+                    "Expected a file path or a package name after 'import'.",
+                    Some("Write import \"utils.nexa\" or import mylib.".into()),
+                ));
+            }
+        };
+        let span = start_span.to(tok.span);
+        Ok(Stmt::Import { target, span })
     }
 
     fn parse_var_decl(&mut self, kind: DeclKind) -> Result<Stmt, Diagnostic> {
@@ -101,15 +149,34 @@ impl<'a> Parser<'a> {
         Ok(stmt)
     }
 
-    fn parse_assign_stmt(&mut self) -> Result<Stmt, Diagnostic> {
-        let name = self.expect_identifier("assignment target")?;
-        self.expect(&TokenKind::Assign, "Expected '=' in assignment.")?;
-        let value = self.parse_expression(0)?;
-        let span = name.span.to(value.span());
-
-        Ok(Stmt::Assign {
-            target: name,
-            value,
+    /// `struct Point { x: Int, y: Int }` — fields are `name: Type` lines,
+    /// separated by newlines (a comma after a field is also accepted).
+    fn parse_struct_decl(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.advance().span;
+        let name = self.expect_identifier("struct name")?;
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "Expected '{' after struct name.")?;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let field_name = self.expect_identifier("field name")?;
+            self.expect(&TokenKind::Colon, "Expected ':' after field name.")?;
+            let ty_name = self.expect_identifier("field type")?;
+            fields.push(StructField {
+                name: field_name,
+                ty_name,
+            });
+            // A comma after a field is accepted; a newline also separates.
+            self.match_token(&TokenKind::Comma);
+        }
+        let rbrace = self.expect(&TokenKind::RBrace, "Expected '}' to end the struct.")?;
+        let span = start_span.to(rbrace.span);
+        Ok(Stmt::StructDecl {
+            name,
+            fields,
             span,
         })
     }
@@ -216,6 +283,7 @@ impl<'a> Parser<'a> {
                     | Stmt::While { .. }
                     | Stmt::Repeat { .. }
                     | Stmt::Action { .. }
+                    | Stmt::StructDecl { .. }
                     | Stmt::UiApp { .. }
             );
             statements.push(stmt);
@@ -651,7 +719,27 @@ impl<'a> Parser<'a> {
             });
         }
 
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    /// Postfix field access: `p.x`, `player.pos.x`, `make_point().x`.
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.check(&TokenKind::Dot) {
+                self.advance();
+                let field = self.expect_identifier("field name")?;
+                let span = expr.span().to(field.span);
+                expr = Expr::Field {
+                    base: Box::new(expr),
+                    field,
+                    span,
+                };
+            } else {
+                break;
+            }
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
@@ -698,6 +786,49 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Call {
                         callee: ident,
                         args,
+                        span,
+                    })
+                } else if self.check(&TokenKind::LBrace) {
+                    // Struct literal: `Point { x: 10, y: 20 }`. Fields are
+                    // `name: value`, separated by commas or newlines. But a
+                    // `{` after an identifier can also open a block
+                    // (`repeat n { ... }`): only a `{` followed by `field:`
+                    // (or an empty `{}`) is a literal. Otherwise the
+                    // identifier is a plain variable and the `{` belongs
+                    // to the enclosing construct.
+                    let saved = self.cursor;
+                    self.advance();
+                    self.skip_newlines();
+                    let is_literal = self.check(&TokenKind::RBrace)
+                        || (matches!(self.peek_kind(), TokenKind::Ident(_))
+                            && self.peek_next_kind() == Some(&TokenKind::Colon));
+                    if !is_literal {
+                        self.cursor = saved;
+                        return Ok(Expr::Variable { name: ident });
+                    }
+                    let mut fields = Vec::new();
+                    loop {
+                        self.skip_newlines();
+                        if self.check(&TokenKind::RBrace) {
+                            break;
+                        }
+                        let field = self.expect_identifier("field name")?;
+                        self.expect(&TokenKind::Colon, "Expected ':' after field name.")?;
+                        let value = self.parse_expression(0)?;
+                        fields.push((field, value));
+                        self.skip_newlines();
+                        if self.match_token(&TokenKind::Comma) {
+                            continue;
+                        }
+                    }
+                    let rbrace = self.expect(
+                        &TokenKind::RBrace,
+                        "Expected '}' to end the struct literal.",
+                    )?;
+                    let span = ident.span.to(rbrace.span);
+                    Ok(Expr::StructLit {
+                        name: ident,
+                        fields,
                         span,
                     })
                 } else {

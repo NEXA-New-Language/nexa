@@ -1,7 +1,9 @@
-use crate::compile_to_assembly;
+use crate::compile_program_to_assembly;
+use crate::imports::ImportContext;
 use crate::project::dependency::DependencyManager;
 use crate::project::lockfile::{LockedPackage, Lockfile};
 use crate::project::manifest::Manifest;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -70,8 +72,19 @@ impl NativeBuilder {
         let binary_path = out_dir.join(&manifest.project.name);
         let temp_asm_path = out_dir.join(format!("{}.s", manifest.project.name));
 
-        let asm_code = compile_to_assembly(entry_path.to_str().unwrap(), &source)
-            .map_err(|diag| diag.render(&source))?;
+        // Package imports resolve through the declared dependencies; the
+        // module loader then resolves file imports relative to each file.
+        let ctx = ImportContext {
+            packages: resolved
+                .iter()
+                .map(|d| (d.name.clone(), d.entry.clone()))
+                .collect::<HashMap<_, _>>(),
+        };
+        let program = crate::imports::load_program(&entry_path, &ctx)
+            .map_err(|diag| crate::render_diagnostic(&diag, &source, &entry_path))?;
+        let ui = crate::ui::is_ui_program(&program);
+        let asm_code = compile_program_to_assembly(&program, entry_path.to_str().unwrap())
+            .map_err(|diag| crate::render_diagnostic(&diag, &source, &entry_path))?;
 
         fs::write(&temp_asm_path, &asm_code).map_err(|e| {
             format!(
@@ -85,7 +98,6 @@ impl NativeBuilder {
             BuildMode::Debug => &["-g", "-O0"],
             BuildMode::Release => &["-O3", "-s"],
         };
-        let ui = crate::source_has_ui_app(&source);
         let link_result =
             crate::link_native_binary(&temp_asm_path, &binary_path, ui, extra_cc_args);
         let _ = fs::remove_file(&temp_asm_path);
