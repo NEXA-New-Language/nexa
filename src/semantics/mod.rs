@@ -74,9 +74,9 @@ impl SemanticAnalyzer {
         self.state_slots.clear();
 
         // A UI application is the whole program (spec section 7), apart from
-        // action declarations — which is how a UI program shares code, and
-        // how its handlers call overloaded helpers. Ordinary top-level
-        // statements cannot be mixed with an app.
+        // action declarations — which is how an imported helper file shares
+        // code with a UI program, and how its handlers call overloaded
+        // helpers. Ordinary top-level statements cannot be mixed with an app.
         if let Some((app_index, _)) = program
             .statements
             .iter()
@@ -85,6 +85,7 @@ impl SemanticAnalyzer {
         {
             for (i, stmt) in program.statements.iter().enumerate() {
                 if i != app_index && !matches!(stmt, Stmt::Action { .. }) {
+                    self.set_source_file(program, i);
                     return Err(self.error(
                         stmt.span(),
                         "A UI program can only contain the app and action declarations.",
@@ -95,7 +96,8 @@ impl SemanticAnalyzer {
         }
 
         let mut declarations = Vec::new();
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
                 if name.name == "print" || name.name == "assert" {
                     return Err(self.error(
@@ -137,13 +139,23 @@ impl SemanticAnalyzer {
         };
         self.analyzed = Some(analyzed);
 
-        for stmt in &program.statements {
+        for (i, stmt) in program.statements.iter().enumerate() {
+            self.set_source_file(program, i);
             self.analyze_stmt(stmt)?;
         }
 
         let mut analyzed = self.analyzed.take().unwrap();
         analyzed.state_slots = self.state_slots.clone();
         Ok(analyzed)
+    }
+
+    /// Point diagnostics at the file a top-level statement came from (the
+    /// module loader records one per statement; a program parsed from a
+    /// single source repeats that file, so this is a no-op there).
+    fn set_source_file(&mut self, program: &Program, index: usize) {
+        if let Some(file) = program.sources.get(index) {
+            self.file_name = file.clone();
+        }
     }
 
     fn infer_actions(
@@ -239,6 +251,40 @@ impl SemanticAnalyzer {
 
         solver.solve()?;
 
+        // Two overloads of one name with identical parameter types can
+        // never be told apart, so they are an error. This also keeps the
+        // old "duplicate action" rejection for identical definitions,
+        // including across imported files.
+        let mut seen: HashMap<String, Vec<Vec<Type>>> = HashMap::new();
+        for (name, oi, params, stmt) in &overload_decls {
+            let types: Vec<Type> = params
+                .iter()
+                .enumerate()
+                .map(|(i, _)| solver.param_type(name, *oi, i))
+                .collect();
+            let prev = seen.entry(name.to_string()).or_default();
+            if prev.iter().any(|t| *t == types) {
+                let file = program
+                    .statements
+                    .iter()
+                    .position(|s| std::ptr::eq(s, *stmt))
+                    .and_then(|i| program.sources.get(i))
+                    .cloned()
+                    .unwrap_or_else(|| "<inference>".to_string());
+                return Err(Diagnostic::error(
+                    "Semantic Error",
+                    &file,
+                    stmt.span(),
+                    format!(
+                        "Action '{}' has two overloads with the same parameter types.",
+                        name
+                    ),
+                    Some("Give the overloads different parameter types, or remove one.".into()),
+                ));
+            }
+            prev.push(types);
+        }
+
         let mut result: HashMap<String, Vec<ActionSignature>> = HashMap::new();
         for (name, oi, params, _) in &overload_decls {
             let types = params
@@ -258,6 +304,24 @@ impl SemanticAnalyzer {
 
     fn analyze_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         match stmt {
+            Stmt::Import { span, .. } => {
+                // The module loader removes top-level imports before
+                // analysis, so one that reaches here is either nested
+                // inside an action (scopes.len() > 1) or the program was
+                // analyzed from a bare source string without a file.
+                if self.scopes.len() == 1 {
+                    return Err(self.error(
+                        *span,
+                        "import requires a file: it cannot be resolved from a bare source string.",
+                        Some("Build the project with `nexa build`, or use the file-based API.".into()),
+                    ));
+                }
+                return Err(self.error(
+                    *span,
+                    "import is only allowed at the top level of a file.",
+                    Some("Move the import out of the action body.".into()),
+                ));
+            }
             Stmt::Let { name, value, span } => {
                 let ty = self.analyze_expr(value)?;
                 self.declare(name, ty, false, *span)?;
@@ -1117,6 +1181,7 @@ impl<'a> InferCtx<'a> {
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match stmt {
+            Stmt::Import { .. } => {}
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
