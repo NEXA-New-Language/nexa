@@ -137,23 +137,29 @@ parameter type annotations or return statements, action parameter types are
 inferred monomorphically from their uses and call sites; conflicting uses are
 rejected. Unconstrained parameters default to `String`.
 
-## Modules (import)
+## Overloading
 
-Split a program across files and reuse libraries:
+Several actions may share one name, told apart by their inferred parameter
+types. A call resolves to the most specific overload compatible with its
+argument types (a parameter already pinned to the argument's type beats an
+unpinned one); a call matching no overload, or two overloads equally well,
+is an error. This is the answer to the monomorphic trap: one definition
+cannot take two types, but two definitions can.
 
-- `import "utils.nexa"` loads a file relative to the importing file.
-  `import "lib/helpers.nexa"` works for subdirectories.
-- `import mylib` loads a package declared in nexa.toml `[dependencies]`
-  (added with `nexa add mylib --path ../mylib`); it resolves to that
-  package's entry file, so the dependency system is now usable from code.
+```nexa
+action log(msg) {
+    print(msg)
+}
+action log(n) {
+    print(n + 1)
+}
 
-The imported file's statements run at the import point, in program order,
-before the importing file's later statements, and its actions and
-declarations become part of the one program namespace (a file is loaded
-once, even when several files import it). Circular imports are an error.
-An imported file can also hold a UI program's helper actions: a UI program
-may contain the app and action declarations, but no other top-level
-statements. Errors name the file they live in, including imported files.
+log("hello")  // the String overload
+log(41)       // the Int overload
+```
+
+A UI program may contain action declarations alongside the app, so its
+event handlers can call overloaded helpers.
 
 ## NEXA UI 1.0
 

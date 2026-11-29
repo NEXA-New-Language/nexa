@@ -4,11 +4,6 @@ use crate::span::Span;
 pub struct Program {
     pub statements: Vec<Stmt>,
     pub span: Span,
-    /// The file each top-level statement came from, parallel to
-    /// `statements`. A program parsed from a single source repeats that
-    /// file; the module loader splices the imported files' entries in, so
-    /// diagnostics can name the file an error actually lives in.
-    pub sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,24 +89,7 @@ pub struct Block {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum ImportTarget {
-    /// `import "path/to/file.nexa"` — a path relative to the directory of
-    /// the file containing the import. Must end in `.nexa`.
-    File(String),
-    /// `import name` — a package declared in nexa.toml `[dependencies]`,
-    /// resolved to that package's entry file.
-    Package(String),
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
-    /// An import directive. The module loader resolves it before semantic
-    /// analysis and splices the imported file's statements in its place, so
-    /// no `Import` should ever reach the analyzer at the top level.
-    Import {
-        target: ImportTarget,
-        span: Span,
-    },
     Let {
         name: Ident,
         value: Expr,
@@ -163,7 +141,6 @@ pub enum Stmt {
 impl Stmt {
     pub fn span(&self) -> Span {
         match self {
-            Stmt::Import { span, .. } => *span,
             Stmt::Let { span, .. } => *span,
             Stmt::Var { span, .. } => *span,
             Stmt::Const { span, .. } => *span,
