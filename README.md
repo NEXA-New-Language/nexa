@@ -213,6 +213,26 @@ peepholes operate on the register directly (`add r12, 1`,
 `addsd xmm6, [rip + 0.5]`), so a float loop that took 65 ms now takes
 about 12 ms — the same as C++ and Rust on the same loop.
 
+## AArch64 (ARM Linux)
+
+NEXA also targets 64-bit ARM Linux (Raspberry Pi, ARM servers) through a
+second native backend, `src/codegen/aarch64.rs`. It is a direct port of the
+x86-64 code generator: values in `x0` / `d0`, the first four integer
+variables in callee-saved `x19`–`x22`, the first four float variables in
+callee-saved `d8`–`d11`, and the same string/array/struct heap layouts, so
+programs behave identically on both targets. The constant-divisor strength
+reduction is not ported yet (ARM always calls the `__nexa_div` /
+`__nexa_mod` helpers), and UI programs are not supported on AArch64 yet.
+
+Select the target through the library API
+(`compile_to_binary_for_target(..., Target::Aarch64)`); the CLI
+`--target` flag is not wired yet. Linking uses the cross-compiler in
+`NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) with
+`--sysroot=$NEXA_AARCH64_SYSROOT` when that variable is set. The
+`tests/aarch64_test.rs` suite builds small programs and runs them under
+`qemu-aarch64-static` when the toolchain is present, and passes vacuously
+otherwise.
+
 ## Structs
 
 A struct groups named fields of different types under one name. Field

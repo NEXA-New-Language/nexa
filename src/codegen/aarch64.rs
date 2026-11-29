@@ -1,0 +1,2755 @@
+use crate::semantics::{AnalyzedProgram, SemanticAnalyzer};
+use crate::syntax::ast::*;
+use crate::types::Type;
+use crate::span::Span;
+use std::collections::{HashMap, HashSet};
+
+/// Native AArch64 (ARM64) backend for Linux (ELF). Programs are lowered
+/// directly to GNU as AArch64 assembly and linked with the platform C
+/// runtime; there is no interpreter or bytecode VM in the
+/// compilation/execution path.
+///
+/// Register conventions (AAPCS64):
+/// * Expression results: `x0` for Int/Bool/String/Struct/Array, `d0` for
+///   Float. `d1` is the float scratch (right operand). Binary operands
+///   are kept in frame temp slots, not in a scratch register.
+/// * Arguments: `x0`-`x5` for integers, `d0`-`d5` for floats; further
+///   arguments go on the stack at `[x29, #16 + saved*8 + 8*i]`, where
+///   `saved` is the number of 8-byte callee-saved registers pushed before
+///   the frame pointer is set up (exactly like the x86-64 backend).
+/// * Variables: the first four Int/Bool/Struct/Array variables live in
+///   the callee-saved `x19`-`x22`; the first four Float variables live in
+///   the callee-saved `d8`-`d11` (only their low 64 bits are callee-saved,
+///   which is exactly a double). Callee-saved float registers need no
+///   spilling around calls, so `spill_float_regs`/`reload_float_regs`
+///   are no-ops here. `x9`-`x11` are caller-saved scratch.
+/// * Frame pointer `x29`, link register `x30`, stack pointer `sp`.
+///   The stack stays 16-byte aligned; callee-saved registers are pushed
+///   in pairs with `stp`.
+pub struct AArch64CodeGen {
+    label_id: usize,
+    string_literals: Vec<(String, String)>,
+    float_literals: Vec<(String, u64)>,
+}
+
+impl Default for AArch64CodeGen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AArch64CodeGen {
+    pub fn new() -> Self {
+        Self {
+            label_id: 0,
+            string_literals: Vec::new(),
+            float_literals: Vec::new(),
+        }
+    }
+
+    /// Compatibility wrapper for callers that only have an untyped AST.
+    pub fn generate(self, program: &Program) -> String {
+        let mut analyzer = SemanticAnalyzer::new("<codegen>");
+        let analyzed = analyzer
+            .analyze_program(program)
+            .expect("codegen requires a semantically valid program");
+        self.generate_analyzed(&analyzed)
+    }
+
+    pub fn generate_analyzed(mut self, analyzed: &AnalyzedProgram) -> String {
+        if analyzed
+            .program
+            .statements
+            .iter()
+            .any(|stmt| matches!(stmt, Stmt::UiApp { .. }))
+        {
+            panic!("NEXA UI is not yet supported on AArch64");
+        }
+
+        let reg_alloc = RegAlloc::new(analyzed);
+        let mut ctx = GenCtx {
+            analyzed,
+            labels: &mut self.label_id,
+            strings: &mut self.string_literals,
+            floats: &mut self.float_literals,
+            frame_size: 0,
+            return_label: None,
+            reg_alloc: &reg_alloc,
+            current_int_regs: Vec::new(),
+            current_float_regs: Vec::new(),
+        };
+
+        let max_depth = max_expr_depth_program(&analyzed.program);
+        let max_stack_args = max_call_stack_args(&analyzed.program);
+        let outgoing = max_stack_args.saturating_sub(6);
+        let words = analyzed.slot_types.len() + max_depth + outgoing;
+        ctx.frame_size = (words * 8).div_ceil(16) * 16;
+
+        // Registers main's own slots use (actions set their own when
+        // generated, so restore main's before each of its statements).
+        let main_slots = ctx.slots_in_stmts(&analyzed.program.statements);
+        let (main_int_regs, main_float_regs) = ctx.regs_for_slots(&main_slots);
+        let mut functions_code = String::new();
+        let mut main_body = String::new();
+        let mut overload_seen: HashMap<String, usize> = HashMap::new();
+        for stmt in &analyzed.program.statements {
+            if let Stmt::Action {
+                name, params, body, ..
+            } = stmt
+            {
+                let count = analyzed.actions[&name.name].len();
+                let index = *overload_seen.entry(name.name.clone()).or_insert(0);
+                overload_seen.insert(name.name.clone(), index + 1);
+                ctx.gen_action(name, params, body, index, count, &mut functions_code);
+            } else {
+                ctx.current_int_regs = main_int_regs.clone();
+                ctx.current_float_regs = main_float_regs.clone();
+                ctx.gen_stmt(stmt, 0, &mut main_body);
+            }
+        }
+        // The release helpers are standalone functions; clear the
+        // current-function registers so no spill is emitted inside them.
+        ctx.current_int_regs = Vec::new();
+        ctx.current_float_regs = Vec::new();
+        ctx.emit_struct_release_helpers(&mut functions_code);
+
+        let main_saved = GenCtx::saved_count(&main_int_regs, &main_float_regs);
+        let mut main_code = String::new();
+        main_code.push_str(".globl main\nmain:\n");
+        // Push the callee-saved registers main uses before the frame
+        // pointer is set up (so stack arguments keep the
+        // `[x29, #16 + saved*8 + 8*i]` layout).
+        GenCtx::push_callee_saved(&main_int_regs, &main_float_regs, &mut main_code);
+        main_code.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+        main_code.push_str(&format!("    sub sp, sp, #{}\n", ctx.frame_size));
+        ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str(&main_body);
+        // Free the strings main owns (its top-level string locals).
+        let main_owned_slots = ctx.owned_slots_in_stmts(&analyzed.program.statements);
+        ctx.release_owned_slots(&main_owned_slots, &mut main_code);
+        main_code.push_str("    mov w0, #0\n");
+        main_code.push_str(&format!("    add sp, sp, #{}\n", ctx.frame_size));
+        main_code.push_str("    ldp x29, x30, [sp], #16\n");
+        GenCtx::pop_callee_saved(&main_int_regs, &main_float_regs, &mut main_code);
+        main_code.push_str("    ret\n");
+        let _ = main_saved;
+
+        let mut rodata = String::from(".section .rodata\n");
+        rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
+        rodata.push_str(".LC_fmt_float:\n    .asciz \"%.17g\\n\"\n");
+        rodata.push_str(".LC_bool_true:\n    .asciz \"true\"\n");
+        rodata.push_str(".LC_bool_false:\n    .asciz \"false\"\n");
+        for (label, bits) in &self.float_literals {
+            rodata.push_str(&format!("    .balign 8\n{}:\n    .quad {}\n", label, bits));
+        }
+        // String literals live in writable .data: their headers carry a
+        // reference count (0 = immortal, never freed), and .rodata is
+        // read-only.
+        let mut data = String::from(".section .data\n");
+        for (label, content) in &self.string_literals {
+            // Strings carry a 24-byte header (len, cap, refcount) before
+            // the NUL-terminated data; the label still points at the data.
+            // A literal's refcount is 0: it is immortal, never freed and
+            // never appended to in place.
+            data.push_str("    .balign 8\n");
+            data.push_str(&format!(
+                "    .quad {}, {}, 0\n{}:\n",
+                content.len(),
+                content.len(),
+                label
+            ));
+            emit_bytes(&mut data, content.as_bytes());
+            data.push_str("    .byte 0\n");
+        }
+
+        format!(
+            "{}\n{}\n.text\n{}{}{}\n",
+            rodata, data, runtime_asm(), functions_code, main_code
+        )
+    }
+}
+
+struct RegAlloc {
+    /// slot -> register name ("x19".."x22" or "d8".."d11").
+    map: HashMap<usize, &'static str>,
+}
+
+impl RegAlloc {
+    fn new(analyzed: &AnalyzedProgram) -> Self {
+        const INT_REGS: [&str; 4] = ["x19", "x20", "x21", "x22"];
+        const FLOAT_REGS: [&str; 4] = ["d8", "d9", "d10", "d11"];
+        let mut map = HashMap::new();
+        let mut int_i = 0;
+        let mut float_i = 0;
+        for (slot, ty) in analyzed.slot_types.iter().enumerate() {
+            if analyzed.state_slots.contains(&slot) {
+                continue;
+            }
+            match ty {
+                Type::String => {}
+                Type::Float => {
+                    if float_i < FLOAT_REGS.len() {
+                        map.insert(slot, FLOAT_REGS[float_i]);
+                        float_i += 1;
+                    }
+                }
+                _ => {
+                    if int_i < INT_REGS.len() {
+                        map.insert(slot, INT_REGS[int_i]);
+                        int_i += 1;
+                    }
+                }
+            }
+        }
+        RegAlloc { map }
+    }
+
+    fn reg(&self, slot: usize) -> Option<&'static str> {
+        self.map.get(&slot).copied()
+    }
+}
+
+struct GenCtx<'a> {
+    analyzed: &'a AnalyzedProgram,
+    labels: &'a mut usize,
+    strings: &'a mut Vec<(String, String)>,
+    floats: &'a mut Vec<(String, u64)>,
+    frame_size: usize,
+    /// Label of the epilogue of the function currently being generated
+    /// (an action or a UI handler). `return` jumps here; None at the top
+    /// level, where `return` is rejected by semantic analysis.
+    return_label: Option<String>,
+    /// Register allocation for this program (slot -> register).
+    reg_alloc: &'a RegAlloc,
+    /// Callee-saved integer registers this function uses, in push order
+    /// (the matching pops run in reverse). Set at function entry.
+    current_int_regs: Vec<&'static str>,
+    /// Float registers this function uses, as (slot, register) pairs.
+    /// They are callee-saved, so they need no spilling around calls.
+    /// Set at function entry.
+    current_float_regs: Vec<(usize, &'static str)>,
+}
+
+impl<'a> GenCtx<'a> {
+    fn label(&mut self, prefix: &str) -> String {
+        *self.labels += 1;
+        format!(".L_{}_{}", prefix, self.labels)
+    }
+
+    fn offset(&self, slot: usize) -> usize {
+        (slot + 1) * 8
+    }
+
+    fn temp_offset(&self, depth: usize) -> usize {
+        (self.analyzed.slot_types.len() + depth + 1) * 8
+    }
+
+    fn binding(&self, span: Span) -> usize {
+        *self.analyzed.bindings.get(&span).expect("analyzed binding")
+    }
+
+    fn expr_type(&self, expr: &Expr) -> Type {
+        self.analyzed
+            .expr_types
+            .get(&expr.span())
+            .cloned()
+            .expect("analyzed expression type")
+    }
+
+    /// The native label for an overload. A name with a single overload
+    /// keeps the plain label (`__nexa_action_log`); with several overloads
+    /// each gets a numeric suffix (`__nexa_action_log_0`, `_1`, ...).
+    fn action_label(name: &str, overload_count: usize, overload: usize) -> String {
+        if overload_count <= 1 {
+            format!("__nexa_action_{}", name)
+        } else {
+            format!("__nexa_action_{}_{}", name, overload)
+        }
+    }
+
+    /// The number of 8-byte callee-saved registers a function pushes
+    /// (int + float, each padded to an even count so the pushes stay
+    /// 16-byte aligned).
+    fn saved_count(int_regs: &[&'static str], float_regs: &[(usize, &'static str)]) -> usize {
+        let mut n = int_regs.len();
+        if n % 2 == 1 {
+            n += 1;
+        }
+        let mut f = float_regs.len();
+        if f % 2 == 1 {
+            f += 1;
+        }
+        n + f
+    }
+
+    /// Push the callee-saved registers (int then float, each padded to an
+    /// even count with a scratch register whose value is preserved by the
+    /// matching pop). Must run before the frame pointer is set up.
+    fn push_callee_saved(
+        int_regs: &[&'static str],
+        float_regs: &[(usize, &'static str)],
+        out: &mut String,
+    ) {
+        let mut ints: Vec<&str> = int_regs.to_vec();
+        if ints.len() % 2 == 1 {
+            ints.push("x9");
+        }
+        for pair in ints.chunks(2) {
+            out.push_str(&format!(
+                "    stp {}, {}, [sp, #-16]!\n",
+                pair[0], pair[1]
+            ));
+        }
+        let mut floats: Vec<&str> = float_regs.iter().map(|(_, r)| *r).collect();
+        if floats.len() % 2 == 1 {
+            floats.push("d12");
+        }
+        for pair in floats.chunks(2) {
+            out.push_str(&format!(
+                "    stp {}, {}, [sp, #-16]!\n",
+                pair[0], pair[1]
+            ));
+        }
+    }
+
+    /// Pop the callee-saved registers, in reverse order of the pushes.
+    fn pop_callee_saved(
+        int_regs: &[&'static str],
+        float_regs: &[(usize, &'static str)],
+        out: &mut String,
+    ) {
+        let mut floats: Vec<&str> = float_regs.iter().map(|(_, r)| *r).collect();
+        if floats.len() % 2 == 1 {
+            floats.push("d12");
+        }
+        for pair in floats.chunks(2).rev() {
+            out.push_str(&format!(
+                "    ldp {}, {}, [sp], #16\n",
+                pair[0], pair[1]
+            ));
+        }
+        let mut ints: Vec<&str> = int_regs.to_vec();
+        if ints.len() % 2 == 1 {
+            ints.push("x9");
+        }
+        for pair in ints.chunks(2).rev() {
+            out.push_str(&format!(
+                "    ldp {}, {}, [sp], #16\n",
+                pair[0], pair[1]
+            ));
+        }
+    }
+
+    fn gen_action(
+        &mut self,
+        name: &Ident,
+        params: &[Ident],
+        body: &Block,
+        overload: usize,
+        overload_count: usize,
+        out: &mut String,
+    ) {
+        out.push_str(&format!(
+            "{}:\n",
+            Self::action_label(&name.name, overload_count, overload)
+        ));
+        // Registers this action's slots use (parameters included, so a
+        // parameter stored into a register is preserved for the caller).
+        let mut slots = self.slots_in_stmts(&body.statements);
+        for param in params {
+            slots.insert(self.binding(param.span));
+        }
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        let saved = Self::saved_count(&int_regs_used, &float_regs_used);
+        Self::push_callee_saved(&int_regs_used, &float_regs_used, out);
+        out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+        out.push_str(&format!("    sub sp, sp, #{}\n", self.frame_size));
+        self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
+        let int_regs = ["x0", "x1", "x2", "x3", "x4", "x5"];
+        let float_regs = ["d0", "d1", "d2", "d3", "d4", "d5"];
+        let sig = &self.analyzed.actions[&name.name][overload];
+        let mut int_i = 0;
+        let mut float_i = 0;
+        let mut stack_i = 0;
+        let mut owned_slots = Vec::new();
+        for (param, ty) in params.iter().zip(sig.params.iter()) {
+            let slot = self.binding(param.span);
+            if matches!(ty, Type::String | Type::Struct(_)) {
+                owned_slots.push(slot);
+            }
+            let off = self.offset(slot);
+            match ty {
+                Type::Float => {
+                    if float_i < 6 {
+                        let arg = float_regs[float_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    fmov {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!("    str {}, [x29, #{}]\n", arg, -(off as i64)));
+                        }
+                        float_i += 1;
+                    } else {
+                        // Stack argument i lives at [x29, #16 + 8*N + 8*i],
+                        // where N is the callee-saved registers pushed
+                        // before the frame pointer was set up.
+                        let arg_off = 16 + saved * 8 + stack_i * 8;
+                        out.push_str(&format!("    ldr d0, [x29, #{}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    fmov {}, d0\n", reg));
+                        } else {
+                            out.push_str(&format!("    str d0, [x29, #{}]\n", -(off as i64)));
+                        }
+                        stack_i += 1;
+                    }
+                }
+                _ => {
+                    if int_i < 6 {
+                        let arg = int_regs[int_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!("    str {}, [x29, #{}]\n", arg, -(off as i64)));
+                        }
+                        int_i += 1;
+                    } else {
+                        let arg_off = 16 + saved * 8 + stack_i * 8;
+                        out.push_str(&format!("    ldr x0, [x29, #{}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, x0\n", reg));
+                        } else {
+                            out.push_str(&format!("    str x0, [x29, #{}]\n", -(off as i64)));
+                        }
+                        stack_i += 1;
+                    }
+                }
+            }
+        }
+        let ret_label = format!("{}_ret", Self::action_label(&name.name, overload_count, overload));
+        self.return_label = Some(ret_label.clone());
+        for stmt in &body.statements {
+            self.gen_stmt(stmt, 0, out);
+        }
+        // The return label: a `return` jumps here with the value in x0
+        // (or d0 for Float). Preserve it across the release below, whose
+        // helper calls clobber x0 (the save is 16 bytes, so the stack
+        // stays aligned). A returned heap value borrowed from a slot was
+        // retained by the `return` statement, so the slot's release leaves
+        // the caller's reference alive. Falling off the end is unreachable
+        // for actions with a return type (semantic analysis requires every
+        // path to return), and void callers ignore x0.
+        out.push_str(&format!("{}:\n", ret_label));
+        out.push_str("    sub sp, sp, #16\n    str x0, [sp]\n    str d0, [sp, #8]\n");
+        // Free the heap values this action owns: its string/struct
+        // parameters and its string/struct locals. The caller keeps its
+        // own references (a heap argument copied from a variable or a
+        // field was retained at the call site).
+        owned_slots.extend(self.owned_slots_in_stmts(&body.statements));
+        self.release_owned_slots(&owned_slots, out);
+        out.push_str("    ldr x0, [sp]\n    ldr d0, [sp, #8]\n    add sp, sp, #16\n");
+        out.push_str(&format!("    add sp, sp, #{}\n", self.frame_size));
+        out.push_str("    ldp x29, x30, [sp], #16\n");
+        Self::pop_callee_saved(&int_regs_used, &float_regs_used, out);
+        out.push_str("    ret\n");
+        self.return_label = None;
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
+    }
+
+    fn is_state_slot(&self, slot: usize) -> bool {
+        self.analyzed.state_slots.contains(&slot)
+    }
+
+    /// Store x0/d0 into a binding: a register-allocated slot takes
+    /// a register move, `state` variables live in the global
+    /// `__nexa_ui_state` array, ordinary locals live in the stack frame.
+    fn store_slot(&self, out: &mut String, ty: &Type, slot: usize) {
+        if let Some(reg) = self.slot_reg(slot) {
+            if *ty == Type::Float {
+                out.push_str(&format!("    fmov {}, d0\n", reg));
+            } else {
+                out.push_str(&format!("    mov {}, x0\n", reg));
+            }
+            return;
+        }
+        if self.is_state_slot(slot) {
+            out.push_str("    adrp x9, __nexa_ui_state\n    add x9, x9, #:lo12:__nexa_ui_state\n");
+            if *ty == Type::Float {
+                out.push_str(&format!("    str d0, [x9, #{}]\n", slot * 8));
+            } else {
+                out.push_str(&format!("    str x0, [x9, #{}]\n", slot * 8));
+            }
+        } else {
+            store_x0(out, ty, self.offset(slot));
+        }
+    }
+
+    /// The release function for a heap value type (`__nexa_release` for a
+    /// string, `__nexa_release_<Name>` for a struct), or None for a value
+    /// type that needs no release.
+    fn release_label(ty: &Type) -> Option<String> {
+        match ty {
+            Type::String => Some("__nexa_release".to_string()),
+            Type::Struct(name) => Some(format!("__nexa_release_{}", name)),
+            _ => None,
+        }
+    }
+
+    /// Emit the release of the heap value whose pointer is in x0. A
+    /// no-op for value types. (Float registers are callee-saved here,
+    /// so no spilling is needed around the call.)
+    fn emit_release_x0(&self, ty: &Type, out: &mut String) {
+        if let Some(label) = Self::release_label(ty) {
+            out.push_str(&format!("    bl {}\n", label));
+        }
+    }
+
+    /// After storing a heap value, retain it when the value was borrowed
+    /// from somewhere else (a variable or a field): the buffer now has two
+    /// owners. A fresh allocation (a concatenation, a struct literal) is
+    /// already owned, and a literal is immortal, so neither is retained.
+    /// `x0` still holds the pointer after `store_slot`.
+    fn retain_heap_copy(&self, value: &Expr, ty: &Type, out: &mut String) {
+        if matches!(ty, Type::String | Type::Struct(_)) && self.owned_heap_type(value).is_none()
+        {
+            out.push_str("    bl __nexa_retain\n");
+        }
+    }
+
+    /// Store the value in `x0` into a slot, releasing the heap value the
+    /// slot held (if any). A borrowed heap value is retained first, so
+    /// `s = s` and aliasing stay correct, and the release never frees the
+    /// value being stored. Frame slots are zero-initialized at function
+    /// entry, and the global state array starts zeroed, so the first store
+    /// releases a null pointer (a no-op).
+    fn store_replacing(&self, value: &Expr, ty: &Type, slot: usize, out: &mut String) {
+        if !matches!(ty, Type::String | Type::Struct(_)) {
+            self.store_slot(out, ty, slot);
+            return;
+        }
+        // Save x0 on the stack (16 bytes, keeps alignment), retain the
+        // incoming value if it is borrowed, then release the old slot
+        // value and store the new one.
+        out.push_str("    str x0, [sp, #-16]!\n");
+        if self.owned_heap_type(value).is_none() {
+            out.push_str("    ldr x0, [sp]\n    bl __nexa_retain\n");
+        }
+        self.load_ptr_slot(slot, out);
+        self.emit_release_x0(ty, out);
+        out.push_str("    ldr x0, [sp], #16\n");
+        self.store_slot(out, ty, slot);
+    }
+
+    /// Whether evaluating `expr` produces a fresh heap string the caller
+    /// owns (a concatenation). Literals are immortal, variables are
+    /// borrowed, and a wholly constant concatenation is folded to a
+    /// literal — only a real `+` on strings allocates.
+    fn expr_owns_string(&self, expr: &Expr) -> bool {
+        if const_eval(expr).is_some() {
+            return false;
+        }
+        matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
+            && self.expr_type(expr) == Type::String
+    }
+
+    /// The fresh heap value evaluating `expr` produces, if it is one the
+    /// caller owns: a string concatenation, or a struct literal (which
+    /// always allocates). Anything else is borrowed (a variable, a field)
+    /// or immortal (a literal).
+    fn owned_heap_type(&self, expr: &Expr) -> Option<Type> {
+        if self.expr_owns_string(expr) {
+            Some(Type::String)
+        } else if let Expr::StructLit { name, .. } = expr {
+            Some(Type::Struct(name.name.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// (field index, field type) for a field of a struct type.
+    fn field_info(&self, ty: &Type, field: &str) -> (usize, Type) {
+        match ty {
+            Type::Struct(name) => {
+                let def = &self.analyzed.structs[name];
+                def.fields
+                    .iter()
+                    .position(|(n, _)| n == field)
+                    .map(|i| (i, def.fields[i].1.clone()))
+                    .expect("the analyzer checked the field exists")
+            }
+            _ => panic!("field access on a non-struct type"),
+        }
+    }
+
+    /// Heap-typed frame slots declared in these statements (strings and
+    /// structs, including nested blocks). UI state slots are excluded:
+    /// they persist across handlers and are released only when reassigned,
+    /// never at exit.
+    fn owned_slots_in_stmts(&self, stmts: &[Stmt]) -> Vec<usize> {
+        let mut slots = Vec::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, .. } | Stmt::Var { name, .. } | Stmt::Const { name, .. } => {
+                    let slot = self.binding(name.span);
+                    if matches!(
+                        self.analyzed.slot_types.get(slot),
+                        Some(Type::String) | Some(Type::Struct(_))
+                    ) && !self.is_state_slot(slot)
+                    {
+                        slots.push(slot);
+                    }
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    slots.extend(self.owned_slots_in_stmts(&then_branch.statements));
+                    if let Some(eb) = else_branch {
+                        slots.extend(self.owned_slots_in_stmts(&eb.statements));
+                    }
+                }
+                Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                    slots.extend(self.owned_slots_in_stmts(&body.statements));
+                }
+                _ => {}
+            }
+        }
+        slots
+    }
+
+    /// Release every heap value in `slots` (function exit). Each slot holds
+    /// a pointer the function owns; the release function depends on the
+    /// slot's type.
+    fn release_owned_slots(&self, slots: &[usize], out: &mut String) {
+        for slot in slots {
+            let ty = self.analyzed.slot_types.get(*slot).cloned();
+            if let Some(ty) = ty {
+                self.load_ptr_slot(*slot, out);
+                self.emit_release_x0(&ty, out);
+            }
+        }
+    }
+
+    /// Emit one release helper per struct type. `__nexa_release_<Name>`
+    /// decrements the refcount at [ptr - 8] and, when it reaches 0,
+    /// releases each string/struct field and frees the block. A struct
+    /// value is a pointer to its first field, so field `i` is at
+    /// [ptr + 8*i] and the block starts at [ptr - 8].
+    fn emit_struct_release_helpers(&self, out: &mut String) {
+        let mut names: Vec<&String> = self.analyzed.structs.keys().collect();
+        names.sort();
+        for name in names {
+            let def = &self.analyzed.structs[name];
+            out.push_str(&format!(
+                ".globl __nexa_release_{}\n__nexa_release_{}:\n",
+                name, name
+            ));
+            out.push_str("    cbz x0, .Lrel_done\n");
+            // The helper uses x19 to hold the struct pointer across the
+            // field releases; save it (and the link register) first.
+            out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+            out.push_str("    str x19, [sp, #-16]!\n");
+            out.push_str("    mov x19, x0\n");
+            out.push_str("    ldr x9, [x19, #-8]\n");
+            out.push_str("    cbz x9, .Lrel_done_pop\n");
+            out.push_str("    sub x9, x9, #1\n");
+            out.push_str("    str x9, [x19, #-8]\n");
+            out.push_str("    cbnz x9, .Lrel_done_pop\n");
+            for (i, (_, field_ty)) in def.fields.iter().enumerate() {
+                if let Some(label) = Self::release_label(field_ty) {
+                    out.push_str(&format!(
+                        "    ldr x0, [x19, #{}]\n    bl {}\n",
+                        8 * i,
+                        label
+                    ));
+                }
+            }
+            out.push_str("    sub x0, x19, #8\n    bl free\n");
+            out.push_str(".Lrel_done_pop:\n");
+            out.push_str("    ldr x19, [sp], #16\n");
+            out.push_str("    ldp x29, x30, [sp], #16\n");
+            out.push_str(".Lrel_done:\n    ret\n");
+        }
+    }
+
+    /// Zero the stack frame, so a first store into a string slot releases
+    /// a null pointer instead of garbage. Uses x9/x10 only: the argument
+    /// registers (x0..x5, d0..d5) still hold the caller's arguments. Must
+    /// run before any parameter is stored.
+    fn emit_zero_frame(&mut self, out: &mut String) {
+        let loop_lbl = self.label("zero_frame");
+        let done_lbl = self.label("zero_frame_done");
+        out.push_str("    mov x9, sp\n    mov x10, x29\n");
+        out.push_str(&format!("{}:\n    cmp x9, x10\n    b.hs {}\n", loop_lbl, done_lbl));
+        out.push_str("    str xzr, [x9], #8\n");
+        out.push_str(&format!("    b {}\n{}:\n", loop_lbl, done_lbl));
+    }
+
+    /// Emit a compile-time constant value (used by constant folding).
+    fn emit_const(&mut self, value: &ConstVal, out: &mut String) {
+        match value {
+            ConstVal::Int(v) => emit_mov_imm(out, "x0", *v),
+            ConstVal::Bool(v) => {
+                out.push_str(&format!("    mov x0, #{}\n", if *v { 1 } else { 0 }))
+            }
+            ConstVal::Float(v) => {
+                let label = self.label("float");
+                self.floats.push((label.clone(), v.to_bits()));
+                out.push_str(&format!(
+                    "    adrp x9, {}\n    ldr d0, [x9, #:lo12:{}]\n",
+                    label, label
+                ));
+            }
+            ConstVal::Str(v) => {
+                let label = self.label("str");
+                self.strings.push((label.clone(), v.clone()));
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n",
+                    label, label
+                ));
+            }
+        }
+    }
+
+    /// The register a slot lives in, if it was allocated one.
+    fn slot_reg(&self, slot: usize) -> Option<&'static str> {
+        self.reg_alloc.reg(slot)
+    }
+
+    /// Load a pointer-valued slot (a String or Struct) into x0.
+    fn load_ptr_slot(&self, slot: usize, out: &mut String) {
+        if let Some(reg) = self.slot_reg(slot) {
+            out.push_str(&format!("    mov x0, {}\n", reg));
+            return;
+        }
+        if self.is_state_slot(slot) {
+            out.push_str("    adrp x9, __nexa_ui_state\n    add x9, x9, #:lo12:__nexa_ui_state\n");
+            out.push_str(&format!("    ldr x0, [x9, #{}]\n", slot * 8));
+        } else {
+            out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(self.offset(slot) as i64)));
+        }
+    }
+
+    /// All binding slots referenced by these statements (declarations,
+    /// assignments, and every variable read in an expression), including
+    /// nested blocks. Nested actions and UI apps are separate functions
+    /// and are NOT descended into.
+    fn slots_in_stmts(&self, stmts: &[Stmt]) -> HashSet<usize> {
+        let mut slots = HashSet::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, value, .. }
+                | Stmt::Var { name, value, .. }
+                | Stmt::Const { name, value, .. } => {
+                    slots.insert(self.binding(name.span));
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    self.slots_in_expr(target, &mut slots);
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Expr(expr) | Stmt::Return { value: Some(expr), .. } => {
+                    self.slots_in_expr(expr, &mut slots);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&then_branch.statements));
+                    if let Some(eb) = else_branch {
+                        slots.extend(self.slots_in_stmts(&eb.statements));
+                    }
+                }
+                Stmt::While { condition, body, .. } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    self.slots_in_expr(count, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Action { .. } | Stmt::UiApp { .. } => {}
+                Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::Return { value: None, .. } => {}
+            }
+        }
+        slots
+    }
+
+    /// Collect the binding slots read by an expression, recursively.
+    fn slots_in_expr(&self, expr: &Expr, out: &mut HashSet<usize>) {
+        match expr {
+            Expr::Variable { name } => {
+                out.insert(self.binding(name.span));
+            }
+            Expr::Literal { .. } => {}
+            Expr::Unary { expr, .. } => self.slots_in_expr(expr, out),
+            Expr::Binary { left, right, .. } => {
+                self.slots_in_expr(left, out);
+                self.slots_in_expr(right, out);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.slots_in_expr(arg, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, value) in fields {
+                    self.slots_in_expr(value, out);
+                }
+            }
+            Expr::Field { base, .. } => self.slots_in_expr(base, out),
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.slots_in_expr(element, out);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                self.slots_in_expr(base, out);
+                self.slots_in_expr(index, out);
+            }
+        }
+    }
+
+    /// The registers a set of slots is allocated to, split into the
+    /// callee-saved integer registers (to save/restore in the prologue
+    /// and epilogue) and the float registers (callee-saved here, so no
+    /// spilling is needed). Both lists are in a deterministic order.
+    fn regs_for_slots(
+        &self,
+        slots: &HashSet<usize>,
+    ) -> (Vec<&'static str>, Vec<(usize, &'static str)>) {
+        let mut int_regs: Vec<&'static str> = Vec::new();
+        let mut float_regs: Vec<(usize, &'static str)> = Vec::new();
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if self.analyzed.slot_types.get(*slot) == Some(&Type::Float) {
+                    float_regs.push((*slot, reg));
+                } else {
+                    int_regs.push(reg);
+                }
+            }
+        }
+        int_regs.sort();
+        int_regs.dedup();
+        float_regs.sort_by_key(|(_, reg)| *reg);
+        float_regs.dedup_by_key(|(_, reg)| *reg);
+        (int_regs, float_regs)
+    }
+
+    /// Zero the registers holding this function's heap values
+    /// (Struct/Array), so the first store's release is a null no-op.
+    /// Called at function entry, after the frame is set up.
+    fn zero_heap_regs(&self, slots: &HashSet<usize>, out: &mut String) {
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if matches!(
+                    self.analyzed.slot_types.get(*slot),
+                    Some(Type::Struct(_)) | Some(Type::Array(_))
+                ) {
+                    out.push_str(&format!("    mov {}, #0\n", reg));
+                }
+            }
+        }
+    }
+
+    /// Float registers are callee-saved on AArch64, so they survive
+    /// calls: spilling and reloading are no-ops.
+    fn spill_float_regs(&self, _out: &mut String) {}
+
+    /// Float registers are callee-saved on AArch64, so they survive
+    /// calls: spilling and reloading are no-ops.
+    fn reload_float_regs(&self, _out: &mut String) {}
+
+    /// Bounds-checked element store for `a[i] = v`. The base, index and
+    /// value are evaluated into temps first, then the same bounds check as
+    /// the element load runs before the store.
+    fn gen_index_assign(
+        &mut self,
+        base: &Expr,
+        index: &Expr,
+        value: &Expr,
+        depth: usize,
+        out: &mut String,
+    ) {
+        let base_ty = self.gen_expr(base, depth, out);
+        let base_temp = self.temp_offset(depth);
+        store_temp(out, &base_ty, base_temp);
+        let _index_ty = self.gen_expr(index, depth + 1, out);
+        let index_temp = self.temp_offset(depth + 1);
+        store_temp(out, &Type::Int, index_temp);
+        let value_ty = self.gen_expr(value, depth + 2, out);
+        let value_temp = self.temp_offset(depth + 2);
+        store_temp(out, &value_ty, value_temp);
+        let bounds = self.label("bounds");
+        let done = self.label("index_ok");
+        out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(index_temp as i64)));
+        out.push_str("    cmp x0, #0\n");
+        out.push_str(&format!("    b.lt {}\n", bounds));
+        out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(base_temp as i64)));
+        out.push_str("    ldr x10, [x9, #-24]\n");
+        out.push_str("    cmp x0, x10\n");
+        out.push_str(&format!("    b.hs {}\n", bounds));
+        if value_ty == Type::Float {
+            out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(value_temp as i64)));
+            out.push_str("    str d0, [x9, x0, lsl #3]\n");
+        } else {
+            out.push_str(&format!("    ldr x11, [x29, #{}]\n", -(value_temp as i64)));
+            out.push_str("    str x11, [x9, x0, lsl #3]\n");
+        }
+        out.push_str(&format!("    b {}\n", done));
+        out.push_str(&format!("{}:\n", bounds));
+        out.push_str(
+            "    adrp x0, .Lerr_index\n    add x0, x0, #:lo12:.Lerr_index\n    mov x1, #20\n    bl __nexa_runtime_error\n",
+        );
+        out.push_str(&format!("{}:\n", done));
+    }
+
+    fn try_gen_self_assign(&mut self, slot: usize, value: &Expr, out: &mut String) -> bool {
+        let slot_ty = self.analyzed.slot_types.get(slot);
+        if slot_ty != Some(&Type::Int)
+            && slot_ty != Some(&Type::Float)
+            && slot_ty != Some(&Type::String)
+        {
+            return false;
+        }
+        let is_float = slot_ty == Some(&Type::Float);
+        let Expr::Binary { left, op, right, .. } = value else {
+            return false;
+        };
+        if !matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+            return false;
+        }
+        let is_add = *op == BinaryOp::Add;
+        let is_self = |e: &Expr, slot: usize, this: &GenCtx| -> bool {
+            matches!(e, Expr::Variable { name } if this.binding(name.span) == slot)
+        };
+        // `x = x +/- e` or (for Add) `x = e + x`.
+        let other = if is_self(left, slot, self) {
+            right
+        } else if is_add && is_self(right, slot, self) {
+            left
+        } else {
+            return false;
+        };
+        if slot_ty == Some(&Type::String) {
+            // Only `s = s + e` appends in place; `s = e + s` is a fresh
+            // string. The helper appends in place when the buffer is
+            // uniquely owned and falls back to a fresh string otherwise.
+            if !is_add || !is_self(left, slot, self) {
+                return false;
+            }
+            self.gen_expr(other, 0, out);
+            // x0 = the string to append. The slot address goes in x0's
+            // place: move the append string to x1, load the slot address.
+            out.push_str("    mov x1, x0\n");
+            self.load_slot_address(slot, out);
+            out.push_str("    bl __nexa_str_append\n");
+            return true;
+        }
+        if is_float {
+            return self.try_gen_float_self_assign(slot, is_add, other, out);
+        }
+        // Integer: operate in place. A register slot uses one `adds` /
+        // `subs` (which sets the overflow flag); a stack slot goes
+        // through x9. A negative constant flips the instruction.
+        match const_eval(other) {
+            Some(ConstVal::Int(c)) => {
+                // `x = x + 0` is a no-op; anything else is one instruction.
+                if c == 0 {
+                    return true;
+                }
+                // Effective (instruction, magnitude); i64::MIN has no
+                // positive magnitude, so it takes the register form.
+                // Immediate form: a negative constant flips the
+                // instruction and uses the magnitude. Register form: the
+                // original instruction with the constant loaded. i64::MIN
+                // has no positive magnitude, so it takes the register form.
+                let (imm_instr, mag): (&str, i64) = if is_add {
+                    if c >= 0 { ("adds", c) } else { ("subs", c.wrapping_neg()) }
+                } else if c >= 0 {
+                    ("subs", c)
+                } else {
+                    ("adds", c.wrapping_neg())
+                };
+                let reg_instr = if is_add { "adds" } else { "subs" };
+                let use_imm = c != i64::MIN && (0..=4095).contains(&mag);
+                if let Some(reg) = self.slot_reg(slot) {
+                    if use_imm {
+                        out.push_str(&format!("    {} {}, {}, #{}\n", imm_instr, reg, reg, mag));
+                    } else {
+                        emit_mov_imm(out, "x9", c);
+                        out.push_str(&format!("    {} {}, {}, x9\n", reg_instr, reg, reg));
+                    }
+                    out.push_str("    b.vs __nexa_int_overflow\n");
+                } else {
+                    let off = self.offset(slot);
+                    out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(off as i64)));
+                    if use_imm {
+                        out.push_str(&format!("    {} x9, x9, #{}\n", imm_instr, mag));
+                    } else {
+                        emit_mov_imm(out, "x10", c);
+                        out.push_str(&format!("    {} x9, x9, x10\n", reg_instr));
+                    }
+                    out.push_str("    b.vs __nexa_int_overflow\n");
+                    out.push_str(&format!("    str x9, [x29, #{}]\n", -(off as i64)));
+                }
+                true
+            }
+            _ => {
+                self.gen_expr(other, 0, out);
+                let instr = if is_add { "adds" } else { "subs" };
+                if let Some(reg) = self.slot_reg(slot) {
+                    out.push_str(&format!("    {} {}, {}, x0\n", instr, reg, reg));
+                    out.push_str("    b.vs __nexa_int_overflow\n");
+                } else {
+                    let off = self.offset(slot);
+                    out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(off as i64)));
+                    out.push_str(&format!("    {} x9, x9, x0\n", instr));
+                    out.push_str("    b.vs __nexa_int_overflow\n");
+                    out.push_str(&format!("    str x9, [x29, #{}]\n", -(off as i64)));
+                }
+                true
+            }
+        }
+    }
+
+    /// The address of a slot, for `__nexa_str_append` (which takes the
+    /// slot address). A register slot has no address, so this is only
+    /// used for string slots, which are never register-allocated.
+    fn load_slot_address(&self, slot: usize, out: &mut String) {
+        if self.is_state_slot(slot) {
+            out.push_str("    adrp x0, __nexa_ui_state\n    add x0, x0, #:lo12:__nexa_ui_state\n");
+            out.push_str(&format!("    add x0, x0, #{}\n", slot * 8));
+        } else {
+            out.push_str(&format!("    sub x0, x29, #{}\n", self.offset(slot)));
+        }
+    }
+
+    /// Field assignment: `p.x = v`. The base is evaluated into a temp at
+    /// depth (so it survives the value), the value is evaluated at
+    /// depth + 1, a borrowed heap value is retained first, the field's old
+    /// heap value is released, and the new value is stored. The base
+    /// variable need not be mutable: the struct is a heap object, so the
+    /// assignment mutates the object, not the binding.
+    fn gen_field_assign(&mut self, target: &Expr, value: &Expr, depth: usize, out: &mut String) {
+        let Expr::Field { base, field, .. } = target else {
+            unreachable!("gen_field_assign is only called on a Field target")
+        };
+        let base_ty = self.gen_expr(base, depth, out);
+        let (field_index, field_ty) = self.field_info(&base_ty, &field.name);
+        let off = 8 * field_index;
+        // The base pointer goes in a temp at depth; the value is evaluated
+        // at depth + 1 so its temps do not collide with it.
+        let temp = self.temp_offset(depth);
+        out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
+        let value_ty = self.gen_expr(value, depth + 1, out);
+        debug_assert_eq!(value_ty, field_ty);
+        if matches!(value_ty, Type::String | Type::Struct(_))
+            && self.owned_heap_type(value).is_none()
+        {
+            out.push_str("    str x0, [sp, #-16]!\n    bl __nexa_retain\n    ldr x0, [sp], #16\n");
+        }
+        out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(temp as i64)));
+        if matches!(field_ty, Type::String | Type::Struct(_)) {
+            // Save the new value (in x0) across the release of the old
+            // field value.
+            out.push_str("    str x0, [sp, #-16]!\n");
+            out.push_str(&format!("    ldr x0, [x9, #{}]\n", off));
+            self.emit_release_x0(&field_ty, out);
+            out.push_str("    ldr x0, [sp], #16\n");
+        }
+        if field_ty == Type::Float {
+            out.push_str(&format!("    str d0, [x9, #{}]\n", off));
+        } else {
+            out.push_str(&format!("    str x0, [x9, #{}]\n", off));
+        }
+    }
+
+    /// Float half of the self-assign peephole: `x = x +/- e` becomes a
+    /// load, one `fadd`/`fsub`, and a store. Unlike the integer case,
+    /// `x + 0.0` is never skipped: it flips the sign of `-0.0`. When the
+    /// variable lives in a register, the operation runs on the register
+    /// directly (one instruction, no load/store).
+    fn try_gen_float_self_assign(
+        &mut self,
+        slot: usize,
+        is_add: bool,
+        other: &Expr,
+        out: &mut String,
+    ) -> bool {
+        let instr = if is_add { "fadd" } else { "fsub" };
+        if let Some(reg) = self.slot_reg(slot) {
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!(
+                        "    adrp x9, {}\n    ldr d1, [x9, #:lo12:{}]\n    {} {}, {}, d1\n",
+                        label, label, instr, reg, reg
+                    ));
+                    true
+                }
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    out.push_str(&format!("    {} {}, {}, d0\n", instr, reg, reg));
+                    true
+                }
+            }
+        } else {
+            let off = self.offset(slot);
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!(
+                        "    ldr d0, [x29, #{}]\n    adrp x9, {}\n    ldr d1, [x9, #:lo12:{}]\n    {} d0, d0, d1\n    str d0, [x29, #{}]\n",
+                        -(off as i64), label, label, instr, -(off as i64)
+                    ));
+                    true
+                }
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    if is_add {
+                        out.push_str(&format!(
+                            "    ldr d1, [x29, #{}]\n    fadd d0, d1, d0\n    str d0, [x29, #{}]\n",
+                            -(off as i64),
+                            -(off as i64)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    ldr d1, [x29, #{}]\n    fsub d0, d1, d0\n    str d0, [x29, #{}]\n",
+                            -(off as i64),
+                            -(off as i64)
+                        ));
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Emit a comparison of two integer/boolean values and set the flags
+    /// for `op` (left vs right). Both operands are evaluated; the left
+    /// goes through a temp slot.
+    fn gen_int_cmp(
+        &mut self,
+        left: &Expr,
+        op: BinaryOp,
+        right: &Expr,
+        depth: usize,
+        out: &mut String,
+    ) -> BinaryOp {
+        let left_ty = self.gen_expr(left, depth, out);
+        let temp = self.temp_offset(depth);
+        store_temp(out, &left_ty, temp);
+        self.gen_expr(right, depth + 1, out);
+        out.push_str(&format!("    ldr x1, [x29, #{}]\n", -(temp as i64)));
+        out.push_str("    cmp x1, x0\n");
+        op
+    }
+
+    /// Emit a conditional jump to `label` when `expr` evaluates to
+    /// `jump_when`. Integer comparisons jump directly off the flags
+    /// instead of materializing a 0/1 in x0 first.
+    fn gen_branch(
+        &mut self,
+        expr: &Expr,
+        label: &str,
+        jump_when: bool,
+        depth: usize,
+        out: &mut String,
+    ) {
+        if let Some(ConstVal::Bool(b)) = const_eval(expr) {
+            if b == jump_when {
+                out.push_str(&format!("    b {}\n", label));
+            }
+            return;
+        }
+        match expr {
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+                ..
+            } => {
+                self.gen_branch(inner, label, !jump_when, depth, out);
+            }
+            Expr::Binary { left, op, right, .. }
+                if matches!(
+                    op,
+                    BinaryOp::Equal
+                        | BinaryOp::NotEqual
+                        | BinaryOp::Less
+                        | BinaryOp::LessEq
+                        | BinaryOp::Greater
+                        | BinaryOp::GreaterEq
+                ) && (self.expr_type(left) == Type::Int
+                    || self.expr_type(left) == Type::Bool) =>
+            {
+                let eff = self.gen_int_cmp(left, *op, right, depth, out);
+                let jmp = match (eff, jump_when) {
+                    (BinaryOp::Equal, true) => "b.eq",
+                    (BinaryOp::Equal, false) => "b.ne",
+                    (BinaryOp::NotEqual, true) => "b.ne",
+                    (BinaryOp::NotEqual, false) => "b.eq",
+                    (BinaryOp::Less, true) => "b.lt",
+                    (BinaryOp::Less, false) => "b.ge",
+                    (BinaryOp::LessEq, true) => "b.le",
+                    (BinaryOp::LessEq, false) => "b.gt",
+                    (BinaryOp::Greater, true) => "b.gt",
+                    (BinaryOp::Greater, false) => "b.le",
+                    (BinaryOp::GreaterEq, true) => "b.ge",
+                    (BinaryOp::GreaterEq, false) => "b.lt",
+                    _ => unreachable!(),
+                };
+                out.push_str(&format!("    {} {}\n", jmp, label));
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+                ..
+            } => {
+                if jump_when {
+                    let next = self.label("and_next");
+                    self.gen_branch(left, &next, false, depth, out);
+                    self.gen_branch(right, label, true, depth, out);
+                    out.push_str(&format!("{}:\n", next));
+                } else {
+                    self.gen_branch(left, label, false, depth, out);
+                    self.gen_branch(right, label, false, depth, out);
+                }
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+                ..
+            } => {
+                if jump_when {
+                    self.gen_branch(left, label, true, depth, out);
+                    self.gen_branch(right, label, true, depth, out);
+                } else {
+                    let next = self.label("or_next");
+                    self.gen_branch(left, &next, true, depth, out);
+                    self.gen_branch(right, label, false, depth, out);
+                    out.push_str(&format!("{}:\n", next));
+                }
+            }
+            _ => {
+                self.gen_expr(expr, depth, out);
+                out.push_str("    cmp x0, #0\n");
+                out.push_str(&format!(
+                    "    {} {}\n",
+                    if jump_when { "b.ne" } else { "b.eq" },
+                    label
+                ));
+            }
+        }
+    }
+
+    fn intern_string(&mut self, value: &str) -> String {
+        let label = self.label("str");
+        self.strings.push((label.clone(), value.to_string()));
+        label
+    }
+
+    /// Evaluate an expression into the stack temp at `depth`.
+    fn eval_to_temp(&mut self, expr: &Expr, depth: usize, out: &mut String) -> Type {
+        let ty = self.gen_expr(expr, depth, out);
+        let temp = self.temp_offset(depth);
+        store_temp(out, &ty, temp);
+        ty
+    }
+
+    fn gen_stmt(&mut self, stmt: &Stmt, depth: usize, out: &mut String) {
+        match stmt {
+            Stmt::Import { .. } => {
+                // The module loader removes top-level imports, and the
+                // analyzer rejects any that survive; unreachable here.
+            }
+            Stmt::StructDecl { .. } => {
+                // Struct declarations are resolved by the analyzer; they
+                // emit no code (their release helpers are emitted once per
+                // program).
+            }
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
+                let ty = self.gen_expr(value, depth, out);
+                let slot = self.binding(name.span);
+                self.store_replacing(value, &ty, slot, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                match target {
+                    Expr::Variable { name } => {
+                        let slot = self.binding(name.span);
+                        if !self.try_gen_self_assign(slot, value, out) {
+                            let ty = self.gen_expr(value, depth, out);
+                            self.store_replacing(value, &ty, slot, out);
+                        }
+                    }
+                    Expr::Field { .. } => {
+                        self.gen_field_assign(target, value, depth, out);
+                    }
+                    Expr::Index { base, index, .. } => {
+                        self.gen_index_assign(base, index, value, depth, out);
+                    }
+                    _ => unreachable!("the parser only builds Variable, Field or Index targets"),
+                }
+            }
+            Stmt::UiApp { .. } => {
+                // A UI application is compiled by generate_ui_analyzed, not
+                // as a statement inside a function body.
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                // A constant condition keeps only the taken branch.
+                if let Some(ConstVal::Bool(b)) = const_eval(condition) {
+                    let branch = if b {
+                        Some(then_branch)
+                    } else {
+                        else_branch.as_ref()
+                    };
+                    if let Some(block) = branch {
+                        for s in &block.statements {
+                            self.gen_stmt(s, depth, out);
+                        }
+                    }
+                    return;
+                }
+                let else_lbl = self.label("else");
+                let end_lbl = self.label("endif");
+                self.gen_branch(
+                    condition,
+                    if else_branch.is_some() {
+                        &else_lbl
+                    } else {
+                        &end_lbl
+                    },
+                    false,
+                    depth,
+                    out,
+                );
+                for s in &then_branch.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                if let Some(eb) = else_branch {
+                    out.push_str(&format!("    b {}\n{}:\n", end_lbl, else_lbl));
+                    for s in &eb.statements {
+                        self.gen_stmt(s, depth, out);
+                    }
+                }
+                out.push_str(&format!("{}:\n", end_lbl));
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                // `while false` never runs; anything else keeps looping.
+                if const_eval(condition) == Some(ConstVal::Bool(false)) {
+                    return;
+                }
+                let start = self.label("while_start");
+                let end = self.label("while_end");
+                out.push_str(&format!("{}:\n", start));
+                self.gen_branch(condition, &end, false, depth, out);
+                for s in &body.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                out.push_str(&format!("    b {}\n{}:\n", start, end));
+            }
+            Stmt::Repeat { count, body, span } => {
+                let start = self.label("repeat_start");
+                let end = self.label("repeat_end");
+                let slot = self.analyzed.repeat_counters[span];
+                let off = self.offset(slot);
+                self.gen_expr(count, depth, out);
+                out.push_str(&format!("    str x0, [x29, #{}]\n", -(off as i64)));
+                out.push_str(&format!("{}:\n", start));
+                out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(off as i64)));
+                out.push_str("    cmp x0, #0\n");
+                out.push_str(&format!("    b.le {}\n", end));
+                for s in &body.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(off as i64)));
+                out.push_str("    sub x9, x9, #1\n");
+                out.push_str(&format!("    str x9, [x29, #{}]\n", -(off as i64)));
+                out.push_str(&format!("    b {}\n{}:\n", start, end));
+            }
+            Stmt::Expr(expr) => {
+                let ty = self.gen_expr(expr, depth, out);
+                if let Some(owned_ty) = self.owned_heap_type(expr) {
+                    debug_assert_eq!(ty, owned_ty);
+                    self.emit_release_x0(&owned_ty, out);
+                }
+            }
+            Stmt::Return { value, .. } => {
+                // The value is already in x0 (or d0 for Float); jump to
+                // the enclosing function epilogue, which leaves it there.
+                if let Some(expr) = value {
+                    self.gen_expr(expr, depth, out);
+                    // A heap value borrowed from a slot (a variable or a
+                    // field) is released by the function's exit code, so
+                    // retain it here: the caller owns the returned
+                    // reference. A fresh heap value is transferred as-is.
+                    let ty = self.expr_type(expr);
+                    if matches!(ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(expr).is_none()
+                    {
+                        out.push_str("    bl __nexa_retain\n");
+                    }
+                }
+                if let Some(label) = &self.return_label {
+                    out.push_str(&format!("    b {}\n", label));
+                }
+            }
+            Stmt::Action { .. } => {}
+        }
+    }
+
+    fn gen_expr(&mut self, expr: &Expr, depth: usize, out: &mut String) -> Type {
+        let result_ty = self.expr_type(expr);
+        // Constant folding: a wholly constant expression is evaluated at
+        // compile time, so no code is emitted for it at all.
+        if let Some(folded) = const_eval(expr) {
+            self.emit_const(&folded, out);
+            return result_ty;
+        }
+        match expr {
+            Expr::Literal { lit, .. } => match lit {
+                Literal::Int(v) => emit_mov_imm(out, "x0", *v),
+                Literal::Bool(v) => {
+                    out.push_str(&format!("    mov x0, #{}\n", if *v { 1 } else { 0 }))
+                }
+                Literal::Str(s) => {
+                    let label = self.label("str");
+                    self.strings.push((label.clone(), s.clone()));
+                    out.push_str(&format!(
+                        "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n",
+                        label, label
+                    ));
+                }
+                Literal::Float(v) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), v.to_bits()));
+                    out.push_str(&format!(
+                        "    adrp x9, {}\n    ldr d0, [x9, #:lo12:{}]\n",
+                        label, label
+                    ));
+                }
+            },
+            Expr::Variable { name } => {
+                let slot = self.binding(name.span);
+                if self.is_state_slot(slot) {
+                    out.push_str("    adrp x9, __nexa_ui_state\n    add x9, x9, #:lo12:__nexa_ui_state\n");
+                    if result_ty == Type::Float {
+                        out.push_str(&format!("    ldr d0, [x9, #{}]\n", slot * 8));
+                    } else {
+                        out.push_str(&format!("    ldr x0, [x9, #{}]\n", slot * 8));
+                    }
+                } else if let Some(reg) = self.slot_reg(slot) {
+                    if result_ty == Type::Float {
+                        out.push_str(&format!("    fmov d0, {}\n", reg));
+                    } else {
+                        out.push_str(&format!("    mov x0, {}\n", reg));
+                    }
+                } else {
+                    let off = self.offset(slot);
+                    if result_ty == Type::Float {
+                        out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(off as i64)));
+                    } else {
+                        out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(off as i64)));
+                    }
+                }
+            }
+            Expr::Unary { op, expr, .. } => {
+                let ty = self.gen_expr(expr, depth, out);
+                match op {
+                    UnaryOp::Negate if ty == Type::Float => {
+                        out.push_str("    fneg d0, d0\n");
+                    }
+                    UnaryOp::Negate => {
+                        out.push_str("    negs x0, x0\n    b.vs __nexa_int_overflow\n")
+                    }
+                    UnaryOp::Not => {
+                        out.push_str("    cmp x0, #0\n    cset x0, eq\n")
+                    }
+                }
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let short = self.label("logic_short");
+                    let end = self.label("logic_end");
+                    self.gen_expr(left, depth, out);
+                    out.push_str("    cmp x0, #0\n");
+                    out.push_str(&format!(
+                        "    {} {}\n",
+                        if *op == BinaryOp::And { "b.eq" } else { "b.ne" },
+                        short
+                    ));
+                    self.gen_expr(right, depth, out);
+                    out.push_str(&format!(
+                        "    b {}\n{}:\n    mov x0, #{}\n{}:\n",
+                        end,
+                        short,
+                        if *op == BinaryOp::And { 0 } else { 1 },
+                        end
+                    ));
+                    return Type::Bool;
+                }
+
+                // Integer/boolean comparisons use the peephole path.
+                let left_ty_static = self.expr_type(left);
+                if (left_ty_static == Type::Int || left_ty_static == Type::Bool)
+                    && matches!(
+                        op,
+                        BinaryOp::Equal
+                            | BinaryOp::NotEqual
+                            | BinaryOp::Less
+                            | BinaryOp::LessEq
+                            | BinaryOp::Greater
+                            | BinaryOp::GreaterEq
+                    )
+                {
+                    let eff = self.gen_int_cmp(left, *op, right, depth, out);
+                    let set = match eff {
+                        BinaryOp::Equal => "eq",
+                        BinaryOp::NotEqual => "ne",
+                        BinaryOp::Less => "lt",
+                        BinaryOp::LessEq => "le",
+                        BinaryOp::Greater => "gt",
+                        BinaryOp::GreaterEq => "ge",
+                        _ => unreachable!(),
+                    };
+                    out.push_str(&format!("    cset x0, {}\n", set));
+                    return result_ty;
+                }
+
+                let left_ty = self.gen_expr(left, depth, out);
+                let temp = self.temp_offset(depth);
+                store_temp(out, &left_ty, temp);
+                let right_ty = self.gen_expr(right, depth + 1, out);
+                let right_temp = self.temp_offset(depth + 1);
+                store_temp(out, &right_ty, right_temp);
+                if left_ty == Type::Float {
+                    out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(temp as i64)));
+                    out.push_str(&format!("    ldr d1, [x29, #{}]\n", -(right_temp as i64)));
+                } else {
+                    out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(temp as i64)));
+                    out.push_str(&format!("    ldr x1, [x29, #{}]\n", -(right_temp as i64)));
+                }
+
+                if left_ty == Type::String {
+                    // Operands that are themselves concatenations are owned
+                    // temporaries: the comparison/concatenation has read
+                    // them, so they are released now. The result in x0 is
+                    // saved across the releases.
+                    let left_owns = self.expr_owns_string(left);
+                    let right_owns = self.expr_owns_string(right);
+                    match op {
+                        BinaryOp::Add => {
+                            out.push_str("    bl __nexa_concat\n");
+                        }
+                        BinaryOp::Equal | BinaryOp::NotEqual => {
+                            out.push_str("    bl __nexa_str_eq\n");
+                        }
+                        _ => unreachable!("string ordering rejected by semantics"),
+                    }
+                    if left_owns || right_owns {
+                        out.push_str("    str x0, [sp, #-16]!\n");
+                        if left_owns {
+                            out.push_str(&format!(
+                                "    ldr x0, [x29, #{}]\n    bl __nexa_release\n",
+                                -(temp as i64)
+                            ));
+                        }
+                        if right_owns {
+                            out.push_str(&format!(
+                                "    ldr x0, [x29, #{}]\n    bl __nexa_release\n",
+                                -(right_temp as i64)
+                            ));
+                        }
+                        out.push_str("    ldr x0, [sp], #16\n");
+                    }
+                    if *op == BinaryOp::NotEqual {
+                        out.push_str("    eor x0, x0, #1\n");
+                    }
+                    return result_ty;
+                }
+
+                if left_ty == Type::Float {
+                    match op {
+                        BinaryOp::Add => out.push_str("    fadd d0, d0, d1\n"),
+                        BinaryOp::Sub => out.push_str("    fsub d0, d0, d1\n"),
+                        BinaryOp::Mul => out.push_str("    fmul d0, d0, d1\n"),
+                        BinaryOp::Div => out.push_str("    fdiv d0, d0, d1\n"),
+                        BinaryOp::Mod => {
+                            // fmod is provided by libm.
+                            out.push_str("    bl fmod\n");
+                        }
+                        _ => {
+                            let false_lbl = self.label("cmp_false");
+                            let end = self.label("cmp_end");
+                            out.push_str("    fcmp d0, d1\n");
+                            // NaN makes every comparison false (matching
+                            // the x86 backend, which jumps on parity).
+                            out.push_str(&format!("    b.vs {}\n", false_lbl));
+                            let set = match op {
+                                BinaryOp::Equal => "eq",
+                                BinaryOp::NotEqual => "ne",
+                                BinaryOp::Less => "lt",
+                                BinaryOp::LessEq => "le",
+                                BinaryOp::Greater => "gt",
+                                BinaryOp::GreaterEq => "ge",
+                                _ => unreachable!(),
+                            };
+                            out.push_str(&format!("    cset x0, {}\n    b {}\n{}:\n    mov x0, #0\n{}:\n", set, end, false_lbl, end));
+                        }
+                    }
+                    return result_ty;
+                }
+
+                match op {
+                    BinaryOp::Add => out.push_str(
+                        "    adds x0, x0, x1\n    b.vs __nexa_int_overflow\n",
+                    ),
+                    BinaryOp::Sub => out.push_str(
+                        "    subs x0, x0, x1\n    b.vs __nexa_int_overflow\n",
+                    ),
+                    BinaryOp::Mul => {
+                        // 64-bit signed multiply with overflow detection:
+                        // the high 64 bits (smulh) must be the sign
+                        // extension of the low 64 bits (mul). smulh runs
+                        // first, while x0 still holds the left operand.
+                        out.push_str(
+                            "    smulh x9, x0, x1\n    mul x0, x0, x1\n    cmp x9, x0, asr #63\n    b.ne __nexa_int_overflow\n",
+                        );
+                    }
+                    BinaryOp::Div => {
+                        out.push_str("    bl __nexa_div\n");
+                    }
+                    BinaryOp::Mod => {
+                        out.push_str("    bl __nexa_mod\n");
+                    }
+                    _ => unreachable!("integer comparisons use the peephole path"),
+                }
+            }
+            Expr::Call {
+                callee, args, span, ..
+            } => {
+                if callee.name == "assert" {
+                    let ok = self.label("assert_ok");
+                    self.gen_expr(&args[0], depth, out);
+                    out.push_str("    cmp x0, #0\n");
+                    out.push_str(&format!("    b.ne {}\n", ok));
+                    out.push_str(
+                        "    adrp x0, .Lerr_assert\n    add x0, x0, #:lo12:.Lerr_assert\n    mov x1, #17\n    bl __nexa_runtime_error\n",
+                    );
+                    out.push_str(&format!("{}:\n", ok));
+                    out.push_str("    mov x0, #0\n");
+                    return Type::Void;
+                }
+
+                if callee.name == "print" {
+                    let ty = self.gen_expr(&args[0], depth, out);
+                    match ty {
+                        Type::Float => out.push_str("    bl __nexa_print_float\n"),
+                        Type::String => {
+                            if self.expr_owns_string(&args[0]) {
+                                // A concatenation printed directly is a
+                                // temporary: print borrows it, then it is
+                                // released.
+                                out.push_str(
+                                    "    str x0, [sp, #-16]!\n    bl __nexa_print_string\n    ldr x0, [sp], #16\n    bl __nexa_release\n",
+                                );
+                            } else {
+                                out.push_str("    bl __nexa_print_string\n")
+                            }
+                        }
+                        Type::Bool => {
+                            out.push_str("    bl __nexa_print_bool\n")
+                        }
+                        _ => out.push_str("    bl __nexa_print_int\n"),
+                    }
+                    out.push_str("    mov x0, #0\n");
+                    return Type::Void;
+                }
+
+                if callee.name == "len" {
+                    // Arrays keep their length in the header at -24; strings
+                    // are NUL-terminated, so their length comes from strlen.
+                    let arg_ty = self.gen_expr(&args[0], depth, out);
+                    match arg_ty {
+                        Type::String => {
+                            out.push_str("    bl strlen\n");
+                        }
+                        _ => {
+                            out.push_str("    ldr x0, [x0, #-24]\n");
+                        }
+                    }
+                    return Type::Int;
+                }
+
+                let overloads = &self.analyzed.actions[&callee.name];
+                let target = self
+                    .analyzed
+                    .call_targets
+                    .get(span)
+                    .copied()
+                    .unwrap_or(0);
+                let sig = &overloads[target];
+                for (i, arg) in args.iter().enumerate() {
+                    let ty = self.gen_expr(arg, depth + i, out);
+                    let temp = self.temp_offset(depth + i);
+                    store_temp(out, &ty, temp);
+                }
+                // A heap argument copied from a variable or a field aliases
+                // the caller's buffer: retain it, so the callee's exit
+                // release does not free the caller's value. A fresh heap
+                // value (a concatenation, a struct literal) is transferred
+                // to the callee, which releases it at exit.
+                for (i, (arg, ty)) in args.iter().zip(sig.params.iter()).enumerate() {
+                    if matches!(ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(arg).is_none()
+                    {
+                        let temp = self.temp_offset(depth + i);
+                        out.push_str(&format!(
+                            "    ldr x0, [x29, #{}]\n    bl __nexa_retain\n",
+                            -(temp as i64)
+                        ));
+                    }
+                }
+                let int_regs = ["x0", "x1", "x2", "x3", "x4", "x5"];
+                let float_regs = ["d0", "d1", "d2", "d3", "d4", "d5"];
+                let mut int_i = 0;
+                let mut float_i = 0;
+                let mut stack_i = 0;
+                for (i, ty) in sig.params.iter().enumerate() {
+                    let temp = self.temp_offset(depth + i);
+                    match ty {
+                        Type::Float => {
+                            if float_i < 6 {
+                                out.push_str(&format!(
+                                    "    ldr {}, [x29, #{}]\n",
+                                    float_regs[float_i],
+                                    -(temp as i64)
+                                ));
+                                float_i += 1;
+                            } else {
+                                out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(temp as i64)));
+                                out.push_str(&format!("    str d0, [sp, #{}]\n", stack_i * 8));
+                                stack_i += 1;
+                            }
+                        }
+                        _ => {
+                            if int_i < 6 {
+                                out.push_str(&format!(
+                                    "    ldr {}, [x29, #{}]\n",
+                                    int_regs[int_i],
+                                    -(temp as i64)
+                                ));
+                                int_i += 1;
+                            } else {
+                                out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(temp as i64)));
+                                out.push_str(&format!("    str x0, [sp, #{}]\n", stack_i * 8));
+                                stack_i += 1;
+                            }
+                        }
+                    }
+                }
+                out.push_str(&format!(
+                    "    bl {}\n",
+                    Self::action_label(&callee.name, overloads.len(), target)
+                ));
+                // A void action leaves nothing in x0; a valued action
+                // leaves its result in x0 (or d0 for Float), so only
+                // zero it for void calls.
+                if sig.ret == Type::Void {
+                    out.push_str("    mov x0, #0\n");
+                }
+                return sig.ret.clone();
+            }
+            Expr::StructLit { name, fields, .. } => {
+                // Allocate the block (an 8-byte refcount header plus 8
+                // bytes per field) and fill it in field order. The value
+                // is the pointer to the first field (block + 8). The block
+                // pointer is kept in a temp at depth while the field values
+                // are evaluated at depth + 1.
+                let nfields = self.analyzed.structs[&name.name].fields.len();
+                let size = 8 + 8 * nfields;
+                out.push_str(&format!(
+                    "    mov x0, #{}\n    bl __nexa_alloc_struct\n",
+                    size
+                ));
+                let temp = self.temp_offset(depth);
+                out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
+                for (i, (_, value)) in fields.iter().enumerate() {
+                    let field_ty = self.gen_expr(value, depth + 1, out);
+                    if matches!(field_ty, Type::String | Type::Struct(_))
+                        && self.owned_heap_type(value).is_none()
+                    {
+                        out.push_str(
+                            "    str x0, [sp, #-16]!\n    bl __nexa_retain\n    ldr x0, [sp], #16\n",
+                        );
+                    }
+                    out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(temp as i64)));
+                    let off = 8 + 8 * i;
+                    if field_ty == Type::Float {
+                        out.push_str(&format!("    str d0, [x9, #{}]\n", off));
+                    } else {
+                        out.push_str(&format!("    str x0, [x9, #{}]\n", off));
+                    }
+                }
+                out.push_str(&format!("    ldr x0, [x29, #{}]\n    add x0, x0, #8\n", -(temp as i64)));
+            }
+            Expr::Field { base, field, .. } => {
+                let base_ty = self.gen_expr(base, depth, out);
+                let (field_index, field_ty) = self.field_info(&base_ty, &field.name);
+                let off = 8 * field_index;
+                if self.owned_heap_type(base).is_some() {
+                    // The base is a fresh struct literal: load the field,
+                    // then release the base (it is a temporary). The base
+                    // pointer is kept in x9, and the field value is saved
+                    // in a temp across the release call.
+                    out.push_str("    mov x9, x0\n");
+                    let temp = self.temp_offset(depth);
+                    if field_ty == Type::Float {
+                        out.push_str(&format!("    ldr d0, [x9, #{}]\n", off));
+                        out.push_str(&format!("    str d0, [x29, #{}]\n", -(temp as i64)));
+                        out.push_str("    mov x0, x9\n");
+                        self.emit_release_x0(&base_ty, out);
+                        out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(temp as i64)));
+                    } else {
+                        out.push_str(&format!("    ldr x0, [x9, #{}]\n", off));
+                        out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
+                        out.push_str("    mov x0, x9\n");
+                        self.emit_release_x0(&base_ty, out);
+                        out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(temp as i64)));
+                    }
+                } else if field_ty == Type::Float {
+                    out.push_str(&format!("    ldr d0, [x0, #{}]\n", off));
+                } else {
+                    out.push_str(&format!("    ldr x0, [x0, #{}]\n", off));
+                }
+            }
+            Expr::Array { elements, .. } => {
+                // Heap layout: a 24-byte header (len, capacity, shared)
+                // before the element data, exactly like strings. The value
+                // is the data pointer, so `len()` reads the same slot.
+                let elem_ty = match &result_ty {
+                    Type::Array(elem) => (**elem).clone(),
+                    _ => unreachable!("array literal must have an array type"),
+                };
+                for (i, element) in elements.iter().enumerate() {
+                    let ty = self.gen_expr(element, depth + i, out);
+                    let temp = self.temp_offset(depth + i);
+                    store_temp(out, &ty, temp);
+                }
+                let n = elements.len();
+                out.push_str(&format!("    mov x0, #{}\n    bl malloc\n", 24 + n * 8));
+                out.push_str(&format!("    mov x9, #{}\n    str x9, [x0]\n", n));
+                out.push_str(&format!("    mov x9, #{}\n    str x9, [x0, #8]\n", n));
+                out.push_str("    mov x9, #0\n    str x9, [x0, #16]\n");
+                for i in 0..n {
+                    let temp = self.temp_offset(depth + i);
+                    if elem_ty == Type::Float {
+                        out.push_str(&format!(
+                            "    ldr d0, [x29, #{}]\n    str d0, [x0, #{}]\n",
+                            -(temp as i64),
+                            24 + i * 8
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    ldr x9, [x29, #{}]\n    str x9, [x0, #{}]\n",
+                            -(temp as i64),
+                            24 + i * 8
+                        ));
+                    }
+                }
+                out.push_str("    add x0, x0, #24\n");
+            }
+            Expr::Index { base, index, .. } => {
+                // Bounds-checked element load: the length lives in the
+                // header at -24. A negative index or one past the end traps
+                // with "index out of bounds" instead of reading memory.
+                let elem_ty = result_ty.clone();
+                let base_ty = self.gen_expr(base, depth, out);
+                let base_temp = self.temp_offset(depth);
+                store_temp(out, &base_ty, base_temp);
+                let _index_ty = self.gen_expr(index, depth + 1, out);
+                let index_temp = self.temp_offset(depth + 1);
+                store_temp(out, &Type::Int, index_temp);
+                let bounds = self.label("bounds");
+                let done = self.label("index_ok");
+                out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(index_temp as i64)));
+                out.push_str("    cmp x0, #0\n");
+                out.push_str(&format!("    b.lt {}\n", bounds));
+                out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(base_temp as i64)));
+                out.push_str("    ldr x10, [x9, #-24]\n");
+                out.push_str("    cmp x0, x10\n");
+                out.push_str(&format!("    b.hs {}\n", bounds));
+                if elem_ty == Type::Float {
+                    out.push_str("    ldr d0, [x9, x0, lsl #3]\n");
+                } else {
+                    out.push_str("    ldr x0, [x9, x0, lsl #3]\n");
+                }
+                out.push_str(&format!("    b {}\n", done));
+                out.push_str(&format!("{}:\n", bounds));
+                out.push_str(
+                    "    adrp x0, .Lerr_index\n    add x0, x0, #:lo12:.Lerr_index\n    mov x1, #20\n    bl __nexa_runtime_error\n",
+                );
+                out.push_str(&format!("{}:\n", done));
+            }
+        }
+        result_ty
+    }
+}
+
+
+fn store_x0(out: &mut String, ty: &Type, off: usize) {
+    if *ty == Type::Float {
+        out.push_str(&format!("    str d0, [x29, #{}]\n", -(off as i64)));
+    } else {
+        out.push_str(&format!("    str x0, [x29, #{}]\n", -(off as i64)));
+    }
+}
+
+fn store_temp(out: &mut String, ty: &Type, off: usize) {
+    store_x0(out, ty, off)
+}
+
+/// Load a 64-bit immediate into `reg`. Small values use one `mov`;
+/// larger values are built with `movz`/`movk` (skipping zero 16-bit
+/// chunks). `movz` with a nonzero shift covers the top chunk.
+fn emit_mov_imm(out: &mut String, reg: &str, value: i64) {
+    let v = value as u64;
+    if v <= 0xffff {
+        out.push_str(&format!("    mov {}, #{}\n", reg, v));
+        return;
+    }
+    // Find the lowest nonzero 16-bit chunk; movz it, then movk the rest.
+    let chunks = [
+        (v & 0xffff) as u16,
+        ((v >> 16) & 0xffff) as u16,
+        ((v >> 32) & 0xffff) as u16,
+        ((v >> 48) & 0xffff) as u16,
+    ];
+    let mut first = true;
+    for (i, c) in chunks.iter().enumerate() {
+        if *c == 0 {
+            continue;
+        }
+        if first {
+            if i == 0 {
+                out.push_str(&format!("    mov {}, #{}\n", reg, c));
+            } else {
+                out.push_str(&format!("    movz {}, #{}, lsl #{}\n", reg, c, i * 16));
+            }
+            first = false;
+        } else {
+            out.push_str(&format!("    movk {}, #{}, lsl #{}\n", reg, c, i * 16));
+        }
+    }
+    if first {
+        // value was 0 (all chunks zero).
+        out.push_str(&format!("    mov {}, #0\n", reg));
+    }
+}
+
+fn emit_bytes(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.chunks(16) {
+        out.push_str("    .byte ");
+        for (i, b) in chunk.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&b.to_string());
+        }
+        out.push('\n');
+    }
+}
+
+fn max_expr_depth_program(program: &Program) -> usize {
+    let mut max = 0;
+    for stmt in &program.statements {
+        max = max.max(max_stmt_depth(stmt));
+    }
+    max
+}
+
+fn max_stmt_depth(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Let { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Expr(value) => max_expr_depth(value),
+        Stmt::Assign { target, value, .. } => match target {
+            Expr::Field { .. } => {
+                (1 + max_expr_depth(value)).max(max_expr_depth(target))
+            }
+            Expr::Index { .. } => {
+                // gen_index_assign evaluates the base at depth, the index
+                // at depth+1 and the value at depth+2.
+                (2 + max_expr_depth(value)).max(max_expr_depth(target))
+            }
+            _ => max_expr_depth(value),
+        },
+        Stmt::Return { value, .. } => value.as_ref().map_or(0, max_expr_depth),
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut m = max_expr_depth(condition);
+            for s in &then_branch.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            if let Some(b) = else_branch {
+                for s in &b.statements {
+                    m = m.max(max_stmt_depth(s));
+                }
+            }
+            m
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            let mut m = max_expr_depth(condition);
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::Repeat { count, body, .. } => {
+            let mut m = max_expr_depth(count);
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::Action { body, .. } => {
+            let mut m = 0;
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::UiApp { app, .. } => max_ui_app_depth(app),
+    }
+}
+
+fn max_ui_app_depth(app: &UiApp) -> usize {
+    let mut m = 0;
+    for state in &app.states {
+        m = m.max(max_expr_depth(&state.value));
+    }
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            m = m.max(max_ui_item_depth(item));
+        }
+    }
+    m
+}
+
+fn max_ui_item_depth(item: &UiItem) -> usize {
+    match item {
+        UiItem::Property(prop) => prop
+            .args
+            .iter()
+            .map(max_expr_depth)
+            .max()
+            .unwrap_or(0),
+        UiItem::Component(comp) => max_ui_component_depth(comp),
+        UiItem::EventHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_stmt_depth)
+            .max()
+            .unwrap_or(0),
+        UiItem::ChangeHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_stmt_depth)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn max_ui_component_depth(comp: &UiComponent) -> usize {
+    match comp {
+        UiComponent::Layout { items, .. } => items
+            .iter()
+            .map(max_ui_item_depth)
+            .max()
+            .unwrap_or(0),
+        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
+            max_expr_depth(value)
+        }
+        UiComponent::Button {
+            label, handler, ..
+        } => {
+            let mut m = max_expr_depth(label);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::TextField {
+            bound, handler, ..
+        }
+        | UiComponent::Checkbox {
+            bound, handler, ..
+        } => {
+            let mut m = max_expr_depth(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+    }
+}
+
+fn max_expr_depth(expr: &Expr) -> usize {
+    match expr {
+        Expr::Literal { .. } | Expr::Variable { .. } => 0,
+        Expr::Unary { expr, .. } => max_expr_depth(expr),
+        Expr::Binary { left, right, .. } => 1 + max_expr_depth(left).max(max_expr_depth(right)),
+        Expr::Index { base, index, .. } => {
+            1 + max_expr_depth(base).max(max_expr_depth(index))
+        }
+        Expr::Array { elements, .. } => {
+            let mut m = elements.len();
+            for (i, e) in elements.iter().enumerate() {
+                m = m.max(i + max_expr_depth(e));
+            }
+            m
+        }
+        Expr::Call { args, .. } => {
+            let mut m = args.len();
+            for (i, a) in args.iter().enumerate() {
+                m = m.max(i + max_expr_depth(a));
+            }
+            m
+        }
+        Expr::StructLit { fields, .. } => {
+            // The block pointer sits in a temp at depth while the field
+            // values are evaluated at depth + 1.
+            1 + fields
+                .iter()
+                .map(|(_, v)| max_expr_depth(v))
+                .max()
+                .unwrap_or(0)
+        }
+        Expr::Field { base, .. } => {
+            // A fresh struct literal as the base needs a temp to save the
+            // field value across the base's release.
+            1 + max_expr_depth(base)
+        }
+    }
+}
+
+fn max_call_stack_args(program: &Program) -> usize {
+    let mut max = 0;
+    for stmt in &program.statements {
+        max = max.max(max_call_stmt(stmt));
+    }
+    max
+}
+
+fn max_call_stmt(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Let { value, .. }
+        | Stmt::Var { value, .. }
+        | Stmt::Const { value, .. }
+        | Stmt::Expr(value) => max_call_expr(value),
+        Stmt::Assign { target, value, .. } => {
+            max_call_expr(value).max(max_call_expr(target))
+        }
+        Stmt::Return { value, .. } => value.as_ref().map_or(0, max_call_expr),
+        Stmt::If {
+            condition,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut m = max_call_expr(condition);
+            for s in &then_branch.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            if let Some(b) = else_branch {
+                for s in &b.statements {
+                    m = m.max(max_call_stmt(s));
+                }
+            }
+            m
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            let mut m = max_call_expr(condition);
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::Repeat { count, body, .. } => {
+            let mut m = max_call_expr(count);
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::Action { body, .. } => {
+            let mut m = 0;
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::UiApp { app, .. } => max_call_ui_app(app),
+    }
+}
+
+fn max_call_ui_app(app: &UiApp) -> usize {
+    let mut m = 0;
+    for state in &app.states {
+        m = m.max(max_call_expr(&state.value));
+    }
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            m = m.max(max_call_ui_item(item));
+        }
+    }
+    m
+}
+
+fn max_call_ui_item(item: &UiItem) -> usize {
+    match item {
+        UiItem::Property(prop) => prop
+            .args
+            .iter()
+            .map(max_call_expr)
+            .max()
+            .unwrap_or(0),
+        UiItem::Component(comp) => max_call_ui_component(comp),
+        UiItem::EventHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_call_stmt)
+            .max()
+            .unwrap_or(0),
+        UiItem::ChangeHandler(handler) => handler
+            .body
+            .statements
+            .iter()
+            .map(max_call_stmt)
+            .max()
+            .unwrap_or(0),
+    }
+}
+
+fn max_call_ui_component(comp: &UiComponent) -> usize {
+    match comp {
+        UiComponent::Layout { items, .. } => items
+            .iter()
+            .map(max_call_ui_item)
+            .max()
+            .unwrap_or(0),
+        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
+            max_call_expr(value)
+        }
+        UiComponent::Button {
+            label, handler, ..
+        } => {
+            let mut m = max_call_expr(label);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::TextField {
+            bound, handler, ..
+        }
+        | UiComponent::Checkbox {
+            bound, handler, ..
+        } => {
+            let mut m = max_call_expr(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+    }
+}
+
+fn max_call_expr(expr: &Expr) -> usize {
+    match expr {
+        Expr::Call { args, .. } => {
+            let mut m = args.len();
+            for a in args {
+                m = m.max(max_call_expr(a));
+            }
+            m
+        }
+        Expr::Unary { expr, .. } => max_call_expr(expr),
+        Expr::Binary { left, right, .. } => max_call_expr(left).max(max_call_expr(right)),
+        Expr::StructLit { fields, .. } => fields
+            .iter()
+            .map(|(_, v)| max_call_expr(v))
+            .max()
+            .unwrap_or(0),
+        Expr::Field { base, .. } => max_call_expr(base),
+        Expr::Index { base, index, .. } => {
+            max_call_expr(base).max(max_call_expr(index))
+        }
+        Expr::Array { elements, .. } => elements
+            .iter()
+            .map(max_call_expr)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ConstVal {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+}
+
+/// Evaluate a pure expression at compile time. Returns `None` for anything
+/// that is not a constant (variables, calls) or whose evaluation could trap
+/// (integer division/modulo by zero or overflow, which the runtime reports
+/// as an error and must keep trapping).
+fn const_eval(expr: &Expr) -> Option<ConstVal> {
+    match expr {
+        Expr::Literal { lit, .. } => Some(match lit {
+            Literal::Int(v) => ConstVal::Int(*v),
+            Literal::Float(v) => ConstVal::Float(*v),
+            Literal::Str(v) => ConstVal::Str(v.clone()),
+            Literal::Bool(v) => ConstVal::Bool(*v),
+        }),
+        Expr::Unary { op, expr, .. } => {
+            let v = const_eval(expr)?;
+            match (op, v) {
+                (UnaryOp::Negate, ConstVal::Int(v)) => Some(ConstVal::Int(v.checked_neg()?)),
+                (UnaryOp::Negate, ConstVal::Float(v)) => Some(ConstVal::Float(-v)),
+                (UnaryOp::Not, ConstVal::Bool(v)) => Some(ConstVal::Bool(!v)),
+                _ => None,
+            }
+        }
+        Expr::Binary { left, op, right, .. } => {
+            if *op == BinaryOp::And {
+                return match (const_eval(left)?, const_eval(right)?) {
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
+                    _ => None,
+                };
+            }
+            if *op == BinaryOp::Or {
+                return match (const_eval(left)?, const_eval(right)?) {
+                    (ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
+                    _ => None,
+                };
+            }
+            let l = const_eval(left)?;
+            let r = const_eval(right)?;
+            match (l, r) {
+                (ConstVal::Int(a), ConstVal::Int(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Int(a.checked_add(b)?)),
+                    BinaryOp::Sub => Some(ConstVal::Int(a.checked_sub(b)?)),
+                    BinaryOp::Mul => Some(ConstVal::Int(a.checked_mul(b)?)),
+                    BinaryOp::Div => Some(ConstVal::Int(a.checked_div(b)?)),
+                    BinaryOp::Mod => Some(ConstVal::Int(a.checked_rem(b)?)),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    BinaryOp::Less => Some(ConstVal::Bool(a < b)),
+                    BinaryOp::LessEq => Some(ConstVal::Bool(a <= b)),
+                    BinaryOp::Greater => Some(ConstVal::Bool(a > b)),
+                    BinaryOp::GreaterEq => Some(ConstVal::Bool(a >= b)),
+                    _ => None,
+                },
+                (ConstVal::Float(a), ConstVal::Float(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Float(a + b)),
+                    BinaryOp::Sub => Some(ConstVal::Float(a - b)),
+                    BinaryOp::Mul => Some(ConstVal::Float(a * b)),
+                    BinaryOp::Div => Some(ConstVal::Float(a / b)),
+                    BinaryOp::Mod => Some(ConstVal::Float(a % b)),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    BinaryOp::Less => Some(ConstVal::Bool(a < b)),
+                    BinaryOp::LessEq => Some(ConstVal::Bool(a <= b)),
+                    BinaryOp::Greater => Some(ConstVal::Bool(a > b)),
+                    BinaryOp::GreaterEq => Some(ConstVal::Bool(a >= b)),
+                    _ => None,
+                },
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    _ => None,
+                },
+                (ConstVal::Str(a), ConstVal::Str(b)) => match op {
+                    BinaryOp::Add => Some(ConstVal::Str(format!("{}{}", a, b))),
+                    BinaryOp::Equal => Some(ConstVal::Bool(a == b)),
+                    BinaryOp::NotEqual => Some(ConstVal::Bool(a != b)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Swap a comparison's operands (used when the constant is on the left).
+
+fn runtime_asm() -> &'static str {
+    r#"
+.globl __nexa_runtime_error
+__nexa_runtime_error:
+    // x0 = message, x1 = length. Write to stderr (fd 2), then exit(1).
+    mov x2, x1
+    mov x1, x0
+    mov x0, #2
+    bl write
+    mov x0, #1
+    bl exit
+
+.globl __nexa_div
+__nexa_div:
+    // x0 = a, x1 = b. Returns a / b. Traps on b == 0 and on
+    // a == i64::MIN with b == -1 (the quotient overflows).
+    cbz x1, .Ldiv_zero
+    mov x9, #-1
+    cmp x1, x9
+    b.ne .Ldiv_ok
+    movz x9, #0x8000, lsl #48
+    cmp x0, x9
+    b.eq .Ldiv_overflow
+.Ldiv_ok:
+    sdiv x0, x0, x1
+    ret
+.Ldiv_zero:
+    adrp x0, .Lerr_div_zero
+    add x0, x0, #:lo12:.Lerr_div_zero
+    mov x1, #23
+    bl __nexa_runtime_error
+.Ldiv_overflow:
+    adrp x0, .Lerr_div_overflow
+    add x0, x0, #:lo12:.Lerr_div_overflow
+    mov x1, #26
+    bl __nexa_runtime_error
+
+.globl __nexa_mod
+__nexa_mod:
+    // x0 = a, x1 = b. Returns a % b (a - (a / b) * b). Traps on b == 0
+    // and on a == i64::MIN with b == -1.
+    cbz x1, .Lmod_zero
+    mov x9, #-1
+    cmp x1, x9
+    b.ne .Lmod_ok
+    movz x9, #0x8000, lsl #48
+    cmp x0, x9
+    b.eq .Lmod_overflow
+.Lmod_ok:
+    sdiv x9, x0, x1
+    msub x0, x9, x1, x0
+    ret
+.Lmod_zero:
+    adrp x0, .Lerr_div_zero
+    add x0, x0, #:lo12:.Lerr_div_zero
+    mov x1, #23
+    bl __nexa_runtime_error
+.Lmod_overflow:
+    adrp x0, .Lerr_div_overflow
+    add x0, x0, #:lo12:.Lerr_div_overflow
+    mov x1, #26
+    bl __nexa_runtime_error
+
+.globl __nexa_int_overflow
+__nexa_int_overflow:
+    adrp x0, .Lerr_int_overflow
+    add x0, x0, #:lo12:.Lerr_int_overflow
+    mov x1, #17
+    bl __nexa_runtime_error
+
+.globl __nexa_str_eq
+__nexa_str_eq:
+    // x0 = a, x1 = b. Returns 1 when the strings are equal, else 0.
+    bl strcmp
+    cmp w0, #0
+    cset x0, eq
+    ret
+
+.globl __nexa_concat
+__nexa_concat:
+    // x0 = a, x1 = b (data pointers; a 24-byte header holds len, cap,
+    // refcount at -24, -16, -8). Returns a fresh string with spare capacity
+    // for future appends and a reference count of 1; inputs are never
+    // mutated, so aliasing is safe.
+    // x19 = a, x20 = b, x21 = len(a), x22 = len(b), x23 = total,
+    // x24 = cap, x25 = block.
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    ldr x21, [x19, #-24]
+    ldr x22, [x20, #-24]
+    adds x23, x21, x22
+    b.vs .Lconcat_overflow
+    adds x24, x23, x23
+    b.vs .Lconcat_overflow
+    cmp x24, #16
+    b.hs .Lconcat_cap_ok
+    mov x24, #16
+.Lconcat_cap_ok:
+    adds x0, x24, #25
+    b.vs .Lconcat_overflow
+    bl malloc
+    cbz x0, .Lconcat_oom
+    mov x25, x0
+    str x23, [x25]
+    str x24, [x25, #8]
+    mov x9, #1
+    str x9, [x25, #16]
+    add x0, x25, #24
+    mov x1, x19
+    mov x2, x21
+    bl memcpy
+    add x0, x25, x21
+    add x0, x0, #24
+    mov x1, x20
+    mov x2, x22
+    bl memcpy
+    add x9, x23, #24
+    mov x10, #0
+    strb w10, [x25, x9]
+    add x0, x25, #24
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lconcat_overflow:
+    adrp x0, .Lerr_str_size
+    add x0, x0, #:lo12:.Lerr_str_size
+    mov x1, #30
+    bl __nexa_runtime_error
+.Lconcat_oom:
+    adrp x0, .Lerr_oom
+    add x0, x0, #:lo12:.Lerr_oom
+    mov x1, #14
+    bl __nexa_runtime_error
+
+.globl __nexa_retain
+__nexa_retain:
+    // Increments the reference count at [x0 - 8]. A count of 0 means the
+    // string is immortal (a literal in .data) and is never counted.
+    // Null-safe.
+    cbz x0, .Lretain_done
+    ldr x9, [x0, #-8]
+    cbz x9, .Lretain_done
+    add x9, x9, #1
+    str x9, [x0, #-8]
+.Lretain_done:
+    ret
+
+.globl __nexa_release
+__nexa_release:
+    // Decrements the reference count at [x0 - 8]; when it reaches 0 the
+    // 24-byte header and the data are freed. A count of 0 means the string
+    // is immortal (a literal). Null-safe.
+    cbz x0, .Lrelease_done
+    ldr x9, [x0, #-8]
+    cbz x9, .Lrelease_done
+    sub x9, x9, #1
+    str x9, [x0, #-8]
+    cbnz x9, .Lrelease_done
+    sub x0, x0, #24
+    b free
+.Lrelease_done:
+    ret
+
+.globl __nexa_alloc_struct
+__nexa_alloc_struct:
+    // x0 = block size in bytes (8-byte refcount header + 8 per field).
+    // Returns the block pointer; the refcount at [x0] is set to 1. The
+    // struct value is the pointer to the first field (block + 8), so the
+    // refcount of a struct value lives at [ptr - 8], like a string's.
+    str x30, [sp, #-16]!
+    bl malloc
+    mov x9, #1
+    str x9, [x0]
+    ldr x30, [sp], #16
+    ret
+
+.globl __nexa_str_append
+__nexa_str_append:
+    // x0 = address of the slot holding the string, x1 = string to
+    // append. Appends in place when the buffer is uniquely owned and has
+    // room; otherwise allocates a fresh string (via __nexa_concat) and
+    // stores it in the slot.
+    // x19 = slot, x20 = append, x21 = current, x22 = len(current),
+    // x23 = cap(current), x24 = refcount, x25 = len(append).
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    ldr x21, [x19]
+    ldr x22, [x21, #-24]
+    ldr x23, [x21, #-16]
+    ldr x24, [x21, #-8]
+    ldr x25, [x20, #-24]
+    cmp x24, #1
+    b.ne .Lappend_fresh
+    adds x9, x22, x25
+    b.vs .Lappend_overflow
+    cmp x23, x9
+    b.lo .Lappend_fresh
+    add x0, x21, x22
+    mov x1, x20
+    mov x2, x25
+    bl memcpy
+    add x9, x22, x25
+    mov x10, #0
+    strb w10, [x21, x9]
+    str x9, [x21, #-24]
+    b .Lappend_done
+.Lappend_fresh:
+    mov x0, x21
+    mov x1, x20
+    bl __nexa_concat
+    str x0, [sp, #-16]!
+    mov x0, x21
+    bl __nexa_release
+    ldr x0, [sp], #16
+    str x0, [x19]
+.Lappend_done:
+    ldp x25, x26, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lappend_overflow:
+    adrp x0, .Lerr_str_size
+    add x0, x0, #:lo12:.Lerr_str_size
+    mov x1, #30
+    bl __nexa_runtime_error
+
+__nexa_print_int:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov x1, x0
+    adrp x0, .LC_fmt_int
+    add x0, x0, #:lo12:.LC_fmt_int
+    bl printf
+    ldp x29, x30, [sp], #16
+    ret
+
+__nexa_print_float:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    adrp x0, .LC_fmt_float
+    add x0, x0, #:lo12:.LC_fmt_float
+    bl printf
+    ldp x29, x30, [sp], #16
+    ret
+
+__nexa_print_string:
+    b puts
+
+__nexa_print_bool:
+    cbz x0, .Lprint_false
+    adrp x0, .LC_bool_true
+    add x0, x0, #:lo12:.LC_bool_true
+    b puts
+.Lprint_false:
+    adrp x0, .LC_bool_false
+    add x0, x0, #:lo12:.LC_bool_false
+    b puts
+
+.section .rodata
+.Lerr_div_zero:
+    .ascii "integer divide by zero\n"
+.Lerr_div_zero_len = . - .Lerr_div_zero
+.Lerr_div_overflow:
+    .ascii "integer division overflow\n"
+.Lerr_div_overflow_len = . - .Lerr_div_overflow
+.Lerr_assert:
+    .ascii "assertion failed\n"
+.Lerr_assert_len = . - .Lerr_assert
+.Lerr_int_overflow:
+    .ascii "integer overflow\n"
+.Lerr_int_overflow_len = . - .Lerr_int_overflow
+.Lerr_str_size:
+    .ascii "string concatenation overflow\n"
+.Lerr_str_size_len = . - .Lerr_str_size
+.Lerr_oom:
+    .ascii "out of memory\n"
+.Lerr_oom_len = . - .Lerr_oom
+.Lerr_index:
+    .ascii "index out of bounds\n"
+.Lerr_index_len = . - .Lerr_index
+.text
+"#
+}
