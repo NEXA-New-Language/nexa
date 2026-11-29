@@ -1,7 +1,7 @@
 use crate::semantics::{AnalyzedProgram, SemanticAnalyzer};
 use crate::syntax::ast::*;
 use crate::types::Type;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Native x86-64 System V backend. Programs are lowered directly to GNU as
 /// Intel-syntax assembly and linked with the platform C runtime; there is no
@@ -49,6 +49,7 @@ impl X86_64CodeGen {
             return self.generate_ui_analyzed(analyzed, app);
         }
 
+        let reg_alloc = RegAlloc::new(analyzed);
         let mut ctx = GenCtx {
             analyzed,
             labels: &mut self.label_id,
@@ -56,6 +57,9 @@ impl X86_64CodeGen {
             floats: &mut self.float_literals,
             frame_size: 0,
             return_label: None,
+            reg_alloc: &reg_alloc,
+            current_int_regs: Vec::new(),
+            current_float_regs: Vec::new(),
         };
 
         let max_depth = max_expr_depth_program(&analyzed.program);
@@ -64,6 +68,10 @@ impl X86_64CodeGen {
         let words = analyzed.slot_types.len() + max_depth + outgoing;
         ctx.frame_size = (words * 8).div_ceil(16) * 16;
 
+        // Registers main's own slots use (actions set their own when
+        // generated, so restore main's before each of its statements).
+        let main_slots = ctx.slots_in_stmts(&analyzed.program.statements);
+        let (main_int_regs, main_float_regs) = ctx.regs_for_slots(&main_slots);
         let mut functions_code = String::new();
         let mut main_body = String::new();
         let mut overload_seen: HashMap<String, usize> = HashMap::new();
@@ -77,21 +85,35 @@ impl X86_64CodeGen {
                 overload_seen.insert(name.name.clone(), index + 1);
                 ctx.gen_action(name, params, body, index, count, &mut functions_code);
             } else {
+                ctx.current_int_regs = main_int_regs.clone();
+                ctx.current_float_regs = main_float_regs.clone();
                 ctx.gen_stmt(stmt, 0, &mut main_body);
             }
         }
+        // The release helpers are standalone functions; clear the
+        // current-function registers so no spill is emitted inside them.
+        ctx.current_int_regs = Vec::new();
+        ctx.current_float_regs = Vec::new();
         ctx.emit_struct_release_helpers(&mut functions_code);
 
+        let main_saved = GenCtx::padded_callee_saved(&main_int_regs);
         let mut main_code = String::new();
         main_code.push_str(".globl main\nmain:\n");
+        // Push the callee-saved registers main uses before `push rbp`.
+        for reg in &main_saved {
+            main_code.push_str(&format!("    push {}\n", reg));
+        }
         main_code.push_str("    push rbp\n    mov rbp, rsp\n");
         main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
         ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_regs(&main_slots, &mut main_code);
         main_code.push_str(&main_body);
         // Free the strings main owns (its top-level string locals).
         let main_owned_slots = ctx.owned_slots_in_stmts(&analyzed.program.statements);
         ctx.release_owned_slots(&main_owned_slots, &mut main_code);
-        main_code.push_str("    xor eax, eax\n    leave\n    ret\n");
+        main_code.push_str("    xor eax, eax\n    leave\n");
+        GenCtx::pop_callee_saved(&main_saved, &mut main_code);
+        main_code.push_str("    ret\n");
 
         let mut rodata = String::from(".section .rodata\n");
         rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
@@ -144,6 +166,7 @@ impl X86_64CodeGen {
             .map(|(i, h)| (h.span, i))
             .collect();
 
+        let reg_alloc = RegAlloc::new(analyzed);
         let mut ctx = GenCtx {
             analyzed,
             labels: &mut self.label_id,
@@ -151,6 +174,9 @@ impl X86_64CodeGen {
             floats: &mut self.float_literals,
             frame_size: 0,
             return_label: None,
+            reg_alloc: &reg_alloc,
+            current_int_regs: Vec::new(),
+            current_float_regs: Vec::new(),
         };
 
         let max_depth = max_expr_depth_program(&analyzed.program);
@@ -178,10 +204,23 @@ impl X86_64CodeGen {
         for (i, handler) in handlers.iter().enumerate() {
             ctx.gen_ui_handler(handler, i, &mut functions_code);
         }
+        // The release helpers are standalone functions; clear the
+        // current-function registers so no spill is emitted inside them.
+        ctx.current_int_regs = Vec::new();
+        ctx.current_float_regs = Vec::new();
         ctx.emit_struct_release_helpers(&mut functions_code);
         let mut render_code = String::new();
         ctx.gen_ui_render(app, &handler_indices, &mut render_code);
 
+        // Registers main's own slots use (state slots live in the global
+        // array and are never allocated, so this is usually empty).
+        let mut main_slots = HashSet::new();
+        for state in &app.states {
+            ctx.slots_in_expr(&state.value, &mut main_slots);
+        }
+        let (main_int_regs, main_float_regs) = ctx.regs_for_slots(&main_slots);
+        ctx.current_int_regs = main_int_regs.clone();
+        ctx.current_float_regs = main_float_regs.clone();
         let mut main_body = String::new();
         for state in &app.states {
             let ty = ctx.gen_expr(&state.value, 0, &mut main_body);
@@ -196,13 +235,20 @@ impl X86_64CodeGen {
         main_body.push_str("    call nexa_ui_init\n");
         main_body.push_str("    call nexa_ui_run\n");
 
+        let main_saved = GenCtx::padded_callee_saved(&main_int_regs);
         let mut main_code = String::new();
         main_code.push_str(".globl main\nmain:\n");
+        for reg in &main_saved {
+            main_code.push_str(&format!("    push {}\n", reg));
+        }
         main_code.push_str("    push rbp\n    mov rbp, rsp\n");
         main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
         ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_regs(&main_slots, &mut main_code);
         main_code.push_str(&main_body);
-        main_code.push_str("    xor eax, eax\n    leave\n    ret\n");
+        main_code.push_str("    xor eax, eax\n    leave\n");
+        GenCtx::pop_callee_saved(&main_saved, &mut main_code);
+        main_code.push_str("    ret\n");
 
         let mut rodata = String::from(".section .rodata\n");
         rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
@@ -319,6 +365,56 @@ fn collect_ui_component_handlers<'a>(comp: &'a UiComponent, out: &mut Vec<UiHand
     }
 }
 
+/// Register allocation: which stack slots live in a register instead of
+/// the frame. Integer/pointer values (Int, Bool, Struct, Array) use the
+/// callee-saved registers r12-r15; Float values use xmm6-xmm9 (xmm0 is
+/// the expression result, xmm1 the binary-operation scratch, and
+/// xmm0-xmm5 are the float argument registers, so a variable register
+/// must not overlap them). String
+/// slots stay on the stack (their address is taken by
+/// `__nexa_str_append`), and UI state slots stay in the global state
+/// array. Allocation is global, in slot-index order, so the first few
+/// variables of each class get a register and the rest spill to the stack.
+struct RegAlloc {
+    /// slot -> register name ("r12".."r15" or "xmm2".."xmm5").
+    map: HashMap<usize, &'static str>,
+}
+
+impl RegAlloc {
+    fn new(analyzed: &AnalyzedProgram) -> Self {
+        const INT_REGS: [&str; 4] = ["r12", "r13", "r14", "r15"];
+        const FLOAT_REGS: [&str; 4] = ["xmm6", "xmm7", "xmm8", "xmm9"];
+        let mut map = HashMap::new();
+        let mut int_i = 0;
+        let mut float_i = 0;
+        for (slot, ty) in analyzed.slot_types.iter().enumerate() {
+            if analyzed.state_slots.contains(&slot) {
+                continue;
+            }
+            match ty {
+                Type::String => {}
+                Type::Float => {
+                    if float_i < FLOAT_REGS.len() {
+                        map.insert(slot, FLOAT_REGS[float_i]);
+                        float_i += 1;
+                    }
+                }
+                _ => {
+                    if int_i < INT_REGS.len() {
+                        map.insert(slot, INT_REGS[int_i]);
+                        int_i += 1;
+                    }
+                }
+            }
+        }
+        RegAlloc { map }
+    }
+
+    fn reg(&self, slot: usize) -> Option<&'static str> {
+        self.map.get(&slot).copied()
+    }
+}
+
 struct GenCtx<'a> {
     analyzed: &'a AnalyzedProgram,
     labels: &'a mut usize,
@@ -329,6 +425,15 @@ struct GenCtx<'a> {
     /// (an action or a UI handler). `return` jumps here; None at the top
     /// level, where `return` is rejected by semantic analysis.
     return_label: Option<String>,
+    /// Register allocation for this program (slot -> register).
+    reg_alloc: &'a RegAlloc,
+    /// Callee-saved integer registers this function uses, in push order
+    /// (the matching pops run in reverse). Set at function entry.
+    current_int_regs: Vec<&'static str>,
+    /// Float registers this function uses, as (slot, register) pairs.
+    /// They are spilled to their home slots around calls. Set at
+    /// function entry.
+    current_float_regs: Vec<(usize, &'static str)>,
 }
 
 impl<'a> GenCtx<'a> {
@@ -381,9 +486,20 @@ impl<'a> GenCtx<'a> {
             "{}:\n",
             Self::action_label(&name.name, overload_count, overload)
         ));
+        // Registers this action's slots use (parameters included, so a
+        // parameter stored into a register is preserved for the caller).
+        let mut slots = self.slots_in_stmts(&body.statements);
+        for param in params {
+            slots.insert(self.binding(param.span));
+        }
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        let saved = Self::push_callee_saved(&int_regs_used, out);
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
         self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
         let int_regs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let float_regs = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
         let sig = &self.analyzed.actions[&name.name][overload];
@@ -400,24 +516,47 @@ impl<'a> GenCtx<'a> {
             match ty {
                 Type::Float => {
                     if float_i < 6 {
-                        out.push_str(&format!(
-                            "    movsd [rbp - {}], {}\n",
-                            off, float_regs[float_i]
-                        ));
+                        let arg = float_regs[float_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    movsd {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!(
+                                "    movsd [rbp - {}], {}\n",
+                                off, arg
+                            ));
+                        }
                         float_i += 1;
                     } else {
-                        out.push_str(&format!("    mov rax, [rbp + {}]\n", 16 + stack_i * 8));
-                        out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        // Stack argument i lives at [rbp + 16 + 8*N + 8*i],
+                        // where N is the callee-saved registers pushed
+                        // before `push rbp`.
+                        let arg_off = 16 + saved.len() * 8 + stack_i * 8;
+                        out.push_str(&format!("    mov rax, [rbp + {}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    movq {}, rax\n", reg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        }
                         stack_i += 1;
                     }
                 }
                 _ => {
                     if int_i < 6 {
-                        out.push_str(&format!("    mov [rbp - {}], {}\n", off, int_regs[int_i]));
+                        let arg = int_regs[int_i];
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, {}\n", reg, arg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], {}\n", off, arg));
+                        }
                         int_i += 1;
                     } else {
-                        out.push_str(&format!("    mov rax, [rbp + {}]\n", 16 + stack_i * 8));
-                        out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        let arg_off = 16 + saved.len() * 8 + stack_i * 8;
+                        out.push_str(&format!("    mov rax, [rbp + {}]\n", arg_off));
+                        if let Some(reg) = self.slot_reg(slot) {
+                            out.push_str(&format!("    mov {}, rax\n", reg));
+                        } else {
+                            out.push_str(&format!("    mov [rbp - {}], rax\n", off));
+                        }
                         stack_i += 1;
                     }
                 }
@@ -445,8 +584,12 @@ impl<'a> GenCtx<'a> {
         owned_slots.extend(self.owned_slots_in_stmts(&body.statements));
         self.release_owned_slots(&owned_slots, out);
         out.push_str("    movsd xmm0, [rsp]\n    add rsp, 8\n    pop rax\n");
-        out.push_str("    leave\n    ret\n");
+        out.push_str("    leave\n");
+        Self::pop_callee_saved(&saved, out);
+        out.push_str("    ret\n");
         self.return_label = None;
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
     }
 
     // --------------------------------------------------------------
@@ -457,9 +600,18 @@ impl<'a> GenCtx<'a> {
         self.analyzed.state_slots.contains(&slot)
     }
 
-    /// Store rax/xmm0 into a binding: `state` variables live in the global
+    /// Store rax/xmm0 into a binding: a register-allocated slot takes
+    /// a register move, `state` variables live in the global
     /// `__nexa_ui_state` array, ordinary locals live in the stack frame.
     fn store_slot(&self, out: &mut String, ty: &Type, slot: usize) {
+        if let Some(reg) = self.slot_reg(slot) {
+            if *ty == Type::Float {
+                out.push_str(&format!("    movsd {}, xmm0\n", reg));
+            } else {
+                out.push_str(&format!("    mov {}, rax\n", reg));
+            }
+            return;
+        }
         if self.is_state_slot(slot) {
             if *ty == Type::Float {
                 out.push_str(&format!(
@@ -489,10 +641,13 @@ impl<'a> GenCtx<'a> {
     }
 
     /// Emit the release of the heap value whose pointer is in rdi. A
-    /// no-op for value types.
+    /// no-op for value types. The call may clobber the caller-saved xmm
+    /// registers, so this function's float registers are spilled around it.
     fn emit_release_rdi(&self, ty: &Type, out: &mut String) {
         if let Some(label) = Self::release_label(ty) {
+            self.spill_float_regs(out);
             out.push_str(&format!("    call {}\n", label));
+            self.reload_float_regs(out);
         }
     }
 
@@ -504,7 +659,9 @@ impl<'a> GenCtx<'a> {
     fn retain_heap_copy(&self, value: &Expr, ty: &Type, out: &mut String) {
         if matches!(ty, Type::String | Type::Struct(_)) && self.owned_heap_type(value).is_none()
         {
+            self.spill_float_regs(out);
             out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
+            self.reload_float_regs(out);
         }
     }
 
@@ -521,7 +678,9 @@ impl<'a> GenCtx<'a> {
         }
         out.push_str("    push rax\n");
         if self.owned_heap_type(value).is_none() {
+            self.spill_float_regs(out);
             out.push_str("    mov rdi, [rsp]\n    call __nexa_retain\n");
+            self.reload_float_regs(out);
         }
         let loc = self.slot_location(slot);
         out.push_str(&format!("    mov rdi, {}\n", loc));
@@ -692,11 +851,213 @@ impl<'a> GenCtx<'a> {
 
     /// Memory operand for a binding: a stack slot, or the global state
     /// array for a `state` variable.
+    /// The register a slot lives in, if it was allocated one.
+    fn slot_reg(&self, slot: usize) -> Option<&'static str> {
+        self.reg_alloc.reg(slot)
+    }
+
+    /// The operand for a slot: its register when allocated, else its
+    /// memory location (the frame, or the global state array for UI
+    /// state). Callers that need a `qword ptr` prefix must check
+    /// `slot_reg` first: a register operand takes no size prefix.
     fn slot_location(&self, slot: usize) -> String {
+        if let Some(reg) = self.slot_reg(slot) {
+            return reg.to_string();
+        }
         if self.is_state_slot(slot) {
             format!("[rip + __nexa_ui_state + {}]", slot * 8)
         } else {
             format!("[rbp - {}]", self.offset(slot))
+        }
+    }
+
+    /// The size prefix for a memory operand (`qword ptr `), or the empty
+    /// string for a register operand (which takes no size prefix).
+    fn size_prefix(&self, slot: usize) -> &'static str {
+        if self.slot_reg(slot).is_some() {
+            ""
+        } else {
+            "qword ptr "
+        }
+    }
+
+    /// All binding slots referenced by these statements (declarations,
+    /// assignments, and every variable read in an expression), including
+    /// nested blocks. Nested actions and UI apps are separate functions
+    /// and are NOT descended into.
+    fn slots_in_stmts(&self, stmts: &[Stmt]) -> HashSet<usize> {
+        let mut slots = HashSet::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { name, value, .. }
+                | Stmt::Var { name, value, .. }
+                | Stmt::Const { name, value, .. } => {
+                    slots.insert(self.binding(name.span));
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    self.slots_in_expr(target, &mut slots);
+                    self.slots_in_expr(value, &mut slots);
+                }
+                Stmt::Expr(expr) | Stmt::Return { value: Some(expr), .. } => {
+                    self.slots_in_expr(expr, &mut slots);
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&then_branch.statements));
+                    if let Some(eb) = else_branch {
+                        slots.extend(self.slots_in_stmts(&eb.statements));
+                    }
+                }
+                Stmt::While { condition, body, .. } => {
+                    self.slots_in_expr(condition, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Repeat { count, body, .. } => {
+                    self.slots_in_expr(count, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
+                Stmt::Action { .. } | Stmt::UiApp { .. } => {}
+                Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::Return { value: None, .. } => {}
+            }
+        }
+        slots
+    }
+
+    /// Collect the binding slots read by an expression, recursively.
+    fn slots_in_expr(&self, expr: &Expr, out: &mut HashSet<usize>) {
+        match expr {
+            Expr::Variable { name } => {
+                out.insert(self.binding(name.span));
+            }
+            Expr::Literal { .. } => {}
+            Expr::Unary { expr, .. } => self.slots_in_expr(expr, out),
+            Expr::Binary { left, right, .. } => {
+                self.slots_in_expr(left, out);
+                self.slots_in_expr(right, out);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.slots_in_expr(arg, out);
+                }
+            }
+            Expr::StructLit { fields, .. } => {
+                for (_, value) in fields {
+                    self.slots_in_expr(value, out);
+                }
+            }
+            Expr::Field { base, .. } => self.slots_in_expr(base, out),
+            Expr::Array { elements, .. } => {
+                for element in elements {
+                    self.slots_in_expr(element, out);
+                }
+            }
+            Expr::Index { base, index, .. } => {
+                self.slots_in_expr(base, out);
+                self.slots_in_expr(index, out);
+            }
+        }
+    }
+
+    /// The registers a set of slots is allocated to, split into the
+    /// callee-saved integer registers (to save/restore in the prologue
+    /// and epilogue) and the float registers (to spill around calls).
+    /// Both lists are in a deterministic order.
+    fn regs_for_slots(
+        &self,
+        slots: &HashSet<usize>,
+    ) -> (Vec<&'static str>, Vec<(usize, &'static str)>) {
+        let mut int_regs: Vec<&'static str> = Vec::new();
+        let mut float_regs: Vec<(usize, &'static str)> = Vec::new();
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if self.analyzed.slot_types.get(*slot) == Some(&Type::Float) {
+                    float_regs.push((*slot, reg));
+                } else {
+                    int_regs.push(reg);
+                }
+            }
+        }
+        int_regs.sort();
+        int_regs.dedup();
+        float_regs.sort_by_key(|(_, reg)| *reg);
+        float_regs.dedup_by_key(|(_, reg)| *reg);
+        (int_regs, float_regs)
+    }
+
+    /// The callee-saved register push list for a function: its used
+    /// registers, padded to an even count with r10 so the stack stays
+    /// 16-byte aligned.
+    fn padded_callee_saved(int_regs: &[&'static str]) -> Vec<&'static str> {
+        let mut regs: Vec<&'static str> = int_regs.to_vec();
+        if regs.len() % 2 == 1 {
+            regs.push("r10");
+        }
+        regs
+    }
+
+    /// Push the callee-saved registers this function uses, BEFORE `push
+    /// rbp`, so the frame layout is unchanged. Returns the push list,
+    /// for the matching pops after `leave`.
+    fn push_callee_saved(int_regs: &[&'static str], out: &mut String) -> Vec<&'static str> {
+        let regs = Self::padded_callee_saved(int_regs);
+        for reg in &regs {
+            out.push_str(&format!("    push {}\n", reg));
+        }
+        regs
+    }
+
+    /// Pop the registers pushed by `push_callee_saved`, in reverse order
+    /// (after `leave`, before `ret`).
+    fn pop_callee_saved(regs: &[&'static str], out: &mut String) {
+        for reg in regs.iter().rev() {
+            out.push_str(&format!("    pop {}\n", reg));
+        }
+    }
+
+    /// Zero the registers holding this function's heap values
+    /// (Struct/Array), so the first store's release is a null no-op.
+    /// Called at function entry, after the frame is set up.
+    fn zero_heap_regs(&self, slots: &HashSet<usize>, out: &mut String) {
+        for slot in slots {
+            if let Some(reg) = self.slot_reg(*slot) {
+                if matches!(
+                    self.analyzed.slot_types.get(*slot),
+                    Some(Type::Struct(_)) | Some(Type::Array(_))
+                ) {
+                    out.push_str(&format!("    xor {}, {}\n", reg, reg));
+                }
+            }
+        }
+    }
+
+    /// Spill this function's float registers to their home slots (the
+    /// stack frame). Emitted before a call, which may clobber the
+    /// caller-saved xmm registers.
+    fn spill_float_regs(&self, out: &mut String) {
+        for (slot, reg) in &self.current_float_regs {
+            out.push_str(&format!(
+                "    movsd [rbp - {}], {}\n",
+                self.offset(*slot),
+                reg
+            ));
+        }
+    }
+
+    /// Reload this function's float registers from their home slots.
+    /// Emitted after a call.
+    fn reload_float_regs(&self, out: &mut String) {
+        for (slot, reg) in &self.current_float_regs {
+            out.push_str(&format!(
+                "    movsd {}, [rbp - {}]\n",
+                reg,
+                self.offset(*slot)
+            ));
         }
     }
 
@@ -785,13 +1146,15 @@ impl<'a> GenCtx<'a> {
                 return false;
             }
             self.gen_expr(other, 0, out);
+            self.spill_float_regs(out);
             out.push_str(&format!(
                 "    mov rsi, rax\n    lea rdi, {loc}\n    call __nexa_str_append\n"
             ));
+            self.reload_float_regs(out);
             return true;
         }
         if is_float {
-            return self.try_gen_float_self_assign(&loc, is_add, other, out);
+            return self.try_gen_float_self_assign(slot, &loc, is_add, other, out);
         }
         match const_eval(other) {
             Some(ConstVal::Int(c)) => {
@@ -799,8 +1162,11 @@ impl<'a> GenCtx<'a> {
                 if c != 0 {
                     let instr = if is_add { "add" } else { "sub" };
                     out.push_str(&format!(
-                        "    {} qword ptr {}, {}\n    jo __nexa_int_overflow\n",
-                        instr, loc, c
+                        "    {} {}{}, {}\n    jo __nexa_int_overflow\n",
+                        instr,
+                        self.size_prefix(slot),
+                        loc,
+                        c
                     ));
                 }
                 true
@@ -809,8 +1175,10 @@ impl<'a> GenCtx<'a> {
                 self.gen_expr(other, 0, out);
                 let instr = if is_add { "add" } else { "sub" };
                 out.push_str(&format!(
-                    "    {} qword ptr {}, rax\n    jo __nexa_int_overflow\n",
-                    instr, loc
+                    "    {} {}{}, rax\n    jo __nexa_int_overflow\n",
+                    instr,
+                    self.size_prefix(slot),
+                    loc
                 ));
                 true
             }
@@ -839,9 +1207,11 @@ impl<'a> GenCtx<'a> {
         if matches!(value_ty, Type::String | Type::Struct(_))
             && self.owned_heap_type(value).is_none()
         {
+            self.spill_float_regs(out);
             out.push_str(
                 "    push rax\n    mov rdi, rax\n    call __nexa_retain\n    pop rax\n",
             );
+            self.reload_float_regs(out);
         }
         out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
         if matches!(field_ty, Type::String | Type::Struct(_)) {
@@ -861,36 +1231,55 @@ impl<'a> GenCtx<'a> {
 
     /// Float half of the self-assign peephole: `x = x +/- e` becomes a
     /// load, one `addsd`/`subsd`, and a store. Unlike the integer case,
-    /// `x + 0.0` is never skipped: it flips the sign of `-0.0`.
+    /// `x + 0.0` is never skipped: it flips the sign of `-0.0`. When the
+    /// variable lives in a register, the operation runs on the register
+    /// directly (one instruction, no load/store).
     fn try_gen_float_self_assign(
         &mut self,
+        slot: usize,
         loc: &str,
         is_add: bool,
         other: &Expr,
         out: &mut String,
     ) -> bool {
         let instr = if is_add { "addsd" } else { "subsd" };
-        match const_eval(other) {
-            Some(ConstVal::Float(c)) => {
-                let label = self.label("float");
-                self.floats.push((label.clone(), c.to_bits()));
-                out.push_str(&format!(
-                    "    movsd xmm0, {loc}\n    {instr} xmm0, [rip + {label}]\n    movsd {loc}, xmm0\n"
-                ));
-                true
-            }
-            _ => {
-                self.gen_expr(other, 0, out);
-                if is_add {
-                    out.push_str(&format!(
-                        "    {instr} xmm0, {loc}\n    movsd {loc}, xmm0\n"
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "    movsd xmm1, xmm0\n    movsd xmm0, {loc}\n    subsd xmm0, xmm1\n    movsd {loc}, xmm0\n"
-                    ));
+        if let Some(reg) = self.slot_reg(slot) {
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!("    {} {}, [rip + {}]\n", instr, reg, label));
+                    true
                 }
-                true
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    out.push_str(&format!("    {} {}, xmm0\n", instr, reg));
+                    true
+                }
+            }
+        } else {
+            match const_eval(other) {
+                Some(ConstVal::Float(c)) => {
+                    let label = self.label("float");
+                    self.floats.push((label.clone(), c.to_bits()));
+                    out.push_str(&format!(
+                        "    movsd xmm0, {loc}\n    {instr} xmm0, [rip + {label}]\n    movsd {loc}, xmm0\n"
+                    ));
+                    true
+                }
+                _ => {
+                    self.gen_expr(other, 0, out);
+                    if is_add {
+                        out.push_str(&format!(
+                            "    {instr} xmm0, {loc}\n    movsd {loc}, xmm0\n"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "    movsd xmm1, xmm0\n    movsd xmm0, {loc}\n    subsd xmm0, xmm1\n    movsd {loc}, xmm0\n"
+                        ));
+                    }
+                    true
+                }
             }
         }
     }
@@ -1001,29 +1390,51 @@ impl<'a> GenCtx<'a> {
     ) -> BinaryOp {
         if let Expr::Variable { name } = left {
             if let Some(ConstVal::Int(c)) = const_eval(right) {
-                let loc = self.slot_location(self.binding(name.span));
-                out.push_str(&format!("    cmp qword ptr {}, {}\n", loc, c));
+                let slot = self.binding(name.span);
+                let loc = self.slot_location(slot);
+                out.push_str(&format!(
+                    "    cmp {}{}, {}\n",
+                    self.size_prefix(slot),
+                    loc,
+                    c
+                ));
                 return op;
             }
         }
         if let Expr::Variable { name } = right {
             if let Some(ConstVal::Int(c)) = const_eval(left) {
-                let loc = self.slot_location(self.binding(name.span));
-                out.push_str(&format!("    cmp qword ptr {}, {}\n", loc, c));
+                let slot = self.binding(name.span);
+                let loc = self.slot_location(slot);
+                out.push_str(&format!(
+                    "    cmp {}{}, {}\n",
+                    self.size_prefix(slot),
+                    loc,
+                    c
+                ));
                 return flip_cmp_op(op);
             }
         }
         if let Expr::Variable { name } = left {
-            let loc = self.slot_location(self.binding(name.span));
+            let slot = self.binding(name.span);
+            let loc = self.slot_location(slot);
             self.gen_expr(right, depth, out);
             out.push_str("    mov rbx, rax\n");
-            out.push_str(&format!("    cmp qword ptr {}, rbx\n", loc));
+            out.push_str(&format!(
+                "    cmp {}{}, rbx\n",
+                self.size_prefix(slot),
+                loc
+            ));
             return op;
         }
         if let Expr::Variable { name } = right {
-            let loc = self.slot_location(self.binding(name.span));
+            let slot = self.binding(name.span);
+            let loc = self.slot_location(slot);
             self.gen_expr(left, depth, out);
-            out.push_str(&format!("    cmp rax, qword ptr {}\n", loc));
+            out.push_str(&format!(
+                "    cmp rax, {}{}\n",
+                self.size_prefix(slot),
+                loc
+            ));
             return op;
         }
         let left_ty = self.gen_expr(left, depth, out);
@@ -1201,9 +1612,19 @@ impl<'a> GenCtx<'a> {
 
     fn gen_ui_handler(&mut self, info: &UiHandlerInfo, index: usize, out: &mut String) {
         out.push_str(&format!("__nexa_ui_handler_{}:\n", index));
+        // Registers this handler's slots use (parameter included).
+        let mut slots = self.slots_in_stmts(&info.body.statements);
+        if let Some((param, _)) = &info.param {
+            slots.insert(self.binding(param.span));
+        }
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        let saved = Self::push_callee_saved(&int_regs_used, out);
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
         self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
         let mut owned_slots = Vec::new();
         if let Some((param, ty)) = &info.param {
             // The runtime passes the event value in rdi (string pointer or
@@ -1212,8 +1633,16 @@ impl<'a> GenCtx<'a> {
             if matches!(ty, Type::String | Type::Struct(_)) {
                 owned_slots.push(slot);
             }
-            let off = self.offset(slot);
-            out.push_str(&format!("    mov [rbp - {}], rdi\n", off));
+            if let Some(reg) = self.slot_reg(slot) {
+                if *ty == Type::Float {
+                    out.push_str(&format!("    movq {}, rdi\n", reg));
+                } else {
+                    out.push_str(&format!("    mov {}, rdi\n", reg));
+                }
+            } else {
+                let off = self.offset(slot);
+                out.push_str(&format!("    mov [rbp - {}], rdi\n", off));
+            }
         }
         let ret_label = format!("__nexa_ui_handler_{}_ret", index);
         self.return_label = Some(ret_label.clone());
@@ -1228,8 +1657,12 @@ impl<'a> GenCtx<'a> {
         out.push_str(&format!("{}:\n", ret_label));
         owned_slots.extend(self.owned_slots_in_stmts(&info.body.statements));
         self.release_owned_slots(&owned_slots, out);
-        out.push_str("    leave\n    ret\n");
+        out.push_str("    leave\n");
+        Self::pop_callee_saved(&saved, out);
+        out.push_str("    ret\n");
         self.return_label = None;
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
     }
 
     /// The render function: prints the snapshot (headless backend) and
@@ -1678,7 +2111,9 @@ impl<'a> GenCtx<'a> {
                     if matches!(ty, Type::String | Type::Struct(_))
                         && self.owned_heap_type(expr).is_none()
                     {
+                        self.spill_float_regs(out);
                         out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
+                        self.reload_float_regs(out);
                     }
                 }
                 if let Some(label) = &self.return_label {
@@ -1727,6 +2162,12 @@ impl<'a> GenCtx<'a> {
                             "    mov rax, [rip + __nexa_ui_state + {}]\n",
                             slot * 8
                         ));
+                    }
+                } else if let Some(reg) = self.slot_reg(slot) {
+                    if result_ty == Type::Float {
+                        out.push_str(&format!("    movsd xmm0, {}\n", reg));
+                    } else {
+                        out.push_str(&format!("    mov rax, {}\n", reg));
                     }
                 } else {
                     let off = self.offset(slot);
@@ -1841,19 +2282,24 @@ impl<'a> GenCtx<'a> {
                     let right_owns = self.expr_owns_string(right);
                     match op {
                         BinaryOp::Add => {
+                            self.spill_float_regs(out);
                             out.push_str(
                                 "    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_concat\n",
                             );
+                            self.reload_float_regs(out);
                         }
                         BinaryOp::Equal | BinaryOp::NotEqual => {
+                            self.spill_float_regs(out);
                             out.push_str(
                                 "    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_str_eq\n",
                             );
+                            self.reload_float_regs(out);
                         }
                         _ => unreachable!("string ordering rejected by semantics"),
                     }
                     if left_owns || right_owns {
                         out.push_str("    push rax\n");
+                        self.spill_float_regs(out);
                         if left_owns {
                             out.push_str(&format!(
                                 "    mov rdi, [rbp - {}]\n    call __nexa_release\n",
@@ -1863,6 +2309,7 @@ impl<'a> GenCtx<'a> {
                         if right_owns {
                             out.push_str("    mov rdi, rbx\n    call __nexa_release\n");
                         }
+                        self.reload_float_regs(out);
                         out.push_str("    pop rax\n");
                     }
                     if *op == BinaryOp::NotEqual {
@@ -1879,7 +2326,9 @@ impl<'a> GenCtx<'a> {
                         BinaryOp::Div => out.push_str("    divsd xmm0, xmm1\n"),
                         BinaryOp::Mod => {
                             // fmod is provided by libm; keep the call ABI aligned.
+                            self.spill_float_regs(out);
                             out.push_str("    call fmod\n");
+                            self.reload_float_regs(out);
                         }
                         _ => {
                             let false_lbl = self.label("cmp_false");
@@ -1912,10 +2361,14 @@ impl<'a> GenCtx<'a> {
                         "    imul rax, rbx\n    jo __nexa_int_overflow\n",
                     ),
                     BinaryOp::Div => {
-                        out.push_str("    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_div\n")
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_div\n");
+                        self.reload_float_regs(out);
                     }
                     BinaryOp::Mod => {
-                        out.push_str("    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_mod\n")
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_mod\n");
+                        self.reload_float_regs(out);
                     }
                     _ => unreachable!("integer comparisons use the peephole path"),
                 }
@@ -1938,6 +2391,7 @@ impl<'a> GenCtx<'a> {
 
                 if callee.name == "print" {
                     let ty = self.gen_expr(&args[0], depth, out);
+                    self.spill_float_regs(out);
                     match ty {
                         Type::Float => out.push_str("    call __nexa_print_float\n"),
                         Type::String => {
@@ -1957,6 +2411,7 @@ impl<'a> GenCtx<'a> {
                         }
                         _ => out.push_str("    mov rdi, rax\n    call __nexa_print_int\n"),
                     }
+                    self.reload_float_regs(out);
                     out.push_str("    xor eax, eax\n");
                     return Type::Void;
                 }
@@ -1967,7 +2422,9 @@ impl<'a> GenCtx<'a> {
                     let arg_ty = self.gen_expr(&args[0], depth, out);
                     match arg_ty {
                         Type::String => {
+                            self.spill_float_regs(out);
                             out.push_str("    mov rdi, rax\n    call strlen\n");
+                            self.reload_float_regs(out);
                         }
                         _ => {
                             out.push_str("    mov rax, [rax - 24]\n");
@@ -1993,7 +2450,9 @@ impl<'a> GenCtx<'a> {
                 // the caller's buffer: retain it, so the callee's exit
                 // release does not free the caller's value. A fresh heap
                 // value (a concatenation, a struct literal) is transferred
-                // to the callee, which releases it at exit.
+                // to the callee, which releases it at exit. Spill the
+                // float registers first: the retain calls may clobber them.
+                self.spill_float_regs(out);
                 for (i, (arg, ty)) in args.iter().zip(sig.params.iter()).enumerate() {
                     if matches!(ty, Type::String | Type::Struct(_))
                         && self.owned_heap_type(arg).is_none()
@@ -2045,6 +2504,7 @@ impl<'a> GenCtx<'a> {
                     "    call {}\n",
                     Self::action_label(&callee.name, overloads.len(), target)
                 ));
+                self.reload_float_regs(out);
                 // A void action leaves nothing in rax; a valued action
                 // leaves its result in rax (or xmm0 for Float), so only
                 // zero it for void calls.
@@ -2061,10 +2521,12 @@ impl<'a> GenCtx<'a> {
                 // are evaluated at depth + 1.
                 let nfields = self.analyzed.structs[&name.name].fields.len();
                 let size = 8 + 8 * nfields;
+                self.spill_float_regs(out);
                 out.push_str(&format!(
                     "    mov edi, {}\n    call __nexa_alloc_struct\n",
                     size
                 ));
+                self.reload_float_regs(out);
                 let temp = self.temp_offset(depth);
                 out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
                 for (i, (_, value)) in fields.iter().enumerate() {
@@ -2072,9 +2534,11 @@ impl<'a> GenCtx<'a> {
                     if matches!(field_ty, Type::String | Type::Struct(_))
                         && self.owned_heap_type(value).is_none()
                     {
+                        self.spill_float_regs(out);
                         out.push_str(
                             "    push rax\n    mov rdi, rax\n    call __nexa_retain\n    pop rax\n",
                         );
+                        self.reload_float_regs(out);
                     }
                     out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
                     let off = 8 + 8 * i;
@@ -2131,7 +2595,9 @@ impl<'a> GenCtx<'a> {
                     store_temp(out, &ty, temp);
                 }
                 let n = elements.len();
+                self.spill_float_regs(out);
                 out.push_str(&format!("    mov edi, {}\n    call malloc\n", 24 + n * 8));
+                self.reload_float_regs(out);
                 out.push_str(&format!("    mov qword ptr [rax], {}\n", n));
                 out.push_str(&format!("    mov qword ptr [rax + 8], {}\n", n));
                 out.push_str("    mov qword ptr [rax + 16], 0\n");
