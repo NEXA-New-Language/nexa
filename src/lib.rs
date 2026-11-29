@@ -14,7 +14,40 @@ pub mod types;
 pub mod ui;
 pub mod vm;
 
-use codegen::X86_64CodeGen;
+use codegen::{AArch64CodeGen, Win64CodeGen, X86_64CodeGen};
+
+/// Compilation target. The default is the host x86-64; `Aarch64` emits
+/// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
+/// the `NEXA_AARCH64_CC` environment variable (default
+/// `aarch64-linux-gnu-gcc`) and the sysroot named by
+/// `NEXA_AARCH64_SYSROOT` when set. `Win64` emits Windows x86-64 code
+/// (PE32+), linked with the MinGW cross-compiler named by
+/// `NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    X86_64,
+    Aarch64,
+    Win64,
+}
+
+impl Target {
+    pub fn from_str(s: &str) -> Option<Target> {
+        match s {
+            "x86_64" | "x86_64-linux-gnu" | "x86-64" => Some(Target::X86_64),
+            "aarch64" | "aarch64-linux-gnu" | "arm64" => Some(Target::Aarch64),
+            "win64" | "x86_64-windows" | "windows" => Some(Target::Win64),
+            _ => None,
+        }
+    }
+
+    pub fn triple(&self) -> &'static str {
+        match self {
+            Target::X86_64 => "x86_64-linux-gnu",
+            Target::Aarch64 => "aarch64-linux-gnu",
+            Target::Win64 => "x86_64-windows",
+        }
+    }
+}
 use diagnostics::Diagnostic;
 use semantics::SemanticAnalyzer;
 use std::fs;
@@ -54,11 +87,31 @@ pub fn source_has_ui_app(source: &str) -> bool {
 }
 
 pub fn compile_to_assembly(file_name: &str, source: &str) -> Result<String, Diagnostic> {
+    compile_to_assembly_for_target(file_name, source, Target::X86_64)
+}
+
+pub fn compile_to_assembly_for_target(
+    file_name: &str,
+    source: &str,
+    target: Target,
+) -> Result<String, Diagnostic> {
     let program = parse_source(file_name, source)?;
     let mut analyzer = SemanticAnalyzer::new(file_name);
     let analyzed = analyzer.analyze_program(&program)?;
-    let codegen = X86_64CodeGen::new();
-    Ok(codegen.generate_analyzed(&analyzed))
+    match target {
+        Target::X86_64 => {
+            let codegen = X86_64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Aarch64 => {
+            let codegen = AArch64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Win64 => {
+            let codegen = Win64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+    }
 }
 
 pub fn compile_to_binary(
@@ -66,9 +119,18 @@ pub fn compile_to_binary(
     source: &str,
     output_path: &str,
 ) -> Result<(), Diagnostic> {
+    compile_to_binary_for_target(file_name, source, output_path, Target::X86_64)
+}
+
+pub fn compile_to_binary_for_target(
+    file_name: &str,
+    source: &str,
+    output_path: &str,
+    target: Target,
+) -> Result<(), Diagnostic> {
     let ui = source_has_ui_app(source);
-    let asm_code = compile_to_assembly(file_name, source)?;
-    link_asm(file_name, &asm_code, output_path, ui)
+    let asm_code = compile_to_assembly_for_target(file_name, source, target)?;
+    link_asm_for_target(file_name, &asm_code, output_path, ui, target)
 }
 
 /// Render a diagnostic against the source of the file it names. The entry
@@ -88,17 +150,45 @@ pub fn render_diagnostic(diag: &Diagnostic, entry_source: &str, entry_path: &Pat
 /// Analyze and generate assembly from an already-loaded program (imports
 /// resolved by the module loader).
 pub fn compile_program_to_assembly(program: &Program, file_name: &str) -> Result<String, Diagnostic> {
+    compile_program_to_assembly_for_target(program, file_name, Target::X86_64)
+}
+
+pub fn compile_program_to_assembly_for_target(
+    program: &Program,
+    file_name: &str,
+    target: Target,
+) -> Result<String, Diagnostic> {
     let mut analyzer = SemanticAnalyzer::new(file_name);
     let analyzed = analyzer.analyze_program(program)?;
-    let codegen = X86_64CodeGen::new();
-    Ok(codegen.generate_analyzed(&analyzed))
+    match target {
+        Target::X86_64 => {
+            let codegen = X86_64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Aarch64 => {
+            let codegen = AArch64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::Win64 => {
+            let codegen = Win64CodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+    }
 }
 
 /// Load a program from a file (resolving its imports) and compile it to
 /// assembly.
 pub fn compile_file_to_assembly(path: &Path, ctx: &imports::ImportContext) -> Result<String, Diagnostic> {
+    compile_file_to_assembly_for_target(path, ctx, Target::X86_64)
+}
+
+pub fn compile_file_to_assembly_for_target(
+    path: &Path,
+    ctx: &imports::ImportContext,
+    target: Target,
+) -> Result<String, Diagnostic> {
     let program = imports::load_program(path, ctx)?;
-    compile_program_to_assembly(&program, &path.display().to_string())
+    compile_program_to_assembly_for_target(&program, &path.display().to_string(), target)
 }
 
 /// Load a program from a file (resolving its imports) and compile it to a
@@ -109,11 +199,20 @@ pub fn compile_file_to_binary(
     output_path: &str,
     ctx: &imports::ImportContext,
 ) -> Result<(), Diagnostic> {
+    compile_file_to_binary_for_target(path, output_path, ctx, Target::X86_64)
+}
+
+pub fn compile_file_to_binary_for_target(
+    path: &Path,
+    output_path: &str,
+    ctx: &imports::ImportContext,
+    target: Target,
+) -> Result<(), Diagnostic> {
     let file_name = path.display().to_string();
     let program = imports::load_program(path, ctx)?;
     let ui = ui::is_ui_program(&program);
-    let asm_code = compile_program_to_assembly(&program, &file_name)?;
-    link_asm(&file_name, &asm_code, output_path, ui)
+    let asm_code = compile_program_to_assembly_for_target(&program, &file_name, target)?;
+    link_asm_for_target(&file_name, &asm_code, output_path, ui, target)
 }
 
 /// Analyze a program loaded from a file (resolving its imports).
@@ -141,6 +240,16 @@ fn link_asm(
     output_path: &str,
     ui: bool,
 ) -> Result<(), Diagnostic> {
+    link_asm_for_target(file_name, asm_code, output_path, ui, Target::X86_64)
+}
+
+fn link_asm_for_target(
+    file_name: &str,
+    asm_code: &str,
+    output_path: &str,
+    ui: bool,
+    target: Target,
+) -> Result<(), Diagnostic> {
     if let Some(parent) = std::path::Path::new(output_path).parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -166,7 +275,7 @@ fn link_asm(
         )
     })?;
 
-    let result = link_native_binary(Path::new(&temp_asm), Path::new(output_path), ui, &[]);
+    let result = link_native_binary_for_target(Path::new(&temp_asm), Path::new(output_path), ui, &[], target);
     let _ = fs::remove_file(&temp_asm);
 
     result.map_err(|msg| {
@@ -192,6 +301,21 @@ pub fn link_native_binary(
     ui: bool,
     extra_cc_args: &[&str],
 ) -> Result<(), String> {
+    link_native_binary_for_target(asm_path, output_path, ui, extra_cc_args, Target::X86_64)
+}
+
+/// Link with an explicit target. For `Aarch64` the cross-compiler comes
+/// from `NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) and the
+/// sysroot from `NEXA_AARCH64_SYSROOT` when set; the cross tools also need
+/// their host libraries (e.g. libopcodes/libbfd) on `LD_LIBRARY_PATH`,
+/// which the caller sets up.
+pub fn link_native_binary_for_target(
+    asm_path: &Path,
+    output_path: &Path,
+    ui: bool,
+    extra_cc_args: &[&str],
+    target: Target,
+) -> Result<(), String> {
     let runtime_path: Option<PathBuf> = if ui {
         let path = PathBuf::from(format!("{}.nexa-ui-runtime.c", output_path.display()));
         fs::write(&path, ui::RUNTIME_C)
@@ -201,7 +325,7 @@ pub fn link_native_binary(
         None
     };
 
-    let result = link_attempt(asm_path, runtime_path.as_deref(), output_path, extra_cc_args, true);
+    let result = link_attempt(asm_path, runtime_path.as_deref(), output_path, extra_cc_args, true, target);
 
     if let Some(path) = &runtime_path {
         let _ = fs::remove_file(path);
@@ -215,14 +339,40 @@ fn link_attempt(
     output_path: &Path,
     extra_cc_args: &[&str],
     with_gtk: bool,
+    target: Target,
 ) -> Result<(), String> {
-    let mut args: Vec<String> = vec![
-        // Position-independent executable with full RELRO and an
-        // immediate binding of lazy symbols (hardening; see README).
-        "-pie".to_string(),
-        "-fPIE".to_string(),
-        "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
-    ];
+    // The C compiler that assembles and links. For AArch64 this is the
+    // cross-compiler (plus its sysroot); for Win64 the MinGW cross-compiler;
+    // for x86-64 it is the host `cc`.
+    let (cc, sysroot): (String, Option<String>) = match target {
+        Target::X86_64 => ("cc".to_string(), None),
+        Target::Aarch64 => (
+            std::env::var("NEXA_AARCH64_CC")
+                .unwrap_or_else(|_| "aarch64-linux-gnu-gcc".to_string()),
+            std::env::var("NEXA_AARCH64_SYSROOT").ok(),
+        ),
+        Target::Win64 => (
+            std::env::var("NEXA_WIN64_CC")
+                .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc-posix".to_string()),
+            None,
+        ),
+    };
+    // The Linux-only hardening flags (PIE, full RELRO, noexecstack) do not
+    // apply to a Windows PE link; MinGW handles the PE executable.
+    let mut args: Vec<String> = if target == Target::Win64 {
+        vec![]
+    } else {
+        vec![
+            // Position-independent executable with full RELRO and an
+            // immediate binding of lazy symbols (hardening; see README).
+            "-pie".to_string(),
+            "-fPIE".to_string(),
+            "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
+        ]
+    };
+    if let Some(root) = &sysroot {
+        args.push(format!("--sysroot={}", root));
+    }
     args.extend(extra_cc_args.iter().map(|a| a.to_string()));
     if let Some(runtime) = runtime_path {
         if !with_gtk {
@@ -238,10 +388,10 @@ fn link_attempt(
         args.extend(gtk_link_args());
     }
 
-    let output = Command::new("cc")
+    let output = Command::new(&cc)
         .args(&args)
         .output()
-        .map_err(|e| format!("Failed to invoke linker 'cc': {}", e))?;
+        .map_err(|e| format!("Failed to invoke linker '{}': {}", cc, e))?;
 
     if output.status.success() {
         return Ok(());
@@ -257,7 +407,7 @@ fn link_attempt(
             || stderr.contains("pango")
             || stderr.contains("cannot find -l"))
     {
-        return link_attempt(asm_path, runtime_path, output_path, extra_cc_args, false);
+        return link_attempt(asm_path, runtime_path, output_path, extra_cc_args, false, target);
     }
     Err(format!(
         "Linker failed to generate native binary.{}",
