@@ -1,15 +1,17 @@
 # NEXA
 
 NEXA is a small, statically checked language that compiles directly to native
-x86-64 Linux executables. The compiler is written in Rust and emits GNU as
-Intel-syntax assembly; there is no interpreter or bytecode VM in the execution
-path.
+executables. The compiler is written in Rust and emits GNU as Intel-syntax
+assembly; there is no interpreter or bytecode VM in the execution path.
+Version 1.1 targets x86-64 Linux, ARM Linux, Windows x86-64, and Intel Mac.
 
 ## Requirements
 
 - Rust 1.85 or newer (the dependency graph uses edition 2024).
 - A C toolchain (`cc`, assembler, linker) and libc/libm development files.
-- Linux x86-64 for generated binaries.
+- Linux x86-64 to run the compiler. Generated binaries can also target
+  ARM Linux, Windows x86-64, and Intel Mac (see the target sections below);
+  cross-linking needs the matching toolchain.
 
 ## Installation
 
@@ -24,6 +26,9 @@ Downloads the latest release from
 verifies its SHA-256 checksum, and installs `nexa` into `~/.cargo/bin`.
 If no prebuilt binary is available yet, it builds from source
 automatically. `./install.sh --from-source` always builds from source.
+Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
+Intel Mac) are on the Releases page; `install.sh` currently only
+downloads the Linux x86-64 one.
 
 **From source:**
 
@@ -46,8 +51,12 @@ git push origin v1.0.0
 ```
 
 `.github/workflows/release.yml` builds the release compiler, runs the
-full test suite, and uploads `nexa-<version>-x86_64-linux.tar.gz` (plus
-its `.sha256`) to the GitHub Release for that tag.
+full test suite, and uploads the prebuilt binaries for all four targets
+to the GitHub Release for that tag:
+`nexa-<version>-x86_64-linux.tar.gz`,
+`nexa-<version>-aarch64-linux.tar.gz`,
+`nexa-<version>-x86_64-windows.zip`, and
+`nexa-<version>-x86_64-macos.tar.gz` (each plus its `.sha256`).
 
 ## Build the compiler
 
@@ -423,7 +432,7 @@ native UI runtime (`src/ui/runtime.c`), not HTML/CSS/JS and not a browser:
 
 ## Native runtime behavior
 
-Generated programs use the System V AMD64 ABI. The backend maintains 16-byte
+Generated programs on x86-64 Linux use the System V AMD64 ABI. The backend maintains 16-byte
 stack alignment, supports integer and floating-point register/stack arguments,
 and emits runtime helpers for:
 
@@ -433,8 +442,9 @@ and emits runtime helpers for:
 - Floating-point remainder via `fmod`.
 - Printing integers, floats, strings, and booleans.
 
-String concatenation allocates native heap memory; allocations are reclaimed by
-the operating system when the process exits.
+Heap strings and structs are reference counted and freed when their count
+reaches 0 (see Memory freeing); arrays are not reference counted yet and
+are reclaimed by the operating system when the process exits.
 
 The backend also applies a small set of safe optimizations at code
 generation time:
@@ -495,15 +505,17 @@ UI counter example.
 `nexa.toml` and `nexa.lock` are preserved. Local path dependencies are resolved
 transitively, cycle-checked, version-checked when a version is supplied, and
 verified against `nexa.lock` during builds. Remote registry dependencies are not
-available in this 1.0 implementation and produce an explicit error. The current
-grammar does not define an `import`/module syntax, so dependency source files are
-not automatically merged into the entry program.
+available in the current implementation and produce an explicit error.
+`import mylib` resolves a package dependency to its entry file and merges its
+source into the program (see Modules (import)).
 
 ## Repository layout
 
 - `src/syntax`: lexer, tokens, AST, parser.
 - `src/semantics`: scope/type checking and typed analysis output.
-- `src/codegen`: x86-64 native assembly backend and runtime helpers.
+- `src/codegen`: native assembly backends (x86-64 Linux, AArch64,
+  Windows x86-64, Intel Mac) and runtime helpers.
+- `src/imports.rs`: the `import` loader.
 - `src/ui`: NEXA UI 1.0 support and the native UI runtime (`runtime.c`).
 - `src/project`: manifest, lockfile, dependency resolution, builder, templates.
 - `src/cli`: project command handlers.
