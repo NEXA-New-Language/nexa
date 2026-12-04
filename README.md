@@ -231,7 +231,8 @@ variables in callee-saved `x19`–`x22`, the first four float variables in
 callee-saved `d8`–`d11`, and the same string/array/struct heap layouts, so
 programs behave identically on both targets. The constant-divisor strength
 reduction is not ported yet (ARM always calls the `__nexa_div` /
-`__nexa_mod` helpers), and UI programs are not supported on AArch64 yet.
+`__nexa_mod` helpers), and UI programs are supported on AArch64 since
+PR #17 (headless UI tests pass under QEMU).
 
 Select the target through the library API
 (`compile_to_binary_for_target(..., Target::Aarch64)`); the CLI
