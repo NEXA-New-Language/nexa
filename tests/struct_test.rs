@@ -195,7 +195,7 @@ fn struct_with_float_and_bool_fields() {
         "struct Rect {\n    w: Float\n    h: Float\n    filled: Bool\n}\nvar r = Rect { w: 2.5, h: 4.0, filled: true }\nprint(r.w)\nprint(r.h)\nprint(r.filled)\nr.w = 3.5\nr.filled = false\nprint(r.w)\nprint(r.filled)\n",
     );
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "2.5\n4\ntrue\n3.5\nfalse\n");
+    assert_eq!(stdout(&out), "2.5\n4.0\ntrue\n3.5\nfalse\n");
 }
 
 #[test]
@@ -305,17 +305,117 @@ fn rejects_wrong_field_type_and_unknown_field() {
 }
 
 #[test]
-fn rejects_print_and_compare_struct() {
-    rejects(
+fn print_struct_shows_fields() {
+    let out = run_native(
         "print_struct",
-        &format!("{}let p = Point {{ x: 1, y: 2 }}\nprint(p)\n", POINT),
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar p = Point { x: 1, y: 2.0 }\nprint(p)\n",
     );
-    rejects(
-        "compare_struct",
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "Point{x: 1, y: 2.0}\n");
+}
+
+#[test]
+fn print_struct_with_string_and_bool_fields() {
+    let out = run_native(
+        "print_struct_str_bool",
+        "struct Point {\n    x: Int\n    y: Float\n    label: String\n    on: Bool\n}\nvar p = Point { x: 1, y: 2.0, label: \"hi\", on: true }\nprint(p)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "Point{x: 1, y: 2.0, label: hi, on: true}\n");
+}
+
+#[test]
+fn print_nested_struct() {
+    let out = run_native(
+        "print_nested",
+        "struct Point {\n    x: Int\n    y: Int\n}\nstruct Line {\n    a: Point\n    b: Point\n}\nvar p = Point { x: 1, y: 2 }\nvar q = Point { x: 3, y: 4 }\nvar l = Line { a: p, b: q }\nprint(l)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        stdout(&out),
+        "Line{a: Point{x: 1, y: 2}, b: Point{x: 3, y: 4}}\n"
+    );
+}
+
+#[test]
+fn print_struct_literal_directly() {
+    // A struct literal printed directly is an owned temporary: print
+    // borrows it, then it is released.
+    let out = run_native(
+        "print_literal",
+        "struct Point {\n    x: Int\n    y: Float\n}\nprint(Point { x: 5, y: 6.0 })\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "Point{x: 5, y: 6.0}\n");
+}
+
+#[test]
+fn struct_equality_and_inequality() {
+    let out = run_native(
+        "struct_eq",
         &format!(
-            "{}let p = Point {{ x: 1, y: 2 }}\nlet q = Point {{ x: 1, y: 2 }}\nprint(p == q)\n",
+            "{}var p = Point {{ x: 1, y: 2 }}\nvar q = Point {{ x: 1, y: 2 }}\nvar r = Point {{ x: 1, y: 3 }}\nvar s = Point {{ x: 9, y: 2 }}\nprint(p == q)\nprint(p == r)\nprint(p == s)\nprint(p != r)\nprint(p != q)\n",
             POINT
         ),
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "true\nfalse\nfalse\ntrue\nfalse\n");
+}
+
+#[test]
+fn struct_equality_float_field_and_last_field() {
+    let out = run_native(
+        "struct_eq_float",
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar p = Point { x: 1, y: 2.0 }\nvar q = Point { x: 1, y: 2.0 }\nvar r = Point { x: 1, y: 3.0 }\nprint(p == q)\nprint(p == r)\nprint(p != r)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "true\nfalse\ntrue\n");
+}
+
+#[test]
+fn struct_equality_string_field_by_value() {
+    // String fields compare by content, not by pointer: the second
+    // struct's label is a fresh concatenation with the same text.
+    let out = run_native(
+        "struct_eq_str",
+        "struct Tag {\n    label: String\n    n: Int\n}\nvar a = Tag { label: \"hi\", n: 1 }\nvar b = Tag { label: \"h\" + \"i\", n: 1 }\nvar c = Tag { label: \"bye\", n: 1 }\nprint(a == b)\nprint(a == c)\nprint(a != c)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "true\nfalse\ntrue\n");
+}
+
+#[test]
+fn struct_equality_nan_float_field() {
+    // NaN != NaN, so a struct holding a NaN float field is not equal
+    // even to itself.
+    let out = run_native(
+        "struct_eq_nan",
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar nan = 0.0 / 0.0\nvar p = Point { x: 1, y: nan }\nprint(p == p)\nprint(p != p)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "false\ntrue\n");
+}
+
+#[test]
+fn struct_equality_literal_operands() {
+    // Struct literals as comparison operands are owned temporaries and
+    // are released after the comparison.
+    let out = run_native(
+        "struct_eq_lit",
+        &format!(
+            "{}var p = Point {{ x: 1, y: 2 }}\nprint(Point {{ x: 1, y: 2 }} == p)\nprint(Point {{ x: 1, y: 9 }} == p)\n",
+            POINT
+        ),
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "true\nfalse\n");
+}
+
+#[test]
+fn rejects_struct_vs_different_type_compare() {
+    rejects(
+        "compare_diff_struct",
+        "struct Point {\n    x: Int\n    y: Int\n}\nstruct Pair {\n    x: Int\n    y: Int\n}\nvar p = Point { x: 1, y: 2 }\nvar q = Pair { x: 1, y: 2 }\nprint(p == q)\n",
     );
 }
 
@@ -329,4 +429,17 @@ fn rejects_duplicate_struct_and_unknown_type() {
         "unknown_type",
         "struct Thing {\n    x: Missing\n}\n",
     );
+}
+
+#[test]
+fn struct_field_from_literal_is_owned() {
+    // A heap field loaded out of a fresh struct literal is owned by
+    // the caller: the literal is released right after the load, so the
+    // field is retained first.
+    let out = run_native(
+        "field_lit_owned",
+        "struct Box {\n    label: String\n}\nprint(Box { label: \"a\" + \"b\" }.label)\nvar s = Box { label: \"a\" + \"b\" }.label\nprint(s)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "ab\nab\n");
 }

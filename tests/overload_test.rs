@@ -103,7 +103,7 @@ fn float_and_int_overloads() {
         "action show(x) {\n    print(x + 1)\n}\naction show(x) {\n    print(x + 1.5)\n}\nshow(5)\nshow(2.5)\n",
     );
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "6\n4\n");
+    assert_eq!(stdout(&out), "6\n4.0\n");
 }
 
 #[test]
@@ -180,4 +180,61 @@ fn rejects_wrong_arity() {
 #[test]
 fn rejects_undefined_action() {
     rejects("print(1)\nnosuch(2)\n");
+}
+
+#[test]
+fn two_param_int_float_overloads_natural_bodies() {
+    // The v1.1 limitation: two-parameter Int vs Float overloads with
+    // natural bodies (`return a + b`, nothing pinning a parameter) were
+    // always ambiguous. The call-site types now split them.
+    let out = run_native(
+        "add_natural",
+        "action add(a, b) {\n    return a + b\n}\naction add(a, b) {\n    return a + b\n}\nprint(add(2, 3))\nprint(add(1.5, 2.5))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "5\n4.0\n");
+}
+
+#[test]
+fn two_param_overloads_typed_variables() {
+    let out = run_native(
+        "add_vars",
+        "action add(a, b) {\n    return a + b\n}\naction add(a, b) {\n    return a + b\n}\nlet a = 2\nlet b = 3\nlet c = 1.5\nlet d = 2.5\nprint(add(a, b))\nprint(add(c, d))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "5\n4.0\n");
+}
+
+#[test]
+fn two_param_overloads_single_call_only() {
+    // Only the Int side is ever called: the Float overload is never
+    // pinned, so it must not be reported as a duplicate of the winner.
+    let out = run_native(
+        "add_one_call",
+        "action add(a, b) {\n    return a + b\n}\naction add(a, b) {\n    return a + b\n}\nprint(add(2, 3))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "5\n");
+}
+
+#[test]
+fn two_param_overloads_with_point_overload() {
+    // Demo 07-combined, without the body-pinning workaround (`var x =
+    // a + 0` / `+ 0.0`): the Point overload and the two natural numeric
+    // overloads resolve from the call sites alone.
+    let out = run_native(
+        "add_point",
+        "struct Point { x: Int, y: Int }\naction add(a, b) {\n    return Point { x: a.x + b.x, y: a.y + b.y }\n}\naction add(a, b) {\n    return a + b\n}\naction add(a, b) {\n    return a + b\n}\nprint(add(2, 3))\nprint(add(1.5, 2.5))\nvar p = add(Point { x: 1, y: 2 }, Point { x: 10, y: 20 })\nprint(p.x)\nprint(p.y)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "5\n4.0\n11\n22\n");
+}
+
+#[test]
+fn rejects_two_param_mixed_args() {
+    // (2, 2.5) cannot match either overload: the parameters are linked
+    // by `a + b`, so one call cannot pin them to two types at once.
+    rejects(
+        "action add(a, b) {\n    return a + b\n}\naction add(a, b) {\n    return a + b\n}\nprint(add(2, 2.5))\n",
+    );
 }

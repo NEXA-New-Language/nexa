@@ -125,7 +125,7 @@ print(len(temps))
 "#,
     );
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "b\n3\n4\n2\n");
+    assert_eq!(stdout(&out), "b\n3\n4.0\n2\n");
 }
 
 #[test]

@@ -110,7 +110,7 @@ fn float_loop_under_qemu() {
         eprintln!("no ARM toolchain; skipping");
         return;
     };
-    assert_eq!(out, "5\n10\n");
+    assert_eq!(out, "5.0\n10\n");
 }
 
 #[test]
@@ -292,6 +292,151 @@ fn ui_form_typing_and_toggle_under_qemu() {
     assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
 }
 
+// ---- Struct print / compare (Phase 1 fix 3) ----
+// Mirrors the new tests in tests/struct_test.rs: struct values print as
+// `Point{x: 1, y: 2.0}` and compare field-wise (NaN != NaN, string
+// fields by value, literals as owned temporaries).
+
+const STRUCT_POINT: &str = "struct Point {\n    x: Int\n    y: Int\n}\n";
+
+#[test]
+fn struct_print_and_eq_helpers_emitted() {
+    let out = asm("struct Point {\n    x: Int\n    y: Float\n}\nvar p = Point { x: 1, y: 2.0 }\nprint(p)\nprint(p == p)\n");
+    for want in [
+        "__nexa_print_Point:",
+        "__nexa_struct_eq_Point:",
+        "__nexa_format_float:",
+        ".LC_fmt_str:",
+        ".LC_struct_null:",
+        ".LC_fmt_int_plain:",
+        "bl __nexa_print_Point",
+        "bl __nexa_struct_eq_Point",
+        "bl putchar",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // One struct only here, but the release helper labels must be
+    // per-struct: two structs must assemble, not collide on `.Lrel_done`.
+    let out = asm("struct Point {\n    x: Int\n    y: Int\n}\nstruct Line {\n    a: Point\n    b: Point\n}\nvar l = Line { a: Point { x: 1, y: 2 }, b: Point { x: 3, y: 4 } }\nprint(l)\n");
+    assert!(out.contains("__nexa_print_Line:"), "expected Line print helper");
+    assert!(out.contains(".Lrel_Point_done:"), "expected per-struct release label");
+    assert!(out.contains(".Lrel_Line_done:"), "expected per-struct release label");
+}
+
+#[test]
+fn struct_print_shows_fields_under_qemu() {
+    let Some(out) = stdout(
+        "arm_print_struct",
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar p = Point { x: 1, y: 2.0 }\nprint(p)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Point{x: 1, y: 2.0}\n");
+}
+
+#[test]
+fn struct_print_string_and_bool_fields_under_qemu() {
+    let Some(out) = stdout(
+        "arm_print_struct_str_bool",
+        "struct Point {\n    x: Int\n    y: Float\n    label: String\n    on: Bool\n}\nvar p = Point { x: 1, y: 2.0, label: \"hi\", on: true }\nprint(p)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Point{x: 1, y: 2.0, label: hi, on: true}\n");
+}
+
+#[test]
+fn struct_print_nested_under_qemu() {
+    let Some(out) = stdout(
+        "arm_print_nested",
+        "struct Point {\n    x: Int\n    y: Int\n}\nstruct Line {\n    a: Point\n    b: Point\n}\nvar p = Point { x: 1, y: 2 }\nvar q = Point { x: 3, y: 4 }\nvar l = Line { a: p, b: q }\nprint(l)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Line{a: Point{x: 1, y: 2}, b: Point{x: 3, y: 4}}\n");
+}
+
+#[test]
+fn struct_print_literal_directly_under_qemu() {
+    let Some(out) = stdout(
+        "arm_print_literal",
+        "struct Point {\n    x: Int\n    y: Float\n}\nprint(Point { x: 5, y: 6.0 })\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Point{x: 5, y: 6.0}\n");
+}
+
+#[test]
+fn struct_equality_and_inequality_under_qemu() {
+    let Some(out) = stdout(
+        "arm_struct_eq",
+        &format!(
+            "{}var p = Point {{ x: 1, y: 2 }}\nvar q = Point {{ x: 1, y: 2 }}\nvar r = Point {{ x: 1, y: 3 }}\nvar s = Point {{ x: 9, y: 2 }}\nprint(p == q)\nprint(p == r)\nprint(p == s)\nprint(p != r)\nprint(p != q)\n",
+            STRUCT_POINT
+        ),
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "true\nfalse\nfalse\ntrue\nfalse\n");
+}
+
+#[test]
+fn struct_equality_float_field_and_last_field_under_qemu() {
+    let Some(out) = stdout(
+        "arm_struct_eq_float",
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar p = Point { x: 1, y: 2.0 }\nvar q = Point { x: 1, y: 2.0 }\nvar r = Point { x: 1, y: 3.0 }\nprint(p == q)\nprint(p == r)\nprint(p != r)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "true\nfalse\ntrue\n");
+}
+
+#[test]
+fn struct_equality_string_field_by_value_under_qemu() {
+    let Some(out) = stdout(
+        "arm_struct_eq_str",
+        "struct Tag {\n    label: String\n    n: Int\n}\nvar a = Tag { label: \"hi\", n: 1 }\nvar b = Tag { label: \"h\" + \"i\", n: 1 }\nvar c = Tag { label: \"bye\", n: 1 }\nprint(a == b)\nprint(a == c)\nprint(a != c)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "true\nfalse\ntrue\n");
+}
+
+#[test]
+fn struct_equality_nan_float_field_under_qemu() {
+    let Some(out) = stdout(
+        "arm_struct_eq_nan",
+        "struct Point {\n    x: Int\n    y: Float\n}\nvar nan = 0.0 / 0.0\nvar p = Point { x: 1, y: nan }\nprint(p == p)\nprint(p != p)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "false\ntrue\n");
+}
+
+#[test]
+fn struct_equality_literal_operands_under_qemu() {
+    let Some(out) = stdout(
+        "arm_struct_eq_lit",
+        &format!(
+            "{}var p = Point {{ x: 1, y: 2 }}\nprint(Point {{ x: 1, y: 2 }} == p)\nprint(Point {{ x: 1, y: 9 }} == p)\n",
+            STRUCT_POINT
+        ),
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "true\nfalse\n");
+}
+
 #[test]
 fn ui_calculator_under_qemu() {
     let Some(out) = run_arm_ui(
@@ -315,4 +460,384 @@ fn ui_calculator_under_qemu() {
     assert!(snapshots[10].contains("Text 54"), "9 * 6:\n{}", stdout);
     assert!(snapshots[14].contains("Text 4"), "8 / 2:\n{}", stdout);
     assert!(snapshots[18].contains("Text 0"), "5 / 0 guard:\n{}", stdout);
+}
+
+// ---- Array refcounting (Phase 1 fix 4) ----
+// Mirrors the new tests in tests/memory_test.rs: arrays are
+// reference-counted like strings and structs, so aliasing, action
+// arguments, returns, literal temporaries, string elements and nested
+// arrays all stay alive exactly as long as they are referenced, and a
+// loop that rebuilds an array every iteration does not leak. A full
+// 1M-iteration RSS check under QEMU would be slow, so the leak loop
+// runs with a small iteration count here and the release helpers and
+// call sites are asserted on the emitted assembly instead.
+
+#[test]
+fn array_release_helpers_emitted() {
+    let out = asm("var a = [1, 2, 3]\nprint(a[0])\n");
+    for want in [
+        "__nexa_release_array_Int:",
+        "bl __nexa_release_array_Int",
+        // A fresh literal starts at refcount 1.
+        "mov x9, #1\n    str x9, [x0, #16]",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // String elements get their own helper (which releases each
+    // element), and nested arrays close under nesting.
+    let out = asm("var s = [\"a\", \"b\"]\nvar m = [[1, 2], [3, 4]]\nprint(s[0])\nprint(m[0][1])\n");
+    for want in [
+        "__nexa_release_array_String:",
+        "__nexa_release_array_Array_Int:",
+        "__nexa_release_array_Int:",
+        "bl __nexa_release_array_String",
+        "bl __nexa_release_array_Array_Int",
+        // The outer helper releases its inner arrays with the inner helper.
+        "bl __nexa_release_array_Int",
+        // Borrowed string elements are retained into the literal.
+        "bl __nexa_retain",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // A float-element helper needs no per-element loop, just the free.
+    let out = asm("var f = [1.0, 2.0]\nprint(f[1])\n");
+    assert!(
+        out.contains("__nexa_release_array_Float:"),
+        "expected a Float array helper, got:\n{}",
+        out
+    );
+}
+
+#[test]
+fn array_alias_survives_reassign_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_alias",
+        "var a = [1, 2, 3]\nlet b = a\na = [9, 9]\nprint(a[0])\nprint(b[0])\nprint(b[1])\nprint(b[2])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "9\n1\n2\n3\n");
+}
+
+#[test]
+fn array_action_arg_survives_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_arg",
+        "action show(arr) {\n    print(arr[0])\n    print(len(arr))\n}\nvar a = [7, 8]\nshow(a)\nprint(a[0])\nprint(a[1])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "7\n2\n7\n8\n");
+}
+
+#[test]
+fn array_return_from_action_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_return",
+        "action make(n) {\n    return [n, n + 1]\n}\nvar a = make(5)\nprint(a[0])\nprint(a[1])\nprint(len(a))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "5\n6\n2\n");
+}
+
+#[test]
+fn array_return_borrowed_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_return_borrowed",
+        "action ident(arr) {\n    return arr\n}\nvar a = [3, 4]\nvar b = ident(a)\nprint(b[0])\nprint(a[0])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "3\n3\n");
+}
+
+#[test]
+fn array_literal_index_and_len_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_lit_temp",
+        "print([10, 20][1])\nprint(len([5, 6, 7, 8]))\nprint([1, 2][0])\nprint([1.5, 2.5][1])\nprint(len([1.0, 2.0, 3.0]))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "20\n4\n1\n2.5\n3\n");
+}
+
+#[test]
+fn array_of_strings_aliasing_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_str",
+        "var s = [\"hello\", \"world\"]\nlet t = s\ns[0] = \"bye\"\nprint(s[0])\nprint(t[0])\nprint(t[1])\nprint(len(s))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "bye\nbye\nworld\n2\n");
+}
+
+#[test]
+fn array_of_strings_freed_with_array_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_str_loop",
+        "var a = [\"x\"]\nvar i = 0\nwhile i < 1000 {\n    a = [\"chunk-\" + \"0123456789\"]\n    i = i + 1\n}\nprint(a[0])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "chunk-0123456789\n");
+}
+
+#[test]
+fn array_of_arrays_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_nested",
+        "var m = [[1, 2], [3, 4]]\nprint(m[0][1])\nprint(m[1][0])\nprint(len(m))\nprint(len(m[0]))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "2\n3\n2\n2\n");
+}
+
+#[test]
+fn array_element_self_assign_under_qemu() {
+    let Some(out) = stdout(
+        "arm_array_self_elem",
+        "var a = [\"keep\", \"other\"]\na[0] = a[0]\nprint(a[0])\nprint(a[1])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "keep\nother\n");
+}
+
+#[test]
+fn array_loop_rebuild_under_qemu() {
+    // Small-iteration version of the leak loop: each iteration builds
+    // a fresh array and discards the old one, so the last value must
+    // be the final iteration's. (The matching 1M-iteration RSS check
+    // runs natively in tests/memory_test.rs; under QEMU the release
+    // helpers and call sites are asserted in
+    // array_release_helpers_emitted instead.)
+    let Some(out) = stdout(
+        "arm_array_loop",
+        "var a = [0]\nvar i = 0\nwhile i < 1000 {\n    a = [i, i + 1, i + 2, i + 3]\n    i = i + 1\n}\nprint(a[0])\nprint(a[3])\nprint(\"done\")\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "999\n1002\ndone\n");
+    let asm_out = asm(
+        "var a = [0]\nvar i = 0\nwhile i < 1000 {\n    a = [i, i + 1, i + 2, i + 3]\n    i = i + 1\n}\nprint(a[0])\n",
+    );
+    assert!(
+        asm_out.contains("bl __nexa_release_array_Int"),
+        "expected the reassign release in the loop, got:\n{}",
+        asm_out
+    );
+}
+
+#[test]
+fn array_literal_element_is_owned_under_qemu() {
+    // A heap element loaded out of a fresh array literal is owned by
+    // the caller: the literal is released right after the load, so the
+    // element is retained first (otherwise the release would free the
+    // value being used). Mirrors array_literal_element_is_owned in
+    // tests/memory_test.rs.
+    let Some(out) = stdout(
+        "arm_array_lit_elem_owned",
+        "print([\"a\" + \"b\", \"c\"][0])\nvar s = [\"a\" + \"b\", \"c\"][0]\nprint(s)\nvar n = [[1, 2], [3, 4]][0]\nprint(n[1])\nprint(len(n))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "ab\nab\n2\n2\n");
+    // The same load in a loop: the freed element block must not be
+    // reused out from under the print.
+    let Some(out) = stdout(
+        "arm_array_lit_elem_loop",
+        "var i = 0\nwhile i < 100 {\n    print([\"x\" + \"y\", \"z\"][0])\n    i = i + 1\n}\nprint(\"after\")\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert!(out.ends_with("after\n"));
+    assert_eq!(out.lines().filter(|l| *l == "xy").count(), 100);
+}
+
+#[test]
+fn struct_field_from_literal_is_owned_under_qemu() {
+    // A heap field loaded out of a fresh struct literal is owned by
+    // the caller: the literal is released right after the load, so the
+    // field is retained first. Mirrors
+    // struct_field_from_literal_is_owned in tests/struct_test.rs.
+    let Some(out) = stdout(
+        "arm_field_lit_owned",
+        "struct Box {\n    label: String\n}\nprint(Box { label: \"a\" + \"b\" }.label)\nvar s = Box { label: \"a\" + \"b\" }.label\nprint(s)\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "ab\nab\n");
+}
+
+// ---- Array append (Phase 1 fix 5) ----
+// Mirrors the new tests in tests/memory_test.rs: `append(arr, value)`
+// grows an array in place when uniquely owned, reallocates
+// (copy-on-write) when shared, retains borrowed heap values, and
+// handles float elements, nested arrays and repeated growth past
+// capacity. All run for real under QEMU.
+
+#[test]
+fn array_append_helpers_emitted() {
+    let out = asm("var a = [1, 2, 3]\nappend(a, 4)\nprint(a[3])\n");
+    for want in [
+        "__nexa_append_array_Int:",
+        "bl __nexa_append_array_Int",
+        ".Lerr_arr_size:",
+        "array append overflow",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // String and nested-array helpers exist too, with a retain loop
+    // only for heap element types.
+    let out = asm("var s = [\"a\"]\nvar m = [[1]]\nappend(s, \"b\")\nappend(m, [2])\nprint(s[1])\nprint(m[1][0])\n");
+    for want in [
+        "__nexa_append_array_String:",
+        "__nexa_append_array_Array_Int:",
+        "bl __nexa_append_array_String",
+        "bl __nexa_append_array_Array_Int",
+        "bl __nexa_retain",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // A float-element helper needs no per-element retain loop.
+    let out = asm("var f = [1.0]\nappend(f, 2.0)\nprint(f[1])\n");
+    assert!(
+        out.contains("__nexa_append_array_Float:"),
+        "expected a Float array helper, got:\n{}",
+        out
+    );
+}
+
+#[test]
+fn append_grows_int_array_under_qemu() {
+    let Some(out) = stdout(
+        "arm_append_int",
+        "var a = [1, 2, 3]\nappend(a, 4)\nappend(a, 5)\nprint(len(a))\nprint(a[0])\nprint(a[3])\nprint(a[4])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "5\n1\n4\n5\n");
+}
+
+#[test]
+fn append_copy_on_write_shared_array_under_qemu() {
+    // `b` aliases `a`; appending to `a` must not change `b` (the array
+    // is shared, so append reallocates instead of mutating in place).
+    let Some(out) = stdout(
+        "arm_append_cow",
+        "var a = [1, 2, 3]\nappend(a, 4)\nappend(a, 5)\nvar b = a\nappend(a, 6)\nprint(len(a))\nprint(len(b))\nprint(a[5])\nprint(b[0])\nprint(b[4])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "6\n5\n6\n1\n5\n");
+}
+
+#[test]
+fn append_string_elements_and_borrowed_value_under_qemu() {
+    // A borrowed string value (a variable) is retained when stored, so
+    // reassigning the variable afterwards leaves the element intact.
+    let Some(out) = stdout(
+        "arm_append_str",
+        "var strs = [\"x\"]\nvar s = \"y\"\nappend(strs, s)\ns = \"z\"\nappend(strs, \"w\")\nprint(len(strs))\nprint(strs[0])\nprint(strs[1])\nprint(strs[2])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "3\nx\ny\nw\n");
+}
+
+#[test]
+fn append_float_elements_under_qemu() {
+    let Some(out) = stdout(
+        "arm_append_float",
+        "var f = [1.5]\nappend(f, 2.5)\nappend(f, 3.5)\nprint(len(f))\nprint(f[0])\nprint(f[1])\nprint(f[2])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "3\n1.5\n2.5\n3.5\n");
+}
+
+#[test]
+fn append_many_times_grows_past_capacity_under_qemu() {
+    // 100 appends cross several capacity doublings (16 -> 32 -> 64
+    // -> 128); every element must survive the reallocations.
+    let Some(out) = stdout(
+        "arm_append_loop",
+        "var a = [0]\nvar i = 1\nwhile i < 100 {\n    append(a, i)\n    i = i + 1\n}\nprint(len(a))\nprint(a[0])\nprint(a[1])\nprint(a[50])\nprint(a[99])\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "100\n0\n1\n50\n99\n");
+}
+
+#[test]
+fn append_shared_string_array_keeps_elements_under_qemu() {
+    // A shared append reallocates; the new block is an additional
+    // owner of the heap elements, so freeing the old block afterwards
+    // (and allocating fresh strings over the freed memory) must not
+    // disturb the new array's elements.
+    let Some(out) = stdout(
+        "arm_append_shared_str",
+        "var a = [\"a\" + \"lpha\", \"b\" + \"eta\"]\nvar b = a\nappend(a, \"gamma\")\nb = [\"q\"]\nvar i = 0\nwhile i < 50 {\n    var s = \"Z\" + \"ZZZZ\"\n    i = i + 1\n}\nprint(a[0])\nprint(a[1])\nprint(a[2])\nprint(len(a))\nprint(len(b))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "alpha\nbeta\ngamma\n3\n1\n");
+}
+
+#[test]
+fn append_nested_arrays_under_qemu() {
+    let Some(out) = stdout(
+        "arm_append_nested",
+        "var m = [[1, 2]]\nappend(m, [3, 4])\nprint(len(m))\nprint(m[0][1])\nprint(m[1][0])\nprint(len(m[1]))\n",
+    ) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "2\n2\n3\n2\n");
+}
+
+/// `append` rejection cases: the first argument must be an array
+/// variable, the value must match the element type, and the result is
+/// Void (so it cannot be bound or used in an expression).
+fn rejects_append_arm(source: &str) {
+    let err = compile_to_assembly_for_target("test.nexa", source, Target::Aarch64)
+        .expect_err("expected a semantic error");
+    assert!(
+        err.kind == "Semantic Error",
+        "expected a Semantic Error, got {}: {}",
+        err.kind,
+        err.message
+    );
+}
+
+#[test]
+fn rejects_append_misuse_under_qemu() {
+    rejects_append_arm("var x = 1\nappend(x, 2)\n");
+    rejects_append_arm("var a = [1, 2]\nappend(a, \"s\")\n");
+    rejects_append_arm("append([1, 2], 3)\n");
+    rejects_append_arm("var a = [1, 2]\nappend(a)\n");
+    rejects_append_arm("var a = [1, 2]\nlet x = append(a, 3)\nprint(x)\n");
 }

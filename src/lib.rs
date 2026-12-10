@@ -14,7 +14,7 @@ pub mod types;
 pub mod ui;
 pub mod vm;
 
-use codegen::{AArch64CodeGen, MacosCodeGen, Win64CodeGen, X86_64CodeGen};
+use codegen::{AArch64CodeGen, MacosArmCodeGen, MacosCodeGen, Win64CodeGen, X86_64CodeGen};
 
 /// Compilation target. The default is the host x86-64; `Aarch64` emits
 /// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
@@ -25,22 +25,52 @@ use codegen::{AArch64CodeGen, MacosCodeGen, Win64CodeGen, X86_64CodeGen};
 /// `NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). `Macos`
 /// emits Intel macOS (x86_64) Mach-O code, linked with the compiler
 /// command named by `NEXA_MACOS_CC` (default `zig cc -target
-/// x86_64-macos.11.0-none`).
+/// x86_64-macos.11.0-none`). `MacosArm` emits Apple Silicon macOS
+/// (aarch64) Mach-O code, linked with the compiler command named by
+/// `NEXA_MACOS_ARM_CC` (default `zig cc -target
+/// aarch64-macos.11.0-none`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     X86_64,
     Aarch64,
     Win64,
     Macos,
+    MacosArm,
 }
 
 impl Target {
+    /// Canonical target triples, in the order shown by `--help` and in
+    /// invalid-target errors.
+    pub const VALID_TRIPLES: [&'static str; 5] = [
+        "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "x86_64-windows",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+    ];
+
+    /// The target this `nexa` binary itself runs on, detected from the
+    /// host platform (never hard-coded to one machine). Unknown hosts
+    /// fall back to the historic x86-64 Linux default.
+    pub fn host() -> Target {
+        match (std::env::consts::ARCH, std::env::consts::OS) {
+            ("x86_64", "linux") => Target::X86_64,
+            ("aarch64", "linux") => Target::Aarch64,
+            ("x86_64", "windows") => Target::Win64,
+            ("x86_64", "macos") => Target::Macos,
+            ("aarch64", "macos") => Target::MacosArm,
+            _ => Target::X86_64,
+        }
+    }
+
     pub fn from_str(s: &str) -> Option<Target> {
         match s {
-            "x86_64" | "x86_64-linux-gnu" | "x86-64" => Some(Target::X86_64),
-            "aarch64" | "aarch64-linux-gnu" | "arm64" => Some(Target::Aarch64),
+            "x86_64" | "x86_64-linux" | "x86_64-linux-gnu" | "x86-64" => Some(Target::X86_64),
+            "aarch64" | "aarch64-linux" | "aarch64-linux-gnu" | "arm64" => Some(Target::Aarch64),
             "win64" | "x86_64-windows" | "windows" => Some(Target::Win64),
             "macos" | "x86_64-macos" | "darwin" | "intel-mac" => Some(Target::Macos),
+            "aarch64-apple-darwin" | "arm64-macos" | "apple-silicon" | "aarch64-macos"
+            | "macos-arm" => Some(Target::MacosArm),
             _ => None,
         }
     }
@@ -51,6 +81,7 @@ impl Target {
             Target::Aarch64 => "aarch64-linux-gnu",
             Target::Win64 => "x86_64-windows",
             Target::Macos => "x86_64-apple-darwin",
+            Target::MacosArm => "aarch64-apple-darwin",
         }
     }
 }
@@ -121,6 +152,10 @@ pub fn compile_to_assembly_for_target(
             let codegen = MacosCodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
+        Target::MacosArm => {
+            let codegen = MacosArmCodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
     }
 }
 
@@ -185,6 +220,10 @@ pub fn compile_program_to_assembly_for_target(
         }
         Target::Macos => {
             let codegen = MacosCodeGen::new();
+            Ok(codegen.generate_analyzed(&analyzed))
+        }
+        Target::MacosArm => {
+            let codegen = MacosArmCodeGen::new();
             Ok(codegen.generate_analyzed(&analyzed))
         }
     }
@@ -323,7 +362,9 @@ pub fn link_native_binary(
 /// sysroot from `NEXA_AARCH64_SYSROOT` when set; the cross tools also need
 /// their host libraries (e.g. libopcodes/libbfd) on `LD_LIBRARY_PATH`,
 /// which the caller sets up. For `Macos` the compiler command comes from
-/// `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`).
+/// `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`);
+/// for `MacosArm` it comes from `NEXA_MACOS_ARM_CC` (default `zig cc
+/// -target aarch64-macos.11.0-none`).
 pub fn link_native_binary_for_target(
     asm_path: &Path,
     output_path: &Path,
@@ -379,6 +420,11 @@ fn link_attempt(
                 .unwrap_or_else(|_| "zig cc -target x86_64-macos.11.0-none".to_string()),
             None,
         ),
+        Target::MacosArm => (
+            std::env::var("NEXA_MACOS_ARM_CC")
+                .unwrap_or_else(|_| "zig cc -target aarch64-macos.11.0-none".to_string()),
+            None,
+        ),
     };
     let cc_parts: Vec<String> = cc.split_whitespace().map(|w| w.to_string()).collect();
     let cc_prog = cc_parts.first().cloned().unwrap_or_else(|| "cc".to_string());
@@ -388,7 +434,7 @@ fn link_attempt(
     // handle their executables.
     let mut args: Vec<String> = if target == Target::Win64 {
         vec![]
-    } else if target == Target::Macos {
+    } else if target == Target::Macos || target == Target::MacosArm {
         cc_args
     } else {
         vec![

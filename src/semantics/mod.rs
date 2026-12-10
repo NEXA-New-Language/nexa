@@ -1,3 +1,5 @@
+pub mod inlining;
+
 use crate::diagnostics::Diagnostic;
 use crate::span::Span;
 use crate::syntax::ast::*;
@@ -140,7 +142,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" {
                     return Err(self.error(
                         name.span,
                         format!("The name '{}' is reserved.", name.name),
@@ -188,6 +190,17 @@ impl SemanticAnalyzer {
 
         let mut analyzed = self.analyzed.take().unwrap();
         analyzed.state_slots = self.state_slots.clone();
+        // Inline calls to tiny actions, then re-analyze the inlined
+        // program so the types, bindings and call targets describe the
+        // code that is actually generated. If the re-analysis somehow
+        // fails, fall back to the un-inlined analysis: the program
+        // already checked out, so inlining must not be what fails the
+        // build.
+        if let Some(inlined) = inlining::inline_small_actions(&analyzed) {
+            if let Ok(reanalyzed) = self.analyze_program(&inlined) {
+                return Ok(reanalyzed);
+            }
+        }
         Ok(analyzed)
     }
 
@@ -303,6 +316,8 @@ impl SemanticAnalyzer {
             resolved: HashMap::new(),
             calls: Vec::new(),
             error: None,
+            tie_break: false,
+            tie_break_losers: HashSet::new(),
         };
         for (name, params, stmt) in declarations {
             let oi = *overload_index.entry(name.name.clone()).or_insert(0);
@@ -357,7 +372,25 @@ impl SemanticAnalyzer {
                     ctx.walk_stmt(stmt);
                 }
             }
-            if resolver.error.is_some() || resolver.resolved.len() == resolved_before {
+            if resolver.error.is_some() {
+                break;
+            }
+            if resolver.resolved.len() == resolved_before {
+                // Quiescence: no pass can pin anything new. If
+                // tie-breaking has not been tried yet and calls are still
+                // unresolved, enable it and keep walking: the first tied
+                // call claims an overload, and the pinning it applies
+                // lets later passes resolve the rest. If tie-breaking is
+                // already on, the fixpoint is truly reached.
+                if !resolver.tie_break
+                    && resolver
+                        .calls
+                        .iter()
+                        .any(|(s, _, _)| !resolver.resolved.contains_key(s))
+                {
+                    resolver.tie_break = true;
+                    continue;
+                }
                 break;
             }
         }
@@ -383,8 +416,11 @@ impl SemanticAnalyzer {
         // Two overloads of one name with identical parameter types can
         // never be told apart, so they are an error. This also keeps the
         // old "duplicate action" rejection for identical definitions,
-        // including across imported files.
-        let mut seen: HashMap<String, Vec<Vec<Type>>> = HashMap::new();
+        // including across imported files. An overload that lost a
+        // tie-break is exempt: it was never pinned by a body or a call,
+        // so solve() defaulting its numeric parameters to Int must not
+        // make it look like a duplicate of the winner.
+        let mut seen: HashMap<String, Vec<(usize, Vec<Type>)>> = HashMap::new();
         for (name, oi, params, stmt) in &overload_decls {
             let types: Vec<Type> = params
                 .iter()
@@ -392,7 +428,15 @@ impl SemanticAnalyzer {
                 .map(|(i, _)| solver.param_type(name, *oi, i))
                 .collect();
             let prev = seen.entry(name.to_string()).or_default();
-            if prev.iter().any(|t| *t == types) {
+            if prev.iter().any(|(prev_oi, t)| {
+                *t == types
+                    && !resolver
+                        .tie_break_losers
+                        .contains(&(name.to_string(), *prev_oi))
+                    && !resolver
+                        .tie_break_losers
+                        .contains(&(name.to_string(), *oi))
+            }) {
                 let file = program
                     .statements
                     .iter()
@@ -411,7 +455,7 @@ impl SemanticAnalyzer {
                     Some("Give the overloads different parameter types, or remove one.".into()),
                 ));
             }
-            prev.push(types);
+            prev.push((*oi, types));
         }
 
         // A return type is inferred per overload from the `return`
@@ -1112,15 +1156,6 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
-                        if matches!(left_type, Type::Struct(_))
-                            || matches!(right_type, Type::Struct(_))
-                        {
-                            return Err(self.error(
-                                *span,
-                                "Struct values cannot be compared with == yet.",
-                                Some("Compare their fields instead.".into()),
-                            ));
-                        }
                         if matches!(left_type, Type::Array(_))
                             || matches!(right_type, Type::Array(_))
                         {
@@ -1184,19 +1219,58 @@ impl SemanticAnalyzer {
                     if argument_type == Type::Void {
                         return Err(self.error(args[0].span(), "Cannot print a void value.", None));
                     }
-                    if matches!(argument_type, Type::Struct(_)) {
-                        return Err(self.error(
-                            args[0].span(),
-                            "Cannot print a struct value.",
-                            Some("Print a field instead, e.g. `print(point.x)`."
-                                .into()),
-                        ));
-                    }
                     if matches!(argument_type, Type::Array(_)) {
                         return Err(self.error(
                             args[0].span(),
                             "Cannot print an array value.",
                             Some("Print its elements instead, e.g. print(a[0]).".into()),
+                        ));
+                    }
+                    Type::Void
+                } else if callee.name == "append" {
+                    // `append` grows an array in place (copy-on-write when
+                    // the array is shared, so other aliases keep the old
+                    // contents). It is a statement-level builtin: it
+                    // returns Void, and its first argument must be an
+                    // array variable, so the (possibly new) array pointer
+                    // can be stored back into the variable.
+                    if args.len() != 2 {
+                        return Err(self.error(
+                            *span,
+                            "append() requires exactly two arguments.",
+                            Some("Example: append(scores, 10)".into()),
+                        ));
+                    }
+                    if !matches!(args[0], Expr::Variable { .. }) {
+                        return Err(self.error(
+                            args[0].span(),
+                            "append() requires an array variable as its first argument.",
+                            Some("Append to a named array, e.g. append(scores, 10).".into()),
+                        ));
+                    }
+                    let array_type = self.analyze_expr(&args[0])?;
+                    let elem_ty = match array_type {
+                        Type::Array(elem) => (*elem).clone(),
+                        other => {
+                            return Err(self.error(
+                                args[0].span(),
+                                format!(
+                                    "append() requires an array as its first argument, found {:?}.",
+                                    other
+                                ),
+                                None,
+                            ));
+                        }
+                    };
+                    let value_type = self.analyze_expr(&args[1])?;
+                    if value_type != elem_ty {
+                        return Err(self.error(
+                            args[1].span(),
+                            format!(
+                                "append() requires a value of the array's element type, found {:?}.",
+                                value_type
+                            ),
+                            None,
                         ));
                     }
                     Type::Void
@@ -1486,6 +1560,13 @@ struct Inference {
     parent: Vec<usize>,
     ty: Vec<Option<Type>>,
     numeric: Vec<bool>,
+    /// Set when a parameter appears directly as an operand of `+`
+    /// (through nested `+`/`-`/unary only — not through a field, index or
+    /// literal, whose value is not the parameter itself). Such a
+    /// parameter is used arithmetically, so a numeric call site may pin
+    /// it; unlike `numeric`, it does not force an Int default in
+    /// `solve`, because `+` also concatenates strings.
+    additive: Vec<bool>,
     /// Set when a parameter is indexed (`arr[i]`) or assigned through an
     /// index (`arr[i] = v`): it must be an array. If no constraint pins
     /// down the element type, `solve` reports that instead of guessing.
@@ -1507,6 +1588,7 @@ impl Inference {
         self.parent.push(id);
         self.ty.push(None);
         self.numeric.push(false);
+        self.additive.push(false);
         self.is_array.push(false);
         self.allow_call_constraints.push(false);
         self.ids
@@ -1539,6 +1621,7 @@ impl Inference {
         }
         self.parent[rb] = ra;
         self.numeric[ra] |= self.numeric[rb];
+        self.additive[ra] |= self.additive[rb];
         self.is_array[ra] |= self.is_array[rb];
         self.allow_call_constraints[ra] |= self.allow_call_constraints[rb];
         if self.ty[ra].is_none() {
@@ -1564,6 +1647,11 @@ impl Inference {
     fn mark_numeric(&mut self, id: usize) {
         let root = self.find(id);
         self.numeric[root] = true;
+    }
+
+    fn mark_additive(&mut self, id: usize) {
+        let root = self.find(id);
+        self.additive[root] = true;
     }
 
     fn mark_array(&mut self, id: usize) {
@@ -2003,6 +2091,18 @@ impl<'a> InferCtx<'a> {
                     {
                         self.solver.allow_call(id);
                     }
+                    // Mark parameters used directly as `+` operands as
+                    // additive. Unlike `add_param_ids` (which recurses
+                    // through fields, so `a.x + b.x` marks `a` and `b`),
+                    // only direct operands count: the added value of
+                    // `a.x` is an Int field, not the struct parameter.
+                    for id in self
+                        .add_operand_ids(left)
+                        .into_iter()
+                        .chain(self.add_operand_ids(right))
+                    {
+                        self.solver.mark_additive(id);
+                    }
                 }
                 if let (Some(a), Some(b)) = (lid, rid) {
                     self.solver.link(a, b);
@@ -2022,7 +2122,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" {
                     return;
                 }
                 // Record the call site (once) for the unresolved check.
@@ -2125,12 +2225,26 @@ impl<'a> InferCtx<'a> {
                     .filter(|(_, s)| *s == best)
                     .map(|(oi, _)| *oi)
                     .collect();
-                if winners.len() != 1 {
+                let target = if winners.len() == 1 {
+                    winners[0]
+                } else if self.resolver.tie_break {
+                    // Tied, and the fixpoint has stalled: try to break
+                    // the tie by definition order (see tie_break_target).
+                    // If it refuses, the unresolved check reports it.
+                    match self.tie_break_target(
+                        &callee.name,
+                        &candidates,
+                        &overloads,
+                        &arg_types,
+                    ) {
+                        Some(t) => t,
+                        None => return,
+                    }
+                } else {
                     // Tied: a later pass may pin a parameter and break it;
                     // if it never breaks, the unresolved check reports it.
                     return;
-                }
-                let target = winners[0];
+                };
                 let param_ids = &overloads[target];
                 for (index, arg) in args.iter().enumerate() {
                     let id = param_ids[index];
@@ -2206,6 +2320,132 @@ impl<'a> InferCtx<'a> {
             _ => {}
         }
         ids
+    }
+
+    /// Parameter ids appearing directly as operands of an `Add`, through
+    /// nested `+`/`-`/unary only — not through a field, index, literal
+    /// or call, whose value is not the parameter itself. Used to mark
+    /// parameters as additive: `a.x + b.x` must not mark `a` and `b`,
+    /// because the added values are their Int fields.
+    fn add_operand_ids(&self, expr: &Expr) -> Vec<usize> {
+        let mut ids = Vec::new();
+        match expr {
+            Expr::Variable { name } => {
+                if let Some(id) = self.param_id(&name.name) {
+                    ids.push(id);
+                }
+            }
+            Expr::Binary { left, right, .. } => {
+                ids.extend(self.add_operand_ids(left));
+                ids.extend(self.add_operand_ids(right));
+            }
+            Expr::Unary { expr, .. } => ids.extend(self.add_operand_ids(expr)),
+            _ => {}
+        }
+        ids
+    }
+
+    /// Break a tied overload call by definition order (the first tied
+    /// candidate wins), once the fixpoint has stalled. Returns the winner
+    /// index, or None when the tie must stay unresolved.
+    ///
+    /// Guard: every argument type must be known and numeric (Int/Float),
+    /// and among the tied candidates the numeric ones — every parameter
+    /// unpinned and used numerically or additively by the body, with the
+    /// same linked-ness — must share one profile, so the call-site types
+    /// are what splits them. A tied overload whose parameters the body
+    /// never uses numerically (e.g. the Point overload in demo 07, or a
+    /// body that only prints its parameter) is not in contention for a
+    /// numeric call and is left alone. Pinning the winner lets later
+    /// passes resolve the other calls (their arguments now exclude the
+    /// winner), and a caller that only ever uses one side leaves the
+    /// other overload unpinned and dead. Anything else stays ambiguous:
+    /// in particular two overloads whose bodies only print their
+    /// parameter are never broken this way, and a String or struct
+    /// argument cannot pin a parameter the body uses numerically.
+    ///
+    /// The choice is arbitrary but deterministic (definition order).
+    /// Two overloads with identical profiles but different bodies (e.g.
+    /// `a + b` vs `a - b`) are interchangeable by type, so first-wins
+    /// is the honest rule; a program that needs a specific one should
+    /// pin a parameter in the body.
+    fn tie_break_target(
+        &mut self,
+        callee: &str,
+        candidates: &[(usize, usize)],
+        overloads: &[Vec<usize>],
+        arg_types: &[Option<Type>],
+    ) -> Option<usize> {
+        // The call-site types are the only evidence that can split the
+        // tie, so every argument type must be known and numeric.
+        if arg_types.iter().any(|t| t.is_none()) {
+            return None;
+        }
+        if !arg_types
+            .iter()
+            .all(|t| matches!(t, Some(Type::Int | Type::Float)))
+        {
+            return None;
+        }
+        // Of the tied candidates, only the numeric ones are in contention
+        // for a numeric call, and they must share one profile: every
+        // parameter unpinned and numeric, with the same partition of
+        // positions by union-find root (linked-ness).
+        let mut numeric: Vec<usize> = Vec::new();
+        let mut first_groups: Vec<Vec<usize>> = Vec::new();
+        for (oi, _) in candidates {
+            let params = &overloads[*oi];
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut is_numeric = true;
+            for (i, id) in params.iter().enumerate() {
+                let root = self.solver.root_of(*id);
+                // Unpinned and used numerically (`-`, `*`, comparisons)
+                // or additively (a direct `+` operand) by the body.
+                if self.solver.current_type(*id).is_some()
+                    || !(self.solver.numeric[root] || self.solver.additive[root])
+                {
+                    is_numeric = false;
+                    break;
+                }
+                if let Some(g) = groups.iter_mut().find(|g: &&mut Vec<usize>| {
+                    self.solver.root_of(params[g[0]]) == root
+                }) {
+                    g.push(i);
+                } else {
+                    groups.push(vec![i]);
+                }
+            }
+            if !is_numeric {
+                continue;
+            }
+            if numeric.is_empty() {
+                first_groups = groups;
+            } else if groups != first_groups {
+                return None;
+            }
+            numeric.push(*oi);
+        }
+        if numeric.is_empty() {
+            return None;
+        }
+        // Within one linked group of parameters, the call's argument
+        // types must agree: pinning a group to both Int and Float would
+        // only trade the ambiguity error for a solver conflict.
+        for group in &first_groups {
+            let first_ty = arg_types[group[0]].as_ref().unwrap();
+            for &i in &group[1..] {
+                if arg_types[i].as_ref().unwrap() != first_ty {
+                    return None;
+                }
+            }
+        }
+        let winner = numeric[0];
+        for oi in &numeric[1..] {
+            self.resolver
+                .tie_break_losers
+                .insert((callee.to_string(), *oi));
+        }
+        Some(winner)
     }
 
     fn simple_type(&self, expr: &Expr) -> Option<Type> {
@@ -2386,6 +2626,15 @@ struct OverloadResolver {
     calls: Vec<(Span, String, usize)>,
     /// The first resolution error (reported after the walks).
     error: Option<Diagnostic>,
+    /// Set once the fixpoint stalls: tied calls may then be broken by
+    /// definition order when the call-site types can split them (see
+    /// `InferCtx::tie_break_target`).
+    tie_break: bool,
+    /// (name, overload index) of overloads that lost a tie-break. They
+    /// were never pinned by a body or a call, so `solve()` defaulting
+    /// their numeric parameters to Int must not make them look like
+    /// duplicates of the winner in the duplicate-signature check.
+    tie_break_losers: HashSet<(String, usize)>,
 }
 
 fn variable_param(expr: &Expr) -> Option<&str> {
@@ -2554,7 +2803,7 @@ fn infer_expr_type(
             }
         }
         Expr::Call { callee, span, .. } => {
-            if callee.name == "print" || callee.name == "assert" {
+            if callee.name == "print" || callee.name == "assert" || callee.name == "append" {
                 return Some(Type::Void);
             }
             let target = resolved.get(span)?;

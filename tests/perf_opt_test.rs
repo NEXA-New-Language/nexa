@@ -83,16 +83,17 @@ fn float_self_assign_var_uses_peephole() {
 #[test]
 fn float_self_assign_add_zero_keeps_sign() {
     // -0.0 + 0.0 == +0.0, so the peephole must not skip the addition.
+    // (Whole-valued floats print with a decimal point since fix 1.)
     assert_eq!(
         stdout("float_neg_zero", "var s = -0.0\ns = s + 0.0\nprint(s)\n"),
-        "0\n"
+        "0.0\n"
     );
 }
 
 #[test]
 fn float_self_assign_loop_sums_correctly() {
     let src = "var sum = 0.0\nvar i = 0\nwhile i < 1000000 {\n    sum = sum + 0.5\n    i = i + 1\n}\nprint(sum)\n";
-    assert_eq!(stdout("float_loop", src), "500000\n");
+    assert_eq!(stdout("float_loop", src), "500000.0\n");
 }
 
 #[test]

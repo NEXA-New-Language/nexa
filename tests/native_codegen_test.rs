@@ -80,6 +80,29 @@ print(a != b)
 }
 
 #[test]
+fn float_printing_whole_values_show_decimal_point() {
+    let out = stdout(
+        "float_print",
+        r#"
+print(4.0)
+print(1.5)
+print(1.5 + 2.5)
+print(0.0)
+print(-4.0)
+print(100000.0)
+print(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0)
+print(0.1)
+print(2.0 * 3.0)
+print(123456789.0)
+"#,
+    );
+    assert_eq!(
+        out,
+        "4.0\n1.5\n4.0\n0.0\n-4.0\n100000.0\n1.152921504606847e+18\n0.10000000000000001\n6.0\n123456789.0\n"
+    );
+}
+
+#[test]
 fn string_concat_equality_and_escapes() {
     let out = stdout(
         "strings",
