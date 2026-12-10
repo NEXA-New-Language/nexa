@@ -1,7 +1,7 @@
-# Build the NEXA compiler for all four supported targets and publish
+# Build the NEXA compiler for all five supported targets and publish
 # it as a GitHub Release.
 #
-# Trigger: push a version tag, e.g. `git tag v1.1.0 && git push origin v1.1.0`
+# Trigger: push a version tag, e.g. `git tag v1.3.0 && git push origin v1.3.0`
 # (or create the release from the GitHub UI), or run it manually from the
 # Actions tab (workflow_dispatch) with the tag to release.
 #
@@ -10,10 +10,11 @@
 #   aarch64-unknown-linux-gnu (ARM Linux, MinGW-style cross-gcc)
 #   x86_64-pc-windows-gnu     (Windows x86-64, MinGW cross-gcc)
 #   x86_64-apple-darwin       (Intel Mac, Zig via cargo-zigbuild)
+#   aarch64-apple-darwin      (Apple Silicon Mac, Zig via cargo-zigbuild)
 #
 # Each build uploads a tarball (or zip for Windows) plus its SHA-256
 # checksum as a workflow artifact; the release job then creates the
-# GitHub Release for the tag and attaches all four.
+# GitHub Release for the tag and attaches all five.
 name: Release
 
 on:
@@ -23,7 +24,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.1.0)"
+        description: "Tag to release (e.g. v1.3.0)"
         required: true
         type: string
 
@@ -69,6 +70,10 @@ jobs:
             os_name: x86_64-macos
             binary: nexa
             archive: tar.gz
+          - target: aarch64-apple-darwin
+            os_name: aarch64-macos
+            binary: nexa
+            archive: tar.gz
     steps:
       - uses: actions/checkout@v4
 
@@ -85,14 +90,14 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-gnu'
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
 
-      - name: Install Zig (for the macOS target)
-        if: matrix.target == 'x86_64-apple-darwin'
+      - name: Install Zig (for the macOS targets)
+        if: endsWith(matrix.target, '-apple-darwin')
         uses: goto-bus-stop/setup-zig@v2
         with:
           version: 0.14.1
 
-      - name: Install cargo-zigbuild (for the macOS target)
-        if: matrix.target == 'x86_64-apple-darwin'
+      - name: Install cargo-zigbuild (for the macOS targets)
+        if: endsWith(matrix.target, '-apple-darwin')
         run: cargo install cargo-zigbuild --locked
 
       - name: Build the release compiler
@@ -100,7 +105,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: |
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+          if [[ "${{ matrix.target }}" == *"-apple-darwin" ]]; then
             cargo zigbuild --release --locked --target ${{ matrix.target }}
           else
             cargo build --release --locked --target ${{ matrix.target }}
