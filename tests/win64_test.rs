@@ -664,3 +664,176 @@ fn rejects_append_misuse() {
         "var a = [1, 2]\nlet x = append(a, 3)\nprint(x)\n",
     );
 }
+
+const UI_COUNTER: &str = include_str!("../examples/ui_counter.nexa");
+const UI_FORM: &str = include_str!("../examples/ui_form.nexa");
+
+#[test]
+fn ui_counter_asm_shape() {
+    // A UI program no longer panics: the assembly hands the render
+    // function to the runtime and keeps state in the global array.
+    let out = asm(UI_COUNTER);
+    for needle in [
+        "call nexa_ui_init",
+        "call nexa_ui_run",
+        "__nexa_ui_render:",
+        "__nexa_ui_handler_0:",
+        "__nexa_ui_state:",
+        ".globl __nexa_ui_state",
+        "call nexa_ui_window",
+        "call nexa_ui_button",
+    ] {
+        assert!(
+            out.contains(needle),
+            "expected {:?} in the UI assembly, got:\n{}",
+            needle,
+            out
+        );
+    }
+    // The render function pointer and app name go in rcx/rdx (Win64),
+    // not rdi/rsi (Linux).
+    assert!(
+        out.contains("lea rcx, [rip + __nexa_ui_render]"),
+        "expected the render pointer in rcx, got:\n{}",
+        out
+    );
+}
+
+#[test]
+fn ui_form_asm_shape() {
+    // TextField/Checkbox exercise the value-carrying handlers (the
+    // event value arrives in rcx) and the four-argument checkbox call
+    // (key, checked, handler, state slot in rcx/rdx/r8/r9).
+    let out = asm(UI_FORM);
+    for needle in [
+        "call nexa_ui_textfield",
+        "call nexa_ui_checkbox",
+        "__nexa_ui_handler_0:",
+        "__nexa_ui_handler_1:",
+        "call nexa_ui_text_str",
+        "call nexa_ui_text_bool",
+        "call nexa_ui_text_float",
+        "mov r9, ",
+    ] {
+        assert!(
+            out.contains(needle),
+            "expected {:?} in the form UI assembly, got:\n{}",
+            needle,
+            out
+        );
+    }
+}
+
+fn link_win(name: &str, source: &str) -> Option<PathBuf> {
+    let tools = win_tools()?;
+    let cc = tools.join("usr/bin/x86_64-w64-mingw32-gcc-posix");
+    std::env::set_var("NEXA_WIN64_CC", &cc);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("win64-ui-test-{}-{}-{}", name, std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("program.exe");
+    compile_to_binary_for_target(
+        &format!("{}.nexa", name),
+        source,
+        bin.to_str().unwrap(),
+        Target::Win64,
+    )
+    .expect("should compile");
+    Some(bin)
+}
+
+#[test]
+fn ui_counter_links() {
+    // The GTK link attempt is expected to fail on this machine (Linux
+    // .so paths), so the headless fallback (`-DNEXA_UI_NO_GTK`) is the
+    // outcome pinned here: a binary is produced, not a GTK window.
+    let Some(bin) = link_win("ui_counter", UI_COUNTER) else {
+        eprintln!("no Windows toolchain; skipping");
+        return;
+    };
+    assert!(bin.exists(), "expected the linked UI binary at {:?}", bin);
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+/// Run a linked UI binary under Wine with NEXA_UI_HEADLESS=1, feeding
+/// it headless commands on stdin (see tests/ui_test.rs `run_headless`).
+fn run_win_ui(name: &str, source: &str, stdin_input: &str) -> Option<std::process::Output> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tools = win_tools()?;
+    let bin = link_win(name, source)?;
+    let _guard = WINE_LOCK.lock().unwrap();
+    let runner = tools.join("run-win.sh");
+    let mut child = Command::new("timeout")
+        .arg("60")
+        .arg(&runner)
+        .arg(&bin)
+        .env("NEXA_UI_HEADLESS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("should run");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait for UI binary");
+    let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    Some(out)
+}
+
+#[test]
+fn ui_counter_headless_under_wine() {
+    let Some(out) = run_win_ui(
+        "ui_counter",
+        UI_COUNTER,
+        "click Increment\nclick Increment\nclick Reset\nquit\n",
+    ) else {
+        eprintln!("no Windows toolchain; skipping");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "counter exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n");
+    // Initial snapshot, then one snapshot per click.
+    let snapshots: Vec<&str> = stdout.split("Window Counter size=480x320").collect();
+    assert_eq!(snapshots.len(), 5, "expected 4 snapshots, got:\n{}", stdout);
+    assert!(snapshots[1].contains("Text 0"), "initial:\n{}", stdout);
+    assert!(snapshots[2].contains("Text 1"), "after 1st click:\n{}", stdout);
+    assert!(snapshots[3].contains("Text 2"), "after 2nd click:\n{}", stdout);
+    assert!(snapshots[4].contains("Text 0"), "after reset:\n{}", stdout);
+    assert!(stdout.contains("Text Hello, NEXA!"));
+}
+
+#[test]
+fn ui_form_headless_under_wine() {
+    let Some(out) = run_win_ui(
+        "ui_form",
+        UI_FORM,
+        "type name Alice\ntoggle checked\nquit\n",
+    ) else {
+        eprintln!("no Windows toolchain; skipping");
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "form exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n");
+    let snapshots: Vec<&str> = stdout.split("Window Form size=400x300").collect();
+    assert_eq!(snapshots.len(), 4, "expected 3 snapshots, got:\n{}", stdout);
+    assert!(snapshots[1].contains("TextField NEXA"));
+    assert!(snapshots[2].contains("TextField Alice"), "after typing:\n{}", stdout);
+    assert!(snapshots[2].contains("Text Alice"), "after typing:\n{}", stdout);
+    assert!(snapshots[3].contains("Checkbox true"), "after toggle:\n{}", stdout);
+    assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
+}
