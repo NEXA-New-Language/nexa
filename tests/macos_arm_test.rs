@@ -136,9 +136,13 @@ fn asm_uses_macho_conventions() {
 }
 
 #[test]
-#[should_panic(expected = "NEXA UI is not yet supported on macOS")]
-fn ui_program_panics() {
-    asm("app(\"Counter\") {\n    state count = 0\n    Window {\n        title(\"Counter\")\n        Text(count)\n    }\n}\n");
+fn ui_program_no_longer_panics() {
+    // UI programs used to panic ("NEXA UI is not yet supported on
+    // macOS"); they now compile — see ui_counter_asm_shape /
+    // ui_counter_links below for the shape and link checks.
+    let out = asm("app(\"Counter\") {\n    state count = 0\n    Window {\n        title(\"Counter\")\n        Text(count)\n    }\n}\n");
+    assert!(out.contains("bl _nexa_ui_init"), "expected bl _nexa_ui_init, got:\n{}", out);
+    assert!(out.contains("___nexa_ui_render:"), "expected ___nexa_ui_render, got:\n{}", out);
 }
 
 #[test]
@@ -1118,5 +1122,124 @@ fn inlining_shape_links() {
         eprintln!("no macOS toolchain; skipping");
         return;
     };
+    assert_macho(&bin);
+}
+
+// NEXA UI on Apple Silicon: `app {...}` programs compile to Mach-O
+// instead of panicking, with the same runtime interface as the AArch64
+// Linux backend but Mach-O symbols (`_nexa_ui_*`, `___nexa_ui_*`) and
+// `@PAGE`/`@PAGEOFF` addressing. No runtime execution is possible here
+// (no Mac, no Apple Silicon emulator); the link plus `file` check is
+// the verification.
+
+const UI_COUNTER: &str = include_str!("../examples/ui_counter.nexa");
+const UI_FORM: &str = include_str!("../examples/ui_form.nexa");
+
+fn assert_no_unprefixed_ui_calls(out: &str) {
+    // Every runtime call must carry the Mach-O underscore prefix; a
+    // bare `bl nexa_ui_*` would fail to link.
+    assert!(
+        !out.contains("bl nexa_ui_"),
+        "unprefixed nexa_ui call remains:\n{}",
+        out
+    );
+    assert!(!out.contains("svc"), "must not contain svc, got:\n{}", out);
+    // Apple reserves x18; the backend never uses it.
+    assert!(!out.contains("x18"), "must not use x18, got:\n{}", out);
+}
+
+#[test]
+fn ui_counter_asm_shape() {
+    let out = asm(UI_COUNTER);
+    // Render/handler entry points and the runtime init/run calls.
+    assert!(out.contains("bl _nexa_ui_init"), "expected bl _nexa_ui_init, got:\n{}", out);
+    assert!(out.contains("bl _nexa_ui_run"), "expected bl _nexa_ui_run, got:\n{}", out);
+    assert!(
+        out.contains("___nexa_ui_render:"),
+        "expected ___nexa_ui_render, got:\n{}",
+        out
+    );
+    // Two buttons, two handlers.
+    assert!(
+        out.contains("___nexa_ui_handler_0:"),
+        "expected ___nexa_ui_handler_0, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("___nexa_ui_handler_1:"),
+        "expected ___nexa_ui_handler_1, got:\n{}",
+        out
+    );
+    // State lives in the global bss array, emitted with .zerofill.
+    assert!(
+        out.contains("___nexa_ui_state"),
+        "expected ___nexa_ui_state, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains(".section __DATA,__bss"),
+        "expected __DATA,__bss section, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains(".zerofill __DATA, __bss, ___nexa_ui_state,"),
+        "expected .zerofill for ___nexa_ui_state, got:\n{}",
+        out
+    );
+    // Window/text/button runtime calls, Mach-O prefixed.
+    for call in [
+        "bl _nexa_ui_begin_render",
+        "bl _nexa_ui_window",
+        "bl _nexa_ui_text_str",
+        "bl _nexa_ui_text_int",
+        "bl _nexa_ui_button",
+        "bl _nexa_ui_begin_layout",
+        "bl _nexa_ui_end_layout",
+        "bl _nexa_ui_print_nl",
+    ] {
+        assert!(out.contains(call), "expected {}, got:\n{}", call, out);
+    }
+    assert_no_unprefixed_ui_calls(&out);
+}
+
+#[test]
+fn ui_form_asm_shape() {
+    let out = asm(UI_FORM);
+    // TextField + Checkbox handlers.
+    assert!(
+        out.contains("___nexa_ui_handler_0:"),
+        "expected ___nexa_ui_handler_0, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("___nexa_ui_handler_1:"),
+        "expected ___nexa_ui_handler_1, got:\n{}",
+        out
+    );
+    for call in [
+        "bl _nexa_ui_textfield",
+        "bl _nexa_ui_checkbox",
+        "bl _nexa_ui_text_float",
+        "bl _nexa_ui_text_bool",
+        "bl _nexa_ui_spacer",
+        "bl _nexa_ui_divider",
+        "bl _nexa_ui_image",
+        "bl _nexa_ui_prop_str",
+        "bl _nexa_ui_prop_int",
+    ] {
+        assert!(out.contains(call), "expected {}, got:\n{}", call, out);
+    }
+    assert_no_unprefixed_ui_calls(&out);
+}
+
+#[test]
+fn ui_counter_links() {
+    let Some(bin) = compile_macos_arm("ui_counter", UI_COUNTER) else {
+        eprintln!("no macOS toolchain; skipping");
+        return;
+    };
+    // The GTK link attempt fails on this machine (Linux .so paths) and
+    // the headless fallback is the expected outcome; the check is that
+    // a Mach-O binary is produced at all.
     assert_macho(&bin);
 }

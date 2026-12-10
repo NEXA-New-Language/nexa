@@ -45,13 +45,16 @@ impl Win64CodeGen {
     }
 
     pub fn generate_analyzed(mut self, analyzed: &AnalyzedProgram) -> String {
-        if analyzed
+        if let Some(app) = analyzed
             .program
             .statements
             .iter()
-            .any(|stmt| matches!(stmt, Stmt::UiApp { .. }))
+            .find_map(|stmt| match stmt {
+                Stmt::UiApp { app, .. } => Some(app),
+                _ => None,
+            })
         {
-            panic!("NEXA UI is not yet supported on Windows");
+            return self.generate_ui_analyzed(analyzed, app);
         }
 
         let reg_alloc = RegAlloc::new(analyzed);
@@ -172,6 +175,242 @@ impl Win64CodeGen {
             functions_code,
             main_code
         )
+    }
+
+    /// UI 1.0 backend (spec section 8): state lives in a global array
+    /// shared by `main`, the render function and every event handler;
+    /// `main` hands the render function to the native UI runtime
+    /// (`nexa_ui_init` / `nexa_ui_run`, see src/ui/runtime.c), which owns
+    /// the window, the event loop and re-rendering after each event.
+    ///
+    /// Windows calling convention: integer/pointer arguments in
+    /// rcx/rdx/r8/r9, float arguments in xmm0-xmm3 by argument position,
+    /// a 32-byte caller-allocated shadow space below the return address,
+    /// and a 16-byte aligned stack at every call. The frame reserves the
+    /// 4 shadow words like the non-UI path, so every call from `main`,
+    /// the render function and the handlers has its home space ready.
+    fn generate_ui_analyzed(mut self, analyzed: &AnalyzedProgram, app: &UiApp) -> String {
+        let handlers = collect_ui_handlers(app);
+        let handler_indices: HashMap<Span, usize> = handlers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.span, i))
+            .collect();
+
+        let reg_alloc = RegAlloc::new(analyzed);
+        let mut ctx = GenCtx {
+            analyzed,
+            labels: &mut self.label_id,
+            strings: &mut self.string_literals,
+            floats: &mut self.float_literals,
+            frame_size: 0,
+            return_label: None,
+            reg_alloc: &reg_alloc,
+            current_int_regs: Vec::new(),
+            current_float_regs: Vec::new(),
+        };
+
+        let max_depth = max_expr_depth_program(&analyzed.program);
+        let max_stack_args = max_call_stack_args(&analyzed.program);
+        // Windows passes only four arguments in registers, so the fifth
+        // and later go on the stack; the frame also reserves the 32-byte
+        // (4-word) caller-allocated shadow space at [rsp], so every call
+        // from the function body has its home space ready.
+        let outgoing = max_stack_args.saturating_sub(4);
+        let words = analyzed.slot_types.len() + max_depth + outgoing + 4;
+        ctx.frame_size = (words * 8).div_ceil(16) * 16;
+
+        let mut functions_code = String::new();
+        // Top-level actions (including overloads, and helpers reached
+        // through an import) are emitted like in a non-UI program, so
+        // handlers can call them.
+        let mut overload_seen: HashMap<String, usize> = HashMap::new();
+        for stmt in &analyzed.program.statements {
+            if let Stmt::Action {
+                name, params, body, ..
+            } = stmt
+            {
+                let count = analyzed.actions[&name.name].len();
+                let index = *overload_seen.entry(name.name.clone()).or_insert(0);
+                overload_seen.insert(name.name.clone(), index + 1);
+                ctx.gen_action(name, params, body, index, count, &mut functions_code);
+            }
+        }
+        for (i, handler) in handlers.iter().enumerate() {
+            ctx.gen_ui_handler(handler, i, &mut functions_code);
+        }
+        // The release helpers are standalone functions; clear the
+        // current-function registers so no spill is emitted inside them.
+        ctx.current_int_regs = Vec::new();
+        ctx.current_float_regs = Vec::new();
+        ctx.emit_struct_release_helpers(&mut functions_code);
+        ctx.emit_array_release_helpers(&mut functions_code);
+        ctx.emit_array_append_helpers(&mut functions_code);
+        ctx.emit_struct_print_helpers(&mut functions_code);
+        ctx.emit_struct_eq_helpers(&mut functions_code);
+        let mut render_code = String::new();
+        ctx.gen_ui_render(app, &handler_indices, &mut render_code);
+
+        // Registers main's own slots use (state slots live in the global
+        // array and are never allocated, so this is usually empty).
+        let mut main_slots = HashSet::new();
+        for state in &app.states {
+            ctx.slots_in_expr(&state.value, &mut main_slots);
+        }
+        let (main_int_regs, main_float_regs) = ctx.regs_for_slots(&main_slots);
+        ctx.current_int_regs = main_int_regs.clone();
+        ctx.current_float_regs = main_float_regs.clone();
+        let mut main_body = String::new();
+        for state in &app.states {
+            let ty = ctx.gen_expr(&state.value, 0, &mut main_body);
+            let slot = ctx.binding(state.name.span);
+            // A state initialized from a variable shares the buffer: retain
+            // it, and release whatever the state held (null at startup).
+            ctx.store_replacing(&state.value, &ty, slot, &mut main_body);
+        }
+        let app_name_label = ctx.intern_string(&app.name);
+        // nexa_ui_init(render, app_name): the render function pointer
+        // goes in rcx, the app name in rdx.
+        main_body.push_str("    lea rcx, [rip + __nexa_ui_render]\n");
+        main_body.push_str(&format!("    lea rdx, [rip + {}]\n", app_name_label));
+        main_body.push_str("    call nexa_ui_init\n");
+        main_body.push_str("    call nexa_ui_run\n");
+
+        let main_saved = GenCtx::padded_callee_saved(&main_int_regs);
+        let mut main_code = String::new();
+        main_code.push_str(".globl main\nmain:\n");
+        // Push the callee-saved registers main uses before `push rbp`,
+        // then the float registers it uses (callee-saved on Windows).
+        for reg in &main_saved {
+            main_code.push_str(&format!("    push {}\n", reg));
+        }
+        let main_saved_float = GenCtx::push_float_regs(&main_float_regs, &mut main_code);
+        main_code.push_str("    push rbp\n    mov rbp, rsp\n");
+        main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
+        ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str(&main_body);
+        main_code.push_str("    xor eax, eax\n    leave\n");
+        GenCtx::pop_float_regs(main_saved_float, &main_float_regs, &mut main_code);
+        GenCtx::pop_callee_saved(&main_saved, &mut main_code);
+        main_code.push_str("    ret\n");
+
+        let mut rodata = String::from(".section .rodata\n");
+        rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
+        rodata.push_str(".LC_fmt_float:\n    .asciz \"%.17g\\n\"\n");
+        rodata.push_str(".LC_fmt_float_plain:\n    .asciz \"%.17g\"\n");
+        rodata.push_str(".LC_fmt_int_plain:\n    .asciz \"%ld\"\n");
+        rodata.push_str(".LC_fmt_str:\n    .asciz \"%s\"\n");
+        rodata.push_str(".LC_struct_null:\n    .asciz \"null\"\n");
+        rodata.push_str(".LC_bool_true:\n    .asciz \"true\"\n");
+        rodata.push_str(".LC_bool_false:\n    .asciz \"false\"\n");
+        rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
+        for (label, bits) in &self.float_literals {
+            rodata.push_str(&format!("{}:\n    .quad {}\n", label, bits));
+        }
+        // String literals live in writable .data: their headers carry a
+        // reference count (0 = immortal, never freed), and .rodata is
+        // read-only.
+        let mut data = String::from(".section .data\n");
+        for (label, content) in &self.string_literals {
+            // Strings carry a 24-byte header (len, cap, refcount) before
+            // the NUL-terminated data; the label still points at the data.
+            // A literal's refcount is 0: it is immortal, never freed and
+            // never appended to in place.
+            data.push_str("    .balign 8\n");
+            data.push_str(&format!(
+                "    .quad {}, {}, 0\n{}:\n",
+                content.len(),
+                content.len(),
+                label
+            ));
+            emit_bytes(&mut data, content.as_bytes());
+            data.push_str("    .byte 0\n");
+        }
+
+        let state_bytes = analyzed.slot_types.len().max(1) * 8;
+        let bss = format!(
+            ".section .bss\n    .balign 8\n    .globl __nexa_ui_state\n__nexa_ui_state:\n    .zero {}\n",
+            state_bytes
+        );
+
+        format!(
+            ".intel_syntax noprefix\n{}\n{}\n.text\n{}{}{}{}\n{}\n",
+            rodata, data, runtime_asm(), functions_code, render_code, main_code, bss
+        )
+    }
+}
+
+/// One compiled event handler: an `on_click` body (no parameter) or an
+/// `on_change(value)` body (one String/Bool parameter).
+struct UiHandlerInfo<'a> {
+    body: &'a Block,
+    param: Option<(Ident, Type)>,
+    span: Span,
+}
+
+fn collect_ui_handlers<'a>(app: &'a UiApp) -> Vec<UiHandlerInfo<'a>> {
+    let mut out = Vec::new();
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            collect_ui_item_handlers(item, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_ui_item_handlers<'a>(item: &'a UiItem, out: &mut Vec<UiHandlerInfo<'a>>) {
+    match item {
+        UiItem::Component(comp) => collect_ui_component_handlers(comp, out),
+        UiItem::EventHandler(handler) => out.push(UiHandlerInfo {
+            body: &handler.body,
+            param: None,
+            span: handler.span,
+        }),
+        UiItem::ChangeHandler(handler) => out.push(UiHandlerInfo {
+            body: &handler.body,
+            param: Some((handler.param.clone(), Type::String)),
+            span: handler.span,
+        }),
+        UiItem::Property(_) => {}
+    }
+}
+
+fn collect_ui_component_handlers<'a>(comp: &'a UiComponent, out: &mut Vec<UiHandlerInfo<'a>>) {
+    match comp {
+        UiComponent::Layout { items, .. } => {
+            for item in items {
+                collect_ui_item_handlers(item, out);
+            }
+        }
+        UiComponent::Button { handler, .. } => {
+            if let Some(h) = handler {
+                out.push(UiHandlerInfo {
+                    body: &h.body,
+                    param: None,
+                    span: h.span,
+                });
+            }
+        }
+        UiComponent::TextField { handler, .. } => {
+            if let Some(h) = handler {
+                out.push(UiHandlerInfo {
+                    body: &h.body,
+                    param: Some((h.param.clone(), Type::String)),
+                    span: h.span,
+                });
+            }
+        }
+        UiComponent::Checkbox { handler, .. } => {
+            if let Some(h) = handler {
+                out.push(UiHandlerInfo {
+                    body: &h.body,
+                    param: Some((h.param.clone(), Type::Bool)),
+                    span: h.span,
+                });
+            }
+        }
+        _ => {}
     }
 }
 
@@ -417,6 +656,396 @@ impl<'a> GenCtx<'a> {
     // --------------------------------------------------------------
     // NEXA UI 1.0 code generation (spec section 8).
     // --------------------------------------------------------------
+
+    fn gen_ui_handler(&mut self, info: &UiHandlerInfo, index: usize, out: &mut String) {
+        out.push_str(&format!("__nexa_ui_handler_{}:\n", index));
+        // Registers this handler's slots use (parameter included).
+        let mut slots = self.slots_in_stmts(&info.body.statements);
+        if let Some((param, _)) = &info.param {
+            slots.insert(self.binding(param.span));
+        }
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        // Like gen_action: the integer and float callee-saved registers
+        // this handler uses are saved before `push rbp`, each list
+        // padded to an even count so the stack stays 16-byte aligned.
+        let saved = Self::push_callee_saved(&int_regs_used, out);
+        let saved_float = Self::push_float_regs(&float_regs_used, out);
+        out.push_str("    push rbp\n    mov rbp, rsp\n");
+        out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
+        self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
+        let mut owned_slots = Vec::new();
+        if let Some((param, ty)) = &info.param {
+            // The runtime passes the event value in rcx (string pointer
+            // or 0/1 for a checkbox).
+            let slot = self.binding(param.span);
+            if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                owned_slots.push(slot);
+            }
+            if let Some(reg) = self.slot_reg(slot) {
+                if *ty == Type::Float {
+                    out.push_str(&format!("    movq {}, rcx\n", reg));
+                } else {
+                    out.push_str(&format!("    mov {}, rcx\n", reg));
+                }
+            } else {
+                let off = self.offset(slot);
+                out.push_str(&format!("    mov [rbp - {}], rcx\n", off));
+            }
+        }
+        let ret_label = format!("__nexa_ui_handler_{}_ret", index);
+        self.return_label = Some(ret_label.clone());
+        for stmt in &info.body.statements {
+            self.gen_stmt(stmt, 0, out);
+        }
+        // A bare `return` in a handler jumps here. Free the heap values
+        // this handler owns: its string/struct parameter (a value handed
+        // in from the UI) and its string/struct locals. State slots
+        // persist across handlers and are never released here. Handlers
+        // never return a value, and the caller ignores rax.
+        out.push_str(&format!("{}:\n", ret_label));
+        owned_slots.extend(self.owned_slots_in_stmts(&info.body.statements));
+        self.release_owned_slots(&owned_slots, out);
+        out.push_str("    leave\n");
+        Self::pop_float_regs(saved_float, &float_regs_used, out);
+        Self::pop_callee_saved(&saved, out);
+        out.push_str("    ret\n");
+        self.return_label = None;
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
+    }
+
+    /// The render function: prints the snapshot (headless backend) and
+    /// creates/updates the native widgets (windowed backend) in one pass.
+    /// Called by the C runtime, so the prologue is just `push rbp` and
+    /// the frame: at entry rsp is 8 mod 16 (return address), after the
+    /// push it is aligned, and the frame size is a multiple of 16, so
+    /// every runtime call below is aligned and has its shadow space in
+    /// the frame.
+    fn gen_ui_render(
+        &mut self,
+        app: &UiApp,
+        handler_indices: &HashMap<Span, usize>,
+        out: &mut String,
+    ) {
+        out.push_str("__nexa_ui_render:\n");
+        out.push_str("    push rbp\n    mov rbp, rsp\n");
+        out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
+        out.push_str("    call nexa_ui_begin_render\n");
+        if let Some(window) = &app.window {
+            self.gen_ui_window(app, window, handler_indices, out);
+        }
+        out.push_str("    xor eax, eax\n    leave\n    ret\n");
+    }
+
+    fn gen_ui_window(
+        &mut self,
+        app: &UiApp,
+        window: &UiWindow,
+        handler_indices: &HashMap<Span, usize>,
+        out: &mut String,
+    ) {
+        let title_prop = window.items.iter().find_map(|item| match item {
+            UiItem::Property(prop) if prop.name.name == "title" => Some(prop),
+            _ => None,
+        });
+        let size_prop = window.items.iter().find_map(|item| match item {
+            UiItem::Property(prop) if prop.name.name == "size" => Some(prop),
+            _ => None,
+        });
+
+        self.print_indent(0, out);
+        self.print_static("Window ", out);
+        match title_prop {
+            Some(prop) => self.print_expr_value(&prop.args[0], out),
+            None => self.print_static(&app.name, out),
+        }
+        self.print_static(" size=", out);
+        match size_prop {
+            Some(prop) => {
+                self.print_expr_value(&prop.args[0], out);
+                self.print_static("x", out);
+                self.print_expr_value(&prop.args[1], out);
+            }
+            None => {
+                out.push_str("    mov rcx, 800\n    call nexa_ui_print_int\n");
+                self.print_static("x", out);
+                out.push_str("    mov rcx, 600\n    call nexa_ui_print_int\n");
+            }
+        }
+        for item in &window.items {
+            if let UiItem::Property(prop) = item {
+                if prop.name.name == "title" || prop.name.name == "size" {
+                    continue;
+                }
+                self.print_static(" ", out);
+                self.print_static(&prop.name.name, out);
+                self.print_static("=", out);
+                self.print_expr_value(&prop.args[0], out);
+            }
+        }
+        out.push_str("    call nexa_ui_print_nl\n");
+
+        match title_prop {
+            Some(prop) => {
+                self.eval_to_temp(&prop.args[0], 0, out);
+            }
+            None => {
+                let label = self.intern_string(&app.name);
+                let temp = self.temp_offset(0);
+                out.push_str(&format!("    lea rax, [rip + {}]\n", label));
+                out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+            }
+        }
+        match size_prop {
+            Some(prop) => {
+                self.eval_to_temp(&prop.args[0], 1, out);
+                self.eval_to_temp(&prop.args[1], 2, out);
+            }
+            None => {
+                for (depth, value) in [(1usize, 800i64), (2, 600)] {
+                    let temp = self.temp_offset(depth);
+                    out.push_str(&format!(
+                        "    mov rax, {}\n    mov [rbp - {}], rax\n",
+                        value, temp
+                    ));
+                }
+            }
+        }
+        // nexa_ui_window(title, w, h): all three in rcx/rdx/r8.
+        out.push_str(&format!(
+            "    mov rcx, [rbp - {}]\n",
+            self.temp_offset(0)
+        ));
+        out.push_str(&format!(
+            "    mov rdx, [rbp - {}]\n",
+            self.temp_offset(1)
+        ));
+        out.push_str(&format!(
+            "    mov r8, [rbp - {}]\n",
+            self.temp_offset(2)
+        ));
+        out.push_str("    call nexa_ui_window\n");
+
+        for item in &window.items {
+            if let UiItem::Property(prop) = item {
+                if prop.name.name == "title" || prop.name.name == "size" {
+                    continue;
+                }
+                self.gen_ui_prop_call(prop, out);
+            }
+        }
+        for item in &window.items {
+            if let UiItem::Component(comp) = item {
+                self.gen_ui_component(comp, 1, handler_indices, out);
+            }
+        }
+    }
+
+    fn gen_ui_prop_call(&mut self, prop: &UiProperty, out: &mut String) {
+        if prop.args.is_empty() {
+            return;
+        }
+        let name_label = self.intern_string(&prop.name.name);
+        let ty = self.eval_to_temp(&prop.args[0], 0, out);
+        out.push_str(&format!("    lea rcx, [rip + {}]\n", name_label));
+        let temp = self.temp_offset(0);
+        match ty {
+            Type::Float => {
+                // The value is the second argument, so it goes in xmm1.
+                out.push_str(&format!("    movsd xmm1, [rbp - {}]\n", temp));
+                out.push_str("    call nexa_ui_prop_float\n");
+            }
+            Type::String => {
+                out.push_str(&format!("    mov rdx, [rbp - {}]\n", temp));
+                out.push_str("    call nexa_ui_prop_str\n");
+            }
+            Type::Bool => {
+                out.push_str(&format!("    mov rdx, [rbp - {}]\n", temp));
+                out.push_str("    call nexa_ui_prop_bool\n");
+            }
+            _ => {
+                out.push_str(&format!("    mov rdx, [rbp - {}]\n", temp));
+                out.push_str("    call nexa_ui_prop_int\n");
+            }
+        }
+    }
+
+    fn gen_ui_component(
+        &mut self,
+        comp: &UiComponent,
+        depth: usize,
+        handler_indices: &HashMap<Span, usize>,
+        out: &mut String,
+    ) {
+        match comp {
+            UiComponent::Layout { kind, items, .. } => {
+                let (kind_name, kind_id) = match kind {
+                    LayoutKind::Column => ("Column", 0),
+                    LayoutKind::Row => ("Row", 1),
+                    LayoutKind::Container => ("Container", 2),
+                };
+                self.print_indent(depth, out);
+                self.print_static(kind_name, out);
+                for item in items {
+                    if let UiItem::Property(prop) = item {
+                        self.print_static(" ", out);
+                        self.print_static(&prop.name.name, out);
+                        self.print_static("=", out);
+                        self.print_expr_value(&prop.args[0], out);
+                    }
+                }
+                out.push_str("    call nexa_ui_print_nl\n");
+                out.push_str(&format!(
+                    "    mov ecx, {}\n    call nexa_ui_begin_layout\n",
+                    kind_id
+                ));
+                for item in items {
+                    if let UiItem::Property(prop) = item {
+                        self.gen_ui_prop_call(prop, out);
+                    }
+                }
+                for item in items {
+                    if let UiItem::Component(child) = item {
+                        self.gen_ui_component(child, depth + 1, handler_indices, out);
+                    }
+                }
+                out.push_str("    call nexa_ui_end_layout\n");
+            }
+            UiComponent::Text { value, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Text ", out);
+                self.print_expr_value(value, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                match self.expr_type(value) {
+                    Type::Float => {
+                        self.gen_expr(value, 0, out);
+                        out.push_str("    call nexa_ui_text_float\n");
+                    }
+                    Type::String => {
+                        self.gen_expr(value, 0, out);
+                        if self.owned_heap_type(value).is_some() {
+                            // A concatenation (or a value loaded out of a
+                            // fresh container) rendered directly is a
+                            // temporary: the runtime copies it, then it is
+                            // released (every render would otherwise leak
+                            // one string). The pointer is stashed in the
+                            // frame temp (free once gen_expr returns) so
+                            // no push is needed and the stack stays
+                            // aligned across both calls.
+                            let temp = self.temp_offset(0);
+                            out.push_str(&format!(
+                                "    mov [rbp - {}], rax\n    mov rcx, rax\n    call nexa_ui_text_str\n    mov rcx, [rbp - {}]\n    call __nexa_release\n",
+                                temp, temp
+                            ));
+                        } else {
+                            out.push_str("    mov rcx, rax\n    call nexa_ui_text_str\n");
+                        }
+                    }
+                    Type::Bool => {
+                        self.gen_expr(value, 0, out);
+                        out.push_str("    mov rcx, rax\n    call nexa_ui_text_bool\n");
+                    }
+                    _ => {
+                        self.gen_expr(value, 0, out);
+                        out.push_str("    mov rcx, rax\n    call nexa_ui_text_int\n");
+                    }
+                }
+            }
+            UiComponent::Button { label, handler, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Button ", out);
+                self.print_expr_value(label, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                let label_owns = self.owned_heap_type(label).is_some();
+                self.gen_expr(label, 0, out);
+                // nexa_ui_button(label, handler): rcx, rdx. An owned
+                // label is stashed in the frame temp across the call
+                // (see the Text case) and released afterwards.
+                let temp = self.temp_offset(0);
+                if label_owns {
+                    out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+                }
+                out.push_str("    mov rcx, rax\n");
+                let span = handler.as_ref().map(|h| h.span);
+                self.emit_handler_ptr(handler_indices, span, "rdx", out);
+                out.push_str("    call nexa_ui_button\n");
+                if label_owns {
+                    out.push_str(&format!(
+                        "    mov rcx, [rbp - {}]\n    call __nexa_release\n",
+                        temp
+                    ));
+                }
+            }
+            UiComponent::TextField { bound, handler, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("TextField ", out);
+                self.print_expr_value(bound, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                let key = match bound {
+                    Expr::Variable { name } => name.name.clone(),
+                    _ => String::new(),
+                };
+                let key_label = self.intern_string(&key);
+                self.eval_to_temp(bound, 0, out);
+                out.push_str(&format!("    lea rcx, [rip + {}]\n", key_label));
+                out.push_str(&format!(
+                    "    mov rdx, [rbp - {}]\n",
+                    self.temp_offset(0)
+                ));
+                let span = handler.as_ref().map(|h| h.span);
+                self.emit_handler_ptr(handler_indices, span, "r8", out);
+                out.push_str("    call nexa_ui_textfield\n");
+            }
+            UiComponent::Checkbox { bound, handler, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Checkbox ", out);
+                self.print_expr_value(bound, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                let (key, slot) = match bound {
+                    Expr::Variable { name } => {
+                        (name.name.clone(), self.binding(name.span))
+                    }
+                    _ => (String::new(), 0),
+                };
+                let key_label = self.intern_string(&key);
+                self.eval_to_temp(bound, 0, out);
+                out.push_str(&format!("    lea rcx, [rip + {}]\n", key_label));
+                out.push_str(&format!(
+                    "    mov rdx, [rbp - {}]\n",
+                    self.temp_offset(0)
+                ));
+                let span = handler.as_ref().map(|h| h.span);
+                self.emit_handler_ptr(handler_indices, span, "r8", out);
+                // nexa_ui_checkbox(key, checked, handler, state_slot):
+                // the state slot index is the fourth argument, in r9.
+                out.push_str(&format!("    mov r9, {}\n", slot));
+                out.push_str("    call nexa_ui_checkbox\n");
+            }
+            UiComponent::Spacer { .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Spacer", out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                out.push_str("    call nexa_ui_spacer\n");
+            }
+            UiComponent::Divider { .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Divider", out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                out.push_str("    call nexa_ui_divider\n");
+            }
+            UiComponent::Image { source, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Image ", out);
+                self.print_expr_value(source, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                self.gen_expr(source, 0, out);
+                out.push_str("    mov rcx, rax\n    call nexa_ui_image\n");
+            }
+        }
+    }
 
     fn is_state_slot(&self, slot: usize) -> bool {
         self.analyzed.state_slots.contains(&slot)
@@ -1836,6 +2465,57 @@ impl<'a> GenCtx<'a> {
         ty
     }
 
+    fn print_static(&mut self, value: &str, out: &mut String) {
+        let label = self.intern_string(value);
+        out.push_str(&format!(
+            "    lea rax, [rip + {}]\n    mov rcx, rax\n    call nexa_ui_print_str\n",
+            label
+        ));
+    }
+
+    /// Evaluate an expression and print its value with the runtime helper
+    /// matching its type (a no-op in the windowed backend, which prints
+    /// nothing to stdout). A float result is already in xmm0, the first
+    /// float argument register; other values move to rcx.
+    fn print_expr_value(&mut self, expr: &Expr, out: &mut String) {
+        let ty = self.gen_expr(expr, 0, out);
+        match ty {
+            Type::Float => out.push_str("    call nexa_ui_print_float\n"),
+            Type::String => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_print_str\n")
+            }
+            Type::Bool => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_print_bool\n")
+            }
+            _ => out.push_str("    mov rcx, rax\n    call nexa_ui_print_int\n"),
+        }
+    }
+
+    fn print_indent(&mut self, depth: usize, out: &mut String) {
+        out.push_str(&format!(
+            "    mov ecx, {}\n    call nexa_ui_indent\n",
+            depth
+        ));
+    }
+
+    /// Emit a handler function pointer into `reg`, or zero when there is
+    /// no handler.
+    fn emit_handler_ptr(
+        &self,
+        handler_indices: &HashMap<Span, usize>,
+        span: Option<Span>,
+        reg: &str,
+        out: &mut String,
+    ) {
+        match span.and_then(|span| handler_indices.get(&span)) {
+            Some(index) => out.push_str(&format!(
+                "    lea {}, [rip + __nexa_ui_handler_{}]\n",
+                reg, index
+            )),
+            None => out.push_str(&format!("    xor {}, {}\n", reg, reg)),
+        }
+    }
+
 
 
 
@@ -1877,8 +2557,8 @@ impl<'a> GenCtx<'a> {
                 }
             }
             Stmt::UiApp { .. } => {
-                // A UI application is rejected by generate_analyzed, not
-                // compiled as a statement inside a function body.
+                // A UI application is compiled by generate_ui_analyzed, not
+                // as a statement inside a function body.
             }
             Stmt::If {
                 condition,
