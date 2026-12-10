@@ -1,4 +1,5 @@
-use crate::compile_program_to_assembly;
+use crate::compile_program_to_assembly_for_target;
+use crate::Target;
 use crate::imports::ImportContext;
 use crate::project::dependency::DependencyManager;
 use crate::project::lockfile::{LockedPackage, Lockfile};
@@ -18,6 +19,7 @@ pub enum BuildMode {
 pub struct BuildResult {
     pub binary_path: PathBuf,
     pub mode: BuildMode,
+    pub target: Target,
     pub duration: std::time::Duration,
     pub binary_size: u64,
 }
@@ -25,7 +27,19 @@ pub struct BuildResult {
 pub struct NativeBuilder;
 
 impl NativeBuilder {
+    /// Build for the host target (today's behavior).
     pub fn build(project_dir: &Path, mode: BuildMode) -> Result<BuildResult, String> {
+        Self::build_with_target(project_dir, mode, Target::host())
+    }
+
+    /// Build for an explicit target. Cross-target binaries go under
+    /// `build/<mode>/<triple>/` so they never clobber the host binary
+    /// in `build/<mode>/`.
+    pub fn build_with_target(
+        project_dir: &Path,
+        mode: BuildMode,
+        target: Target,
+    ) -> Result<BuildResult, String> {
         let start_time = Instant::now();
 
         let (manifest, _) = Manifest::load_from_dir(project_dir)?;
@@ -60,7 +74,14 @@ impl NativeBuilder {
             BuildMode::Debug => "debug",
             BuildMode::Release => "release",
         };
-        let out_dir = project_dir.join(&manifest.build.output).join(mode_subdir);
+        let out_dir = if target == Target::host() {
+            project_dir.join(&manifest.build.output).join(mode_subdir)
+        } else {
+            project_dir
+                .join(&manifest.build.output)
+                .join(mode_subdir)
+                .join(target.triple())
+        };
         fs::create_dir_all(&out_dir).map_err(|e| {
             format!(
                 "Failed to create output directory '{}': {}",
@@ -83,8 +104,9 @@ impl NativeBuilder {
         let program = crate::imports::load_program(&entry_path, &ctx)
             .map_err(|diag| crate::render_diagnostic(&diag, &source, &entry_path))?;
         let ui = crate::ui::is_ui_program(&program);
-        let asm_code = compile_program_to_assembly(&program, entry_path.to_str().unwrap())
-            .map_err(|diag| crate::render_diagnostic(&diag, &source, &entry_path))?;
+        let asm_code =
+            compile_program_to_assembly_for_target(&program, entry_path.to_str().unwrap(), target)
+                .map_err(|diag| crate::render_diagnostic(&diag, &source, &entry_path))?;
 
         fs::write(&temp_asm_path, &asm_code).map_err(|e| {
             format!(
@@ -98,8 +120,13 @@ impl NativeBuilder {
             BuildMode::Debug => &["-g", "-O0"],
             BuildMode::Release => &["-O3", "-s"],
         };
-        let link_result =
-            crate::link_native_binary(&temp_asm_path, &binary_path, ui, extra_cc_args);
+        let link_result = crate::link_native_binary_for_target(
+            &temp_asm_path,
+            &binary_path,
+            ui,
+            extra_cc_args,
+            target,
+        );
         let _ = fs::remove_file(&temp_asm_path);
         link_result.map_err(|e| format!("Linker Error: {}", e))?;
 
@@ -124,6 +151,7 @@ impl NativeBuilder {
         Ok(BuildResult {
             binary_path,
             mode,
+            target,
             duration,
             binary_size: metadata.len(),
         })

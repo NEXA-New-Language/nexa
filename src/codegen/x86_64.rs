@@ -65,7 +65,7 @@ impl X86_64CodeGen {
         let max_depth = max_expr_depth_program(&analyzed.program);
         let max_stack_args = max_call_stack_args(&analyzed.program);
         let outgoing = max_stack_args.saturating_sub(6);
-        let words = analyzed.slot_types.len() + max_depth + outgoing;
+        let words = analyzed.slot_types.len() + max_depth + 1 + outgoing;
         ctx.frame_size = (words * 8).div_ceil(16) * 16;
 
         // Registers main's own slots use (actions set their own when
@@ -95,6 +95,10 @@ impl X86_64CodeGen {
         ctx.current_int_regs = Vec::new();
         ctx.current_float_regs = Vec::new();
         ctx.emit_struct_release_helpers(&mut functions_code);
+        ctx.emit_array_release_helpers(&mut functions_code);
+        ctx.emit_array_append_helpers(&mut functions_code);
+        ctx.emit_struct_print_helpers(&mut functions_code);
+        ctx.emit_struct_eq_helpers(&mut functions_code);
 
         let main_saved = GenCtx::padded_callee_saved(&main_int_regs);
         let mut main_code = String::new();
@@ -118,6 +122,10 @@ impl X86_64CodeGen {
         let mut rodata = String::from(".section .rodata\n");
         rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
         rodata.push_str(".LC_fmt_float:\n    .asciz \"%.17g\\n\"\n");
+        rodata.push_str(".LC_fmt_float_plain:\n    .asciz \"%.17g\"\n");
+        rodata.push_str(".LC_fmt_int_plain:\n    .asciz \"%ld\"\n");
+        rodata.push_str(".LC_fmt_str:\n    .asciz \"%s\"\n");
+        rodata.push_str(".LC_struct_null:\n    .asciz \"null\"\n");
         rodata.push_str(".LC_bool_true:\n    .asciz \"true\"\n");
         rodata.push_str(".LC_bool_false:\n    .asciz \"false\"\n");
         rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
@@ -182,7 +190,7 @@ impl X86_64CodeGen {
         let max_depth = max_expr_depth_program(&analyzed.program);
         let max_stack_args = max_call_stack_args(&analyzed.program);
         let outgoing = max_stack_args.saturating_sub(6);
-        let words = analyzed.slot_types.len() + max_depth + outgoing;
+        let words = analyzed.slot_types.len() + max_depth + 1 + outgoing;
         ctx.frame_size = (words * 8).div_ceil(16) * 16;
 
         let mut functions_code = String::new();
@@ -209,6 +217,10 @@ impl X86_64CodeGen {
         ctx.current_int_regs = Vec::new();
         ctx.current_float_regs = Vec::new();
         ctx.emit_struct_release_helpers(&mut functions_code);
+        ctx.emit_array_release_helpers(&mut functions_code);
+        ctx.emit_array_append_helpers(&mut functions_code);
+        ctx.emit_struct_print_helpers(&mut functions_code);
+        ctx.emit_struct_eq_helpers(&mut functions_code);
         let mut render_code = String::new();
         ctx.gen_ui_render(app, &handler_indices, &mut render_code);
 
@@ -253,6 +265,10 @@ impl X86_64CodeGen {
         let mut rodata = String::from(".section .rodata\n");
         rodata.push_str(".LC_fmt_int:\n    .asciz \"%ld\\n\"\n");
         rodata.push_str(".LC_fmt_float:\n    .asciz \"%.17g\\n\"\n");
+        rodata.push_str(".LC_fmt_float_plain:\n    .asciz \"%.17g\"\n");
+        rodata.push_str(".LC_fmt_int_plain:\n    .asciz \"%ld\"\n");
+        rodata.push_str(".LC_fmt_str:\n    .asciz \"%s\"\n");
+        rodata.push_str(".LC_struct_null:\n    .asciz \"null\"\n");
         rodata.push_str(".LC_bool_true:\n    .asciz \"true\"\n");
         rodata.push_str(".LC_bool_false:\n    .asciz \"false\"\n");
         rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
@@ -509,7 +525,7 @@ impl<'a> GenCtx<'a> {
         let mut owned_slots = Vec::new();
         for (param, ty) in params.iter().zip(sig.params.iter()) {
             let slot = self.binding(param.span);
-            if matches!(ty, Type::String | Type::Struct(_)) {
+            if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
                 owned_slots.push(slot);
             }
             let off = self.offset(slot);
@@ -629,14 +645,227 @@ impl<'a> GenCtx<'a> {
         }
     }
 
+    /// Label fragment for a type, used to name per-element array release
+    /// helpers (`__nexa_release_array_<Elem>`).
+    fn type_mangle(ty: &Type) -> String {
+        match ty {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::String => "String".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::Void => "Void".to_string(),
+            Type::Struct(name) => format!("Struct_{}", name),
+            Type::Array(elem) => format!("Array_{}", Self::type_mangle(elem)),
+            Type::Function { .. } => "Function".to_string(),
+        }
+    }
+
     /// The release function for a heap value type (`__nexa_release` for a
-    /// string, `__nexa_release_<Name>` for a struct), or None for a value
+    /// string, `__nexa_release_<Name>` for a struct,
+    /// `__nexa_release_array_<Elem>` for an array), or None for a value
     /// type that needs no release.
     fn release_label(ty: &Type) -> Option<String> {
         match ty {
             Type::String => Some("__nexa_release".to_string()),
             Type::Struct(name) => Some(format!("__nexa_release_{}", name)),
+            Type::Array(elem) => Some(format!(
+                "__nexa_release_array_{}",
+                Self::type_mangle(elem)
+            )),
             _ => None,
+        }
+    }
+
+    /// The array element types used anywhere in the program, collected
+    /// from every analyzed expression type, slot type and action
+    /// signature, closed under nesting (an `Array(Array(Int))` also
+    /// needs the `Array(Int)` helpers), sorted by mangled name. Shared
+    /// by the per-element release and append helpers.
+    fn collect_array_elem_types(&self) -> Vec<Type> {
+        let mut worklist: Vec<Type> = Vec::new();
+        for ty in self.analyzed.expr_types.values() {
+            if let Type::Array(elem) = ty {
+                worklist.push((**elem).clone());
+            }
+        }
+        for ty in &self.analyzed.slot_types {
+            if let Type::Array(elem) = ty {
+                worklist.push((**elem).clone());
+            }
+        }
+        for sigs in self.analyzed.actions.values() {
+            for sig in sigs {
+                for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
+                    if let Type::Array(elem) = ty {
+                        worklist.push((**elem).clone());
+                    }
+                }
+            }
+        }
+        let mut elems: Vec<Type> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(ty) = worklist.pop() {
+            let key = Self::type_mangle(&ty);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            if let Type::Array(inner) = &ty {
+                worklist.push((**inner).clone());
+            }
+            elems.push(ty);
+        }
+        elems.sort_by_key(|ty| Self::type_mangle(ty));
+        elems
+    }
+
+    /// Emit one element-aware release helper per array element type used
+    /// in the program. `__nexa_release_array_<Elem>` decrements the
+    /// refcount at [ptr - 8] and, when it reaches 0, releases each heap
+    /// element and frees the 24-byte header plus the data. Plain
+    /// `__nexa_release` would free the block but leak heap elements.
+    fn emit_array_release_helpers(&self, out: &mut String) {
+        for elem in self.collect_array_elem_types() {
+            let name = Self::type_mangle(&elem);
+            out.push_str(&format!(
+                ".globl __nexa_release_array_{}\n__nexa_release_array_{}:\n",
+                name, name
+            ));
+            out.push_str("    test rdi, rdi\n");
+            out.push_str(&format!("    jz .Lrelarr_{}_done\n", name));
+            out.push_str("    cmp qword ptr [rdi - 8], 0\n");
+            out.push_str(&format!("    je .Lrelarr_{}_done\n", name));
+            out.push_str("    dec qword ptr [rdi - 8]\n");
+            out.push_str(&format!("    jnz .Lrelarr_{}_done\n", name));
+            if let Some(label) = Self::release_label(&elem) {
+                // Heap elements: release each one, then free the block.
+                // rbx = data pointer, r12 = length, r13 = index; the
+                // element release preserves the callee-saved registers.
+                out.push_str("    push rbx\n    push r12\n    push r13\n");
+                out.push_str("    mov rbx, rdi\n");
+                out.push_str("    mov r12, [rbx - 24]\n");
+                out.push_str("    xor r13, r13\n");
+                out.push_str(&format!(".Lrelarr_{}_loop:\n", name));
+                out.push_str("    cmp r13, r12\n");
+                out.push_str(&format!("    jae .Lrelarr_{}_free\n", name));
+                out.push_str("    mov rdi, [rbx + r13 * 8]\n");
+                out.push_str(&format!("    call {}\n", label));
+                out.push_str("    inc r13\n");
+                out.push_str(&format!("    jmp .Lrelarr_{}_loop\n", name));
+                out.push_str(&format!(".Lrelarr_{}_free:\n", name));
+                out.push_str("    lea rdi, [rbx - 24]\n    call free\n");
+                out.push_str("    pop r13\n    pop r12\n    pop rbx\n");
+            } else {
+                // Value elements need no per-element release.
+                out.push_str("    lea rdi, [rdi - 24]\n    call free\n");
+            }
+            out.push_str(&format!(".Lrelarr_{}_done:\n    ret\n", name));
+        }
+    }
+
+    /// Emit one append helper per array element type used in the
+    /// program. `__nexa_append_array_<Elem>(array, value)` returns the
+    /// (possibly new) array data pointer. The value is passed by its
+    /// 8 bytes in rsi (a Float's bits), so the helper is the same shape
+    /// for every element type; only the shared-reallocation path
+    /// differs, because it must retain each copied heap element. The
+    /// caller retained a borrowed heap value before the call, so the
+    /// helper never retains or releases the value itself.
+    ///
+    /// In place when the array is uniquely owned (refcount 1) with
+    /// room; otherwise a new block (double capacity, minimum 16). A
+    /// shared array is never mutated in place: the old block keeps its
+    /// elements, so each copied heap element is retained once (the new
+    /// block is an additional owner). A unique array's old block is
+    /// freed without releasing its elements (they moved to the new
+    /// block). Overflow and out-of-memory trap via
+    /// `__nexa_runtime_error`.
+    fn emit_array_append_helpers(&self, out: &mut String) {
+        for elem in self.collect_array_elem_types() {
+            let name = Self::type_mangle(&elem);
+            out.push_str(&format!(
+                ".globl __nexa_append_array_{}\n__nexa_append_array_{}:\n",
+                name, name
+            ));
+            // Five callee-saved pushes leave rsp 16-byte aligned for the
+            // malloc/memcpy/free/retain calls below.
+            out.push_str("    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n");
+            out.push_str("    mov rbx, rdi\n");
+            out.push_str("    mov r13, rsi\n");
+            out.push_str("    mov r12, [rbx - 24]\n");
+            out.push_str("    mov rcx, [rbx - 16]\n");
+            out.push_str("    cmp qword ptr [rbx - 8], 1\n");
+            out.push_str(&format!("    jne .Lappend_{}_grow\n", name));
+            out.push_str("    cmp r12, rcx\n");
+            out.push_str(&format!("    jae .Lappend_{}_grow\n", name));
+            out.push_str("    mov [rbx + r12 * 8], r13\n");
+            out.push_str("    inc qword ptr [rbx - 24]\n");
+            out.push_str("    mov rax, rbx\n");
+            out.push_str(&format!("    jmp .Lappend_{}_done\n", name));
+            out.push_str(&format!(".Lappend_{}_grow:\n", name));
+            out.push_str("    mov rax, rcx\n");
+            out.push_str("    shl rax, 1\n");
+            out.push_str(&format!("    jo .Lappend_{}_overflow\n", name));
+            out.push_str("    cmp rax, 16\n");
+            out.push_str(&format!("    jae .Lappend_{}_cap_ok\n", name));
+            out.push_str("    mov rax, 16\n");
+            out.push_str(&format!(".Lappend_{}_cap_ok:\n", name));
+            out.push_str("    mov r14, rax\n");
+            out.push_str("    mov rax, r14\n");
+            out.push_str("    shl rax, 3\n");
+            out.push_str(&format!("    jo .Lappend_{}_overflow\n", name));
+            out.push_str("    add rax, 24\n");
+            out.push_str(&format!("    jo .Lappend_{}_overflow\n", name));
+            out.push_str("    mov rdi, rax\n");
+            out.push_str("    call malloc\n");
+            out.push_str("    test rax, rax\n");
+            out.push_str(&format!("    jz .Lappend_{}_oom\n", name));
+            out.push_str("    mov r15, rax\n");
+            out.push_str("    lea rdi, [r15 + 24]\n");
+            out.push_str("    mov rsi, rbx\n");
+            out.push_str("    mov rdx, r12\n");
+            out.push_str("    shl rdx, 3\n");
+            out.push_str("    call memcpy\n");
+            out.push_str("    mov [r15 + 24 + r12 * 8], r13\n");
+            out.push_str("    mov rax, r12\n");
+            out.push_str("    inc rax\n");
+            out.push_str("    mov [r15], rax\n");
+            out.push_str("    mov [r15 + 8], r14\n");
+            out.push_str("    mov qword ptr [r15 + 16], 1\n");
+            out.push_str("    cmp qword ptr [rbx - 8], 1\n");
+            out.push_str(&format!("    jne .Lappend_{}_shared\n", name));
+            out.push_str("    lea rdi, [rbx - 24]\n");
+            out.push_str("    call free\n");
+            out.push_str(&format!("    jmp .Lappend_{}_ret\n", name));
+            out.push_str(&format!(".Lappend_{}_shared:\n", name));
+            out.push_str("    dec qword ptr [rbx - 8]\n");
+            if Self::release_label(&elem).is_some() {
+                // The old block survives and keeps its element
+                // references; the new block is an additional owner, so
+                // retain each copied heap element. r13 (the value) is
+                // already stored, so it serves as the loop index.
+                out.push_str("    xor r13, r13\n");
+                out.push_str(&format!(".Lappend_{}_retain:\n", name));
+                out.push_str("    cmp r13, r12\n");
+                out.push_str(&format!("    jae .Lappend_{}_ret\n", name));
+                out.push_str("    mov rdi, [r15 + 24 + r13 * 8]\n");
+                out.push_str("    call __nexa_retain\n");
+                out.push_str("    inc r13\n");
+                out.push_str(&format!("    jmp .Lappend_{}_retain\n", name));
+            }
+            out.push_str(&format!(".Lappend_{}_ret:\n", name));
+            out.push_str("    lea rax, [r15 + 24]\n");
+            out.push_str(&format!(".Lappend_{}_done:\n", name));
+            out.push_str("    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n");
+            out.push_str("    ret\n");
+            out.push_str(&format!(".Lappend_{}_overflow:\n", name));
+            out.push_str("    lea rdi, [rip + .Lerr_arr_size]\n");
+            out.push_str("    mov rsi, 22\n");
+            out.push_str("    call __nexa_runtime_error\n");
+            out.push_str(&format!(".Lappend_{}_oom:\n", name));
+            out.push_str("    lea rdi, [rip + .Lerr_oom]\n");
+            out.push_str("    mov rsi, 14\n");
+            out.push_str("    call __nexa_runtime_error\n");
         }
     }
 
@@ -657,7 +886,7 @@ impl<'a> GenCtx<'a> {
     /// already owned, and a literal is immortal, so neither is retained.
     /// `rax` still holds the pointer after `store_slot`.
     fn retain_heap_copy(&self, value: &Expr, ty: &Type, out: &mut String) {
-        if matches!(ty, Type::String | Type::Struct(_)) && self.owned_heap_type(value).is_none()
+        if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) && self.owned_heap_type(value).is_none()
         {
             self.spill_float_regs(out);
             out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
@@ -672,7 +901,7 @@ impl<'a> GenCtx<'a> {
     /// entry, and the global state array starts zeroed, so the first store
     /// releases a null pointer (a no-op).
     fn store_replacing(&self, value: &Expr, ty: &Type, slot: usize, out: &mut String) {
-        if !matches!(ty, Type::String | Type::Struct(_)) {
+        if !matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
             self.store_slot(out, ty, slot);
             return;
         }
@@ -702,14 +931,28 @@ impl<'a> GenCtx<'a> {
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
-    /// caller owns: a string concatenation, or a struct literal (which
-    /// always allocates). Anything else is borrowed (a variable, a field)
-    /// or immortal (a literal).
+    /// caller owns: a string concatenation, a struct literal (which
+    /// always allocates), an array literal (which always allocates), or
+    /// a field/element loaded out of a fresh container (a struct/array
+    /// literal). The last case is owned because the container is
+    /// released right after the load, so the load arms retain the value
+    /// first and the caller releases it. Anything else is borrowed (a
+    /// variable, a field, an element) or immortal (a literal).
     fn owned_heap_type(&self, expr: &Expr) -> Option<Type> {
         if self.expr_owns_string(expr) {
             Some(Type::String)
         } else if let Expr::StructLit { name, .. } = expr {
             Some(Type::Struct(name.name.clone()))
+        } else if matches!(expr, Expr::Array { .. }) {
+            Some(self.expr_type(expr))
+        } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
+            if self.owned_heap_type(base).is_some() {
+                let ty = self.expr_type(expr);
+                if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                    return Some(ty);
+                }
+            }
+            None
         } else {
             None
         }
@@ -742,7 +985,7 @@ impl<'a> GenCtx<'a> {
                     let slot = self.binding(name.span);
                     if matches!(
                         self.analyzed.slot_types.get(slot),
-                        Some(Type::String) | Some(Type::Struct(_))
+                        Some(Type::String) | Some(Type::Struct(_)) | Some(Type::Array(_))
                     ) && !self.is_state_slot(slot)
                     {
                         slots.push(slot);
@@ -813,6 +1056,153 @@ impl<'a> GenCtx<'a> {
             }
             out.push_str("    lea rdi, [rbx - 8]\n    call free\n    pop rbx\n");
             out.push_str(&format!(".Lrel_{}_done:\n    ret\n", name));
+        }
+    }
+
+    /// Emit one print helper per struct type. `__nexa_print_<Name>`
+    /// prints `Name{f1: v1, f2: v2}` (field names, matching NEXA literal
+    /// syntax) with NO trailing newline; the `print()` call site adds
+    /// it with `putchar('\n')`. A null pointer prints `null`. Nested
+    /// structs recurse; string fields print unquoted; float fields use
+    /// the shared `__nexa_format_float` so whole values show as `4.0`.
+    fn emit_struct_print_helpers(&mut self, out: &mut String) {
+        let mut names: Vec<&String> = self.analyzed.structs.keys().collect();
+        names.sort();
+        for name in names {
+            let def = &self.analyzed.structs[name];
+            out.push_str(&format!(
+                ".globl __nexa_print_{}\n__nexa_print_{}:\n",
+                name, name
+            ));
+            out.push_str("    test rdi, rdi\n");
+            out.push_str(&format!("    jz .Lprint_{}_null\n", name));
+            out.push_str("    push rbx\n    mov rbx, rdi\n    sub rsp, 48\n");
+            let open = self.intern_string(&format!("{}{{", name));
+            out.push_str(&format!(
+                "    lea rdi, [rip + .LC_fmt_str]\n    lea rsi, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                open
+            ));
+            for (i, (field_name, field_ty)) in def.fields.iter().enumerate() {
+                if i > 0 {
+                    let sep = self.intern_string(", ");
+                    out.push_str(&format!(
+                        "    lea rdi, [rip + .LC_fmt_str]\n    lea rsi, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                        sep
+                    ));
+                }
+                let field_lbl = self.intern_string(&format!("{}: ", field_name));
+                out.push_str(&format!(
+                    "    lea rdi, [rip + .LC_fmt_str]\n    lea rsi, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                    field_lbl
+                ));
+                match field_ty {
+                    Type::Int | Type::Bool => {
+                        if *field_ty == Type::Bool {
+                            out.push_str(&format!(
+                                "    mov rax, [rbx + {}]\n    test rax, rax\n    jz .Lprint_{}_f{}_false\n    lea rsi, [rip + .LC_bool_true]\n    jmp .Lprint_{}_f{}_done\n.Lprint_{}_f{}_false:\n    lea rsi, [rip + .LC_bool_false]\n.Lprint_{}_f{}_done:\n    lea rdi, [rip + .LC_fmt_str]\n    xor eax, eax\n    call printf\n",
+                                8 * i, name, i, name, i, name, i, name, i
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "    lea rdi, [rip + .LC_fmt_int_plain]\n    mov rsi, [rbx + {}]\n    xor eax, eax\n    call printf\n",
+                                8 * i
+                            ));
+                        }
+                    }
+                    Type::Float => {
+                        out.push_str(&format!(
+                            "    movsd xmm0, [rbx + {}]\n    lea rdi, [rsp]\n    call __nexa_format_float\n    lea rdi, [rip + .LC_fmt_str]\n    mov rsi, rsp\n    xor eax, eax\n    call printf\n",
+                            8 * i
+                        ));
+                    }
+                    Type::String => {
+                        out.push_str(&format!(
+                            "    lea rdi, [rip + .LC_fmt_str]\n    mov rsi, [rbx + {}]\n    xor eax, eax\n    call printf\n",
+                            8 * i
+                        ));
+                    }
+                    Type::Struct(nested) => {
+                        out.push_str(&format!(
+                            "    mov rdi, [rbx + {}]\n    call __nexa_print_{}\n",
+                            8 * i, nested
+                        ));
+                    }
+                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct"),
+                }
+            }
+            let close = self.intern_string("}");
+            out.push_str(&format!(
+                "    lea rdi, [rip + .LC_fmt_str]\n    lea rsi, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                close
+            ));
+            out.push_str("    add rsp, 48\n    pop rbx\n    ret\n");
+            out.push_str(&format!(
+                ".Lprint_{}_null:\n    lea rdi, [rip + .LC_fmt_str]\n    lea rsi, [rip + .LC_struct_null]\n    xor eax, eax\n    call printf\n    ret\n",
+                name
+            ));
+        }
+    }
+
+    /// Emit one equality helper per struct type. `__nexa_struct_eq_<Name>`
+    /// compares two struct pointers field by field and returns 1 when
+    /// equal, 0 otherwise. Both null counts as equal, one null as
+    /// unequal. Int/Bool fields compare as integers; float fields use
+    /// `ucomisd` with the parity check so NaN != NaN; string fields use
+    /// `__nexa_str_eq`; nested structs recurse.
+    fn emit_struct_eq_helpers(&self, out: &mut String) {
+        let mut names: Vec<&String> = self.analyzed.structs.keys().collect();
+        names.sort();
+        for name in names {
+            let def = &self.analyzed.structs[name];
+            out.push_str(&format!(
+                ".globl __nexa_struct_eq_{}\n__nexa_struct_eq_{}:\n",
+                name, name
+            ));
+            out.push_str("    test rdi, rdi\n");
+            out.push_str(&format!("    jnz .Leq_{}_both\n", name));
+            out.push_str("    test rsi, rsi\n");
+            out.push_str(&format!("    jz .Leq_{}_bothnull\n", name));
+            out.push_str("    xor eax, eax\n    ret\n");
+            out.push_str(&format!(".Leq_{}_bothnull:\n    mov eax, 1\n    ret\n", name));
+            out.push_str(&format!(".Leq_{}_both:\n", name));
+            out.push_str("    test rsi, rsi\n");
+            out.push_str(&format!("    jnz .Leq_{}_compare\n", name));
+            out.push_str("    xor eax, eax\n    ret\n");
+            out.push_str(&format!(".Leq_{}_compare:\n", name));
+            out.push_str("    push rbx\n    push r12\n    mov rbx, rdi\n    mov r12, rsi\n");
+            for (i, (_, field_ty)) in def.fields.iter().enumerate() {
+                match field_ty {
+                    Type::Int | Type::Bool => {
+                        out.push_str(&format!(
+                            "    mov rax, [rbx + {}]\n    cmp rax, [r12 + {}]\n    jne .Leq_{}_false\n",
+                            8 * i, 8 * i, name
+                        ));
+                    }
+                    Type::Float => {
+                        out.push_str(&format!(
+                            "    movsd xmm0, [rbx + {}]\n    ucomisd xmm0, [r12 + {}]\n    jp .Leq_{}_false\n    jne .Leq_{}_false\n",
+                            8 * i, 8 * i, name, name
+                        ));
+                    }
+                    Type::String => {
+                        out.push_str(&format!(
+                            "    mov rdi, [rbx + {}]\n    mov rsi, [r12 + {}]\n    call __nexa_str_eq\n    test eax, eax\n    jz .Leq_{}_false\n",
+                            8 * i, 8 * i, name
+                        ));
+                    }
+                    Type::Struct(nested) => {
+                        out.push_str(&format!(
+                            "    mov rdi, [rbx + {}]\n    mov rsi, [r12 + {}]\n    call __nexa_struct_eq_{}\n    test eax, eax\n    jz .Leq_{}_false\n",
+                            8 * i, 8 * i, nested, name
+                        ));
+                    }
+                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct"),
+                }
+            }
+            out.push_str(&format!(
+                "    mov eax, 1\n    pop r12\n    pop rbx\n    ret\n.Leq_{}_false:\n    xor eax, eax\n    pop r12\n    pop rbx\n    ret\n",
+                name
+            ));
         }
     }
 
@@ -1095,6 +1485,25 @@ impl<'a> GenCtx<'a> {
         out.push_str(&format!("    mov rbx, [rbp - {}]\n", base_temp));
         out.push_str("    cmp rax, [rbx - 24]\n");
         out.push_str(&format!("    jae {}\n", bounds));
+        if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+            // A borrowed heap value gains a second owner in the array:
+            // retain it first, so the release of the old element below
+            // cannot free the value being stored (`a[i] = a[i]`).
+            if self.owned_heap_type(value).is_none() {
+                self.spill_float_regs(out);
+                out.push_str(&format!(
+                    "    mov rdi, [rbp - {}]\n    call __nexa_retain\n",
+                    value_temp
+                ));
+                self.reload_float_regs(out);
+            }
+            // Release the old element. The release call clobbers rax
+            // (the index), so it is reloaded from its temp afterwards;
+            // rbx (the base) is callee-saved and survives.
+            out.push_str("    mov rdi, [rbx + rax * 8]\n");
+            self.emit_release_rdi(&value_ty, out);
+            out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+        }
         if value_ty == Type::Float {
             out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", value_temp));
             out.push_str("    movsd [rbx + rax * 8], xmm0\n");
@@ -1204,7 +1613,7 @@ impl<'a> GenCtx<'a> {
         out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
         let value_ty = self.gen_expr(value, depth + 1, out);
         debug_assert_eq!(value_ty, field_ty);
-        if matches!(value_ty, Type::String | Type::Struct(_))
+        if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_))
             && self.owned_heap_type(value).is_none()
         {
             self.spill_float_regs(out);
@@ -1214,7 +1623,7 @@ impl<'a> GenCtx<'a> {
             self.reload_float_regs(out);
         }
         out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
-        if matches!(field_ty, Type::String | Type::Struct(_)) {
+        if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
             // Save the new value (in rax) across the release of the old
             // field value.
             out.push_str("    push rax\n");
@@ -1630,7 +2039,7 @@ impl<'a> GenCtx<'a> {
             // The runtime passes the event value in rdi (string pointer or
             // 0/1 for a checkbox).
             let slot = self.binding(param.span);
-            if matches!(ty, Type::String | Type::Struct(_)) {
+            if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
                 owned_slots.push(slot);
             }
             if let Some(reg) = self.slot_reg(slot) {
@@ -1867,8 +2276,9 @@ impl<'a> GenCtx<'a> {
                     }
                     Type::String => {
                         self.gen_expr(value, 0, out);
-                        if self.expr_owns_string(value) {
-                            // A concatenation rendered directly is a
+                        if self.owned_heap_type(value).is_some() {
+                            // A concatenation (or a value loaded out of a
+                            // fresh container) rendered directly is a
                             // temporary: the runtime copies it, then it is
                             // released (every render would otherwise leak
                             // one string).
@@ -1894,7 +2304,7 @@ impl<'a> GenCtx<'a> {
                 self.print_static("Button ", out);
                 self.print_expr_value(label, out);
                 out.push_str("    call nexa_ui_print_nl\n");
-                let label_owns = self.expr_owns_string(label);
+                let label_owns = self.owned_heap_type(label).is_some();
                 self.gen_expr(label, 0, out);
                 if label_owns {
                     out.push_str("    push rax\n");
@@ -2108,7 +2518,7 @@ impl<'a> GenCtx<'a> {
                     // retain it here: the caller owns the returned
                     // reference. A fresh heap value is transferred as-is.
                     let ty = self.expr_type(expr);
-                    if matches!(ty, Type::String | Type::Struct(_))
+                    if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_))
                         && self.owned_heap_type(expr).is_none()
                     {
                         self.spill_float_regs(out);
@@ -2278,8 +2688,8 @@ impl<'a> GenCtx<'a> {
                     // still sits in its temp slot; the right one is in rbx
                     // (callee-saved, preserved by the helper call). The
                     // result in rax is saved across the releases.
-                    let left_owns = self.expr_owns_string(left);
-                    let right_owns = self.expr_owns_string(right);
+                    let left_owns = self.owned_heap_type(left).is_some();
+                    let right_owns = self.owned_heap_type(right).is_some();
                     match op {
                         BinaryOp::Add => {
                             self.spill_float_regs(out);
@@ -2311,6 +2721,50 @@ impl<'a> GenCtx<'a> {
                         }
                         self.reload_float_regs(out);
                         out.push_str("    pop rax\n");
+                    }
+                    if *op == BinaryOp::NotEqual {
+                        out.push_str("    xor eax, 1\n");
+                    }
+                    return result_ty;
+                }
+
+                if matches!(left_ty, Type::Struct(_)) {
+                    // Struct equality is field-wise (see
+                    // __nexa_struct_eq_<Name>). The left operand is in
+                    // rax (its temp slot) and the right one in rbx;
+                    // owned struct literals are released after the call.
+                    let name = match &left_ty {
+                        Type::Struct(n) => n.clone(),
+                        _ => unreachable!(),
+                    };
+                    let left_owns = self.owned_heap_type(left).is_some();
+                    let right_owns = self.owned_heap_type(right).is_some();
+                    self.spill_float_regs(out);
+                    out.push_str(&format!(
+                        "    mov rdi, rax\n    mov rsi, rbx\n    call __nexa_struct_eq_{}\n",
+                        name
+                    ));
+                    self.reload_float_regs(out);
+                    if left_owns || right_owns {
+                        // Stash the result in 16 bytes of stack (not
+                        // push/pop) so the stack stays aligned for the
+                        // release calls.
+                        out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
+                        self.spill_float_regs(out);
+                        if left_owns {
+                            out.push_str(&format!(
+                                "    mov rdi, [rbp - {}]\n    call __nexa_release_{}\n",
+                                temp, name
+                            ));
+                        }
+                        if right_owns {
+                            out.push_str(&format!(
+                                "    mov rdi, rbx\n    call __nexa_release_{}\n",
+                                name
+                            ));
+                        }
+                        self.reload_float_regs(out);
+                        out.push_str("    mov rax, [rsp]\n    add rsp, 16\n");
                     }
                     if *op == BinaryOp::NotEqual {
                         out.push_str("    xor eax, 1\n");
@@ -2395,7 +2849,7 @@ impl<'a> GenCtx<'a> {
                     match ty {
                         Type::Float => out.push_str("    call __nexa_print_float\n"),
                         Type::String => {
-                            if self.expr_owns_string(&args[0]) {
+                            if self.owned_heap_type(&args[0]).is_some() {
                                 // A concatenation printed directly is a
                                 // temporary: print borrows it, then it is
                                 // released.
@@ -2408,6 +2862,26 @@ impl<'a> GenCtx<'a> {
                         }
                         Type::Bool => {
                             out.push_str("    mov rdi, rax\n    call __nexa_print_bool\n")
+                        }
+                        Type::Struct(name) => {
+                            // The helper prints with no trailing newline;
+                            // the call site adds it. A struct literal
+                            // printed directly is a temporary: print
+                            // borrows it, then it is released. The
+                            // pointer is stashed in 16 bytes of stack
+                            // (not push/pop) so the stack stays aligned
+                            // for the printf calls inside the helper.
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                out.push_str(&format!(
+                                    "    sub rsp, 16\n    mov [rsp], rax\n    mov rdi, rax\n    call __nexa_print_{}\n    mov edi, 10\n    call putchar\n    mov rdi, [rsp]\n    add rsp, 16\n    call __nexa_release_{}\n",
+                                    name, name
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "    mov rdi, rax\n    call __nexa_print_{}\n    mov edi, 10\n    call putchar\n",
+                                    name
+                                ));
+                            }
                         }
                         _ => out.push_str("    mov rdi, rax\n    call __nexa_print_int\n"),
                     }
@@ -2427,10 +2901,69 @@ impl<'a> GenCtx<'a> {
                             self.reload_float_regs(out);
                         }
                         _ => {
-                            out.push_str("    mov rax, [rax - 24]\n");
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                // A fresh array literal: read its length,
+                                // then release it (it is a temporary). The
+                                // length is stashed above the pointer in 16
+                                // bytes of stack so the stack stays aligned
+                                // for the release call.
+                                out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
+                                out.push_str("    mov rax, [rax - 24]\n");
+                                out.push_str("    mov [rsp + 8], rax\n");
+                                out.push_str("    mov rdi, [rsp]\n");
+                                self.emit_release_rdi(&arg_ty, out);
+                                out.push_str("    mov rax, [rsp + 8]\n    add rsp, 16\n");
+                            } else {
+                                out.push_str("    mov rax, [rax - 24]\n");
+                            }
                         }
                     }
                     return Type::Int;
+                }
+
+                if callee.name == "append" {
+                    // append(arr, value): grow the array in place
+                    // (copy-on-write when shared). The helper returns the
+                    // possibly-new array pointer, which is stored back
+                    // into the variable's slot; the old pointer was
+                    // already handled by the helper, so this is a plain
+                    // store, not store_replacing. A borrowed heap value
+                    // is retained exactly once before the call (the
+                    // array now owns a reference to it).
+                    let Expr::Variable { name } = &args[0] else {
+                        unreachable!("append's first argument is a variable (semantics)")
+                    };
+                    let slot = self.binding(name.span);
+                    let arr_ty = self.gen_expr(&args[0], depth, out);
+                    let elem_ty = match &arr_ty {
+                        Type::Array(elem) => (**elem).clone(),
+                        _ => unreachable!("append's first argument is an array (semantics)"),
+                    };
+                    let arr_temp = self.temp_offset(depth);
+                    store_temp(out, &arr_ty, arr_temp);
+                    let value_ty = self.gen_expr(&args[1], depth + 1, out);
+                    if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_))
+                        && self.owned_heap_type(&args[1]).is_none()
+                    {
+                        self.spill_float_regs(out);
+                        out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
+                        self.reload_float_regs(out);
+                    }
+                    self.spill_float_regs(out);
+                    out.push_str(&format!("    mov rdi, [rbp - {}]\n", arr_temp));
+                    if value_ty == Type::Float {
+                        out.push_str("    movq rsi, xmm0\n");
+                    } else {
+                        out.push_str("    mov rsi, rax\n");
+                    }
+                    out.push_str(&format!(
+                        "    call __nexa_append_array_{}\n",
+                        Self::type_mangle(&elem_ty)
+                    ));
+                    self.reload_float_regs(out);
+                    self.store_slot(out, &arr_ty, slot);
+                    out.push_str("    xor eax, eax\n");
+                    return Type::Void;
                 }
 
                 let overloads = &self.analyzed.actions[&callee.name];
@@ -2454,7 +2987,7 @@ impl<'a> GenCtx<'a> {
                 // float registers first: the retain calls may clobber them.
                 self.spill_float_regs(out);
                 for (i, (arg, ty)) in args.iter().zip(sig.params.iter()).enumerate() {
-                    if matches!(ty, Type::String | Type::Struct(_))
+                    if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_))
                         && self.owned_heap_type(arg).is_none()
                     {
                         let temp = self.temp_offset(depth + i);
@@ -2531,7 +3064,7 @@ impl<'a> GenCtx<'a> {
                 out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
                 for (i, (_, value)) in fields.iter().enumerate() {
                     let field_ty = self.gen_expr(value, depth + 1, out);
-                    if matches!(field_ty, Type::String | Type::Struct(_))
+                    if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_))
                         && self.owned_heap_type(value).is_none()
                     {
                         self.spill_float_regs(out);
@@ -2559,7 +3092,9 @@ impl<'a> GenCtx<'a> {
                     // then release the base (it is a temporary). The base
                     // pointer is kept in rbx, and the field value is saved
                     // in a temp across the release call, so the stack stays
-                    // aligned for it.
+                    // aligned for it. A heap field whose only owner is the
+                    // base is retained first, so the base release cannot
+                    // free the value being loaded.
                     out.push_str("    mov rbx, rax\n");
                     let temp = self.temp_offset(depth);
                     if field_ty == Type::Float {
@@ -2571,6 +3106,11 @@ impl<'a> GenCtx<'a> {
                     } else {
                         out.push_str(&format!("    mov rax, [rbx + {}]\n", off));
                         out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+                        if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                            self.spill_float_regs(out);
+                            out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
+                            self.reload_float_regs(out);
+                        }
                         out.push_str("    mov rdi, rbx\n");
                         self.emit_release_rdi(&base_ty, out);
                         out.push_str(&format!("    mov rax, [rbp - {}]\n", temp));
@@ -2582,9 +3122,11 @@ impl<'a> GenCtx<'a> {
                 }
             }
             Expr::Array { elements, .. } => {
-                // Heap layout: a 24-byte header (len, capacity, shared)
-                // before the element data, exactly like strings. The value
-                // is the data pointer, so `len()` reads the same slot.
+                // Heap layout: a 24-byte header (len, capacity,
+                // refcount) before the element data, exactly like
+                // strings. The value is the data pointer, so `len()`
+                // reads the same slot. A fresh literal starts at
+                // refcount 1.
                 let elem_ty = match &result_ty {
                     Type::Array(elem) => (**elem).clone(),
                     _ => unreachable!("array literal must have an array type"),
@@ -2600,7 +3142,7 @@ impl<'a> GenCtx<'a> {
                 self.reload_float_regs(out);
                 out.push_str(&format!("    mov qword ptr [rax], {}\n", n));
                 out.push_str(&format!("    mov qword ptr [rax + 8], {}\n", n));
-                out.push_str("    mov qword ptr [rax + 16], 0\n");
+                out.push_str("    mov qword ptr [rax + 16], 1\n");
                 for i in 0..n {
                     let temp = self.temp_offset(depth + i);
                     if elem_ty == Type::Float {
@@ -2610,6 +3152,23 @@ impl<'a> GenCtx<'a> {
                             24 + i * 8
                         ));
                     } else {
+                        // A borrowed heap element (a variable, a field,
+                        // an element) gains a second owner in the array:
+                        // retain it. A fresh heap value is transferred
+                        // as-is. The block pointer lives in rax, so it is
+                        // pushed across the retain call (__nexa_retain is
+                        // a leaf that makes no calls, so the push is safe
+                        // here).
+                        if matches!(elem_ty, Type::String | Type::Struct(_) | Type::Array(_))
+                            && self.owned_heap_type(&elements[i]).is_none()
+                        {
+                            self.spill_float_regs(out);
+                            out.push_str(&format!(
+                                "    push rax\n    mov rdi, [rbp - {}]\n    call __nexa_retain\n    pop rax\n",
+                                temp
+                            ));
+                            self.reload_float_regs(out);
+                        }
                         out.push_str(&format!(
                             "    mov rbx, [rbp - {}]\n    mov [rax + {}], rbx\n",
                             temp,
@@ -2642,6 +3201,30 @@ impl<'a> GenCtx<'a> {
                     out.push_str("    movsd xmm0, [rbx + rax * 8]\n");
                 } else {
                     out.push_str("    mov rax, [rbx + rax * 8]\n");
+                }
+                if self.owned_heap_type(base).is_some() {
+                    // The base is a fresh array literal: the element is
+                    // loaded, then the base is released (it is a
+                    // temporary). The element is saved in the index temp
+                    // across the release call. A heap element whose only
+                    // owner is the base is retained first, so the base
+                    // release cannot free the value being loaded.
+                    if elem_ty == Type::Float {
+                        out.push_str(&format!("    movsd [rbp - {}], xmm0\n", index_temp));
+                        out.push_str("    mov rdi, rbx\n");
+                        self.emit_release_rdi(&base_ty, out);
+                        out.push_str(&format!("    movsd xmm0, [rbp - {}]\n", index_temp));
+                    } else {
+                        out.push_str(&format!("    mov [rbp - {}], rax\n", index_temp));
+                        if matches!(elem_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                            self.spill_float_regs(out);
+                            out.push_str("    mov rdi, rax\n    call __nexa_retain\n");
+                            self.reload_float_regs(out);
+                        }
+                        out.push_str("    mov rdi, rbx\n");
+                        self.emit_release_rdi(&base_ty, out);
+                        out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                    }
                 }
                 out.push_str(&format!("    jmp {}\n", done));
                 out.push_str(&format!("{}:\n", bounds));
@@ -3341,12 +3924,57 @@ __nexa_print_int:
     add rsp, 8
     ret
 
-__nexa_print_float:
-    sub rsp, 8
-    lea rdi, [rip + .LC_fmt_float]
+__nexa_format_float:
+    # rdi = a 40-byte buffer, xmm0 = the double. Format with
+    # snprintf("%.17g") into the buffer, then append ".0" when the text
+    # has no '.', exponent or nan/inf marker, so whole-valued floats
+    # read as "4.0" not "4" (%.17g alone strips the decimal point).
+    # The buffer is NUL-terminated. Used by __nexa_print_float and by
+    # the per-struct print helpers for float fields.
+    push rbx
+    mov rbx, rdi
+    mov esi, 40
+    lea rdx, [rip + .LC_fmt_float_plain]
     mov eax, 1
-    call printf
-    add rsp, 8
+    call snprintf
+    # rax = the length that would have been written (or negative on
+    # failure). Leave the buffer as-is when truncated or on failure.
+    cmp rax, 37
+    ja .Lfmt_float_done
+    # Scan buf[0..rax] for '.', 'e', 'E', 'n' (nan) or 'i' (inf).
+    xor ecx, ecx
+.Lfmt_float_scan:
+    cmp rcx, rax
+    jae .Lfmt_float_append
+    movzx edx, byte ptr [rbx + rcx]
+    cmp dl, '.'
+    je .Lfmt_float_done
+    cmp dl, 'e'
+    je .Lfmt_float_done
+    cmp dl, 'E'
+    je .Lfmt_float_done
+    cmp dl, 'n'
+    je .Lfmt_float_done
+    cmp dl, 'i'
+    je .Lfmt_float_done
+    inc rcx
+    jmp .Lfmt_float_scan
+.Lfmt_float_append:
+    # No marker found: append ".0" and a NUL terminator.
+    mov word ptr [rbx + rax], 0x302e
+    mov byte ptr [rbx + rax + 2], 0
+.Lfmt_float_done:
+    pop rbx
+    ret
+
+__nexa_print_float:
+    # xmm0 = the double. Format it, then print with a newline.
+    sub rsp, 56
+    mov rdi, rsp
+    call __nexa_format_float
+    mov rdi, rsp
+    call puts
+    add rsp, 56
     ret
 
 __nexa_print_string:
@@ -3384,6 +4012,9 @@ __nexa_print_bool:
 .Lerr_str_size:
     .ascii "string concatenation overflow\n"
 .Lerr_str_size_len = . - .Lerr_str_size
+.Lerr_arr_size:
+    .ascii "array append overflow\n"
+.Lerr_arr_size_len = . - .Lerr_arr_size
 .Lerr_oom:
     .ascii "out of memory\n"
 .Lerr_oom_len = . - .Lerr_oom

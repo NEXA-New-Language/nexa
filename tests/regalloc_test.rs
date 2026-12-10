@@ -59,7 +59,7 @@ fn float_loop_is_correct() {
         "float_loop",
         "var x = 0.0\nvar i = 0\nwhile i < 10000000 {\n    x = x + 0.5\n    i = i + 1\n}\nprint(x)\nprint(i)\n",
     );
-    assert_eq!(out, "5000000\n10000000\n");
+    assert_eq!(out, "5000000.0\n10000000\n");
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn float_variable_survives_a_call() {
         "float_survives_action_call",
         "action show(v) {\n    print(v)\n}\nvar x = 2.5\nshow(x)\nprint(x + 1.0)\nshow(9.0)\nprint(x)\n",
     );
-    assert_eq!(out, "2.5\n3.5\n9\n2.5\n");
+    assert_eq!(out, "2.5\n3.5\n9.0\n2.5\n");
 }
 
 #[test]

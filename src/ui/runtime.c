@@ -561,13 +561,32 @@ void nexa_ui_text_int(long long v) {
 #endif
 }
 
+/* Format a float the way print() does: %.17g, but with ".0" appended
+ * when the text has no '.', exponent or nan/inf marker, so whole-valued
+ * floats read as "4.0" rather than "4". */
+static void format_float(char *buf, size_t n, double v) {
+    int len = snprintf(buf, n, "%.17g", v);
+    if (len < 0 || (size_t)len + 2 >= n) {
+        return;
+    }
+    for (int i = 0; i < len; i++) {
+        char c = buf[i];
+        if (c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'i') {
+            return;
+        }
+    }
+    buf[len] = '.';
+    buf[len + 1] = '0';
+    buf[len + 2] = '\0';
+}
+
 void nexa_ui_text_float(double v) {
     if (g_mode != MODE_GTK) {
         return;
     }
 #ifndef NEXA_UI_NO_GTK
     char buf[64];
-    snprintf(buf, sizeof buf, "%.17g", v);
+    format_float(buf, sizeof buf, v);
     ui_text_value(buf);
 #endif
 }
@@ -843,7 +862,9 @@ void nexa_ui_print_float(double v) {
     if (g_mode == MODE_GTK) {
         return;
     }
-    printf("%.17g", v);
+    char buf[64];
+    format_float(buf, sizeof buf, v);
+    fputs(buf, stdout);
 }
 
 void nexa_ui_print_bool(int v) {

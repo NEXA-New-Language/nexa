@@ -3,6 +3,7 @@ use crate::project::dependency::DependencyManager;
 use crate::project::lockfile::Lockfile;
 use crate::project::manifest::Manifest;
 use crate::project::template::ProjectTemplate;
+use crate::Target;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,53 @@ impl CliHandler {
         Ok(())
     }
 
-    pub fn handle_build(release: bool) -> Result<(), String> {
+    /// Parse `--target <triple>` / `--target=<triple>` out of the CLI
+    /// args. Returns `Ok(None)` when no `--target` flag is present (the
+    /// caller then uses the host target). An unknown triple or a missing
+    /// value is an error listing the valid targets.
+    pub fn parse_target(args: &[String]) -> Result<Option<Target>, String> {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = &args[i];
+            let value: Option<String> = if arg == "--target" {
+                if i + 1 >= args.len() {
+                    return Err(format!(
+                        "Error: --target requires a value. Example: nexa build --target aarch64-apple-darwin\nValid targets: {}",
+                        Target::VALID_TRIPLES.join(", ")
+                    ));
+                }
+                i += 1;
+                Some(args[i].clone())
+            } else if let Some(v) = arg.strip_prefix("--target=") {
+                Some(v.to_string())
+            } else {
+                None
+            };
+            if let Some(value) = value {
+                return match Target::from_str(&value) {
+                    Some(target) => Ok(Some(target)),
+                    None => Err(format!(
+                        "Error: Unknown target '{}'.\nValid targets: {}",
+                        value,
+                        Target::VALID_TRIPLES.join(", ")
+                    )),
+                };
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
+    /// Refusal message for executing a binary built for another target.
+    pub fn cannot_run_message(target: Target) -> String {
+        format!(
+            "Error: Cannot run a binary built for '{}' on this '{}' machine.\nA cross-compiled binary cannot be executed here — build only, no execute.",
+            target.triple(),
+            Target::host().triple()
+        )
+    }
+
+    pub fn handle_build(release: bool, target: Target) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let mode = if release {
             BuildMode::Release
@@ -51,17 +98,23 @@ impl CliHandler {
             BuildMode::Debug
         };
 
-        let result = NativeBuilder::build(&project_dir, mode)?;
+        let result = NativeBuilder::build_with_target(&project_dir, mode, target)?;
 
         let mode_str = match result.mode {
             BuildMode::Debug => "unoptimized + debuginfo",
             BuildMode::Release => "optimized [release]",
         };
+        let target_str = if target == Target::host() {
+            String::new()
+        } else {
+            format!(" for {}", target.triple())
+        };
 
         println!(
-            "   Compiling `{}` ({})",
+            "   Compiling `{}` ({}){}",
             result.binary_path.file_name().unwrap().to_string_lossy(),
-            mode_str
+            mode_str,
+            target_str
         );
         println!(
             "    Finished {} target(s) in {:.2}s (Binary size: {} KB)",
@@ -76,7 +129,7 @@ impl CliHandler {
         Ok(())
     }
 
-    pub fn handle_run(release: bool) -> Result<(), String> {
+    pub fn handle_run(release: bool, target: Target) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let mode = if release {
             BuildMode::Release
@@ -84,7 +137,12 @@ impl CliHandler {
             BuildMode::Debug
         };
 
-        let result = NativeBuilder::build(&project_dir, mode)?;
+        let result = NativeBuilder::build_with_target(&project_dir, mode, target)?;
+
+        // A binary built for another target cannot run on this machine.
+        if target != Target::host() {
+            return Err(Self::cannot_run_message(target));
+        }
 
         println!("     Running `{}`", result.binary_path.display());
 
