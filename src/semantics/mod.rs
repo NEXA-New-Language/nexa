@@ -99,6 +99,55 @@ impl SemanticAnalyzer {
     }
 
     pub fn analyze_program(&mut self, program: &Program) -> Result<AnalyzedProgram, Diagnostic> {
+        let (analyzed, errors) = self.analyze_program_multi(program);
+        match analyzed {
+            Some(a) if errors.is_empty() => {
+                // Inline calls to tiny actions, then re-analyze the inlined
+                // program so the types, bindings and call targets describe the
+                // code that is actually generated. If the re-analysis somehow
+                // fails, fall back to the un-inlined analysis: the program
+                // already checked out, so inlining must not be what fails the
+                // build.
+                if let Some(inlined) = inlining::inline_small_actions(&a) {
+                    if let Ok(reanalyzed) = self.analyze_program(&inlined) {
+                        return Ok(reanalyzed);
+                    }
+                }
+                Ok(a)
+            }
+            // Unreachable by construction: multi only returns no program
+            // together with an error. Fall back to a generic diagnostic
+            // rather than panicking if that invariant ever breaks.
+            _ => Err(errors.into_iter().next().unwrap_or_else(|| {
+                Diagnostic::error(
+                    "Semantic Error",
+                    self.file_name.clone(),
+                    Span::new(0, 0, 1, 1),
+                    "Analysis failed without a diagnostic.",
+                    None,
+                )
+            })),
+        }
+    }
+
+    /// Analyze a program, collecting errors instead of stopping at the
+    /// first one. The pre-passes (UI shape, struct resolution, overload
+    /// inference) still stop at the first error, because the later phases
+    /// need their results. The main pass runs statement by statement; a
+    /// failing statement is recorded and analysis continues with the next
+    /// one, so `nexa check` can report every error in the program at
+    /// once. A statement that fails partway can leave scopes pushed or
+    /// the return context switched (both are popped or restored only on
+    /// success), so both are reset around every statement.
+    ///
+    /// Returns the analyzed program (only when there were no errors) and
+    /// the collected errors, in program order. The analyzed program is
+    /// partial when errors were collected; callers that need code
+    /// generation must not use it then.
+    pub fn analyze_program_multi(
+        &mut self,
+        program: &Program,
+    ) -> (Option<AnalyzedProgram>, Vec<Diagnostic>) {
         self.scopes.clear();
         self.scopes.push(HashMap::new());
         self.actions.clear();
@@ -122,11 +171,14 @@ impl SemanticAnalyzer {
                     && !matches!(stmt, Stmt::Action { .. } | Stmt::StructDecl { .. })
                 {
                     self.set_source_file(program, i);
-                    return Err(self.error(
-                        stmt.span(),
-                        "A UI program can only contain the app and action declarations.",
-                        Some("Move ordinary statements inside an event handler, or write a separate non-UI program.".into()),
-                    ));
+                    return (
+                        None,
+                        vec![self.error(
+                            stmt.span(),
+                            "A UI program can only contain the app and action declarations.",
+                            Some("Move ordinary statements inside an event handler, or write a separate non-UI program.".into()),
+                        )],
+                    );
                 }
             }
         }
@@ -136,18 +188,23 @@ impl SemanticAnalyzer {
         // inferring action parameters. Field types are resolved after all
         // names are collected, so a struct may refer to one declared
         // later in the program.
-        self.resolve_structs(program)?;
+        if let Err(diag) = self.resolve_structs(program) {
+            return (None, vec![diag]);
+        }
 
         let mut declarations = Vec::new();
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
                 if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" {
-                    return Err(self.error(
-                        name.span,
-                        format!("The name '{}' is reserved.", name.name),
-                        Some("Choose another action name.".into()),
-                    ));
+                    return (
+                        None,
+                        vec![self.error(
+                            name.span,
+                            format!("The name '{}' is reserved.", name.name),
+                            Some("Choose another action name.".into()),
+                        )],
+                    );
                 }
                 // Same name, different overload: allowed. The overloads are
                 // told apart by their inferred parameter types, in
@@ -155,11 +212,14 @@ impl SemanticAnalyzer {
                 let mut names = Vec::new();
                 for param in params {
                     if names.contains(&param.name) {
-                        return Err(self.error(
-                            param.span,
-                            format!("Duplicate parameter '{}'.", param.name),
+                        return (
                             None,
-                        ));
+                            vec![self.error(
+                                param.span,
+                                format!("Duplicate parameter '{}'.", param.name),
+                                None,
+                            )],
+                        );
                     }
                     names.push(param.name.clone());
                 }
@@ -167,7 +227,10 @@ impl SemanticAnalyzer {
             }
         }
 
-        let signatures = self.infer_actions(&declarations, program)?;
+        let signatures = match self.infer_actions(&declarations, program) {
+            Ok(signatures) => signatures,
+            Err(diag) => return (None, vec![diag]),
+        };
         self.actions = signatures;
 
         let analyzed = AnalyzedProgram {
@@ -183,25 +246,21 @@ impl SemanticAnalyzer {
         };
         self.analyzed = Some(analyzed);
 
+        let mut errors = Vec::new();
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
-            self.analyze_stmt(stmt)?;
+            let scope_depth = self.scopes.len();
+            let ret_context = self.ret_context.clone();
+            if let Err(diag) = self.analyze_stmt(stmt) {
+                errors.push(diag);
+                self.scopes.truncate(scope_depth);
+                self.ret_context = ret_context;
+            }
         }
 
         let mut analyzed = self.analyzed.take().unwrap();
         analyzed.state_slots = self.state_slots.clone();
-        // Inline calls to tiny actions, then re-analyze the inlined
-        // program so the types, bindings and call targets describe the
-        // code that is actually generated. If the re-analysis somehow
-        // fails, fall back to the un-inlined analysis: the program
-        // already checked out, so inlining must not be what fails the
-        // build.
-        if let Some(inlined) = inlining::inline_small_actions(&analyzed) {
-            if let Ok(reanalyzed) = self.analyze_program(&inlined) {
-                return Ok(reanalyzed);
-            }
-        }
-        Ok(analyzed)
+        (Some(analyzed), errors)
     }
 
     /// Point diagnostics at the file a top-level statement came from (the

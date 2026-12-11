@@ -366,3 +366,40 @@ fn lint_walks_imported_code() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn single_file_run_resolves_imported_overloads() {
+    // Regression: `nexa run main.nexa` failed with "Cannot determine
+    // which overload of 'add' to call" while `nexa run` in the project
+    // worked, because the single-file path parsed the entry file without
+    // resolving its imports — the imported overloads were invisible to
+    // inference. The single-file path now compiles through the module
+    // loader, like a project build.
+    let project = Project::new(
+        "single_file_overloads",
+        &[
+            (
+                "main.nexa",
+                "import \"vec.nexa\"\n\nprint(add(2, 3))\nprint(add(1.5, 2.5))\nvar p = add(Point { x: 1, y: 2 }, Point { x: 10, y: 20 })\nprint(p.x)\nprint(p.y)\n",
+            ),
+            (
+                "vec.nexa",
+                "struct Point { x: Int, y: Int }\n\naction add(a, b) {\n    return Point { x: a.x + b.x, y: a.y + b.y }\n}\n\naction add(a, b) {\n    var x = a + 0\n    var y = b + 0\n    return x + y\n}\n\naction add(a, b) {\n    var x = a + 0.0\n    var y = b + 0.0\n    return x + y\n}\n",
+            ),
+        ],
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_nexa"))
+        .arg("run")
+        .arg(project.entry())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run the nexa CLI");
+    assert!(
+        output.status.success(),
+        "nexa run main.nexa failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout(&output), "5\n4.0\n11\n22\n");
+}

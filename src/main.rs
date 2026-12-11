@@ -66,19 +66,29 @@ fn strip_target_flag(args: &[String]) -> Vec<String> {
 /// Compile a single .nexa file to a temporary binary, then run it —
 /// unless the target is not the host target, in which case the binary
 /// is built but refused execution.
+///
+/// The file is compiled through the module loader (like a project
+/// build), so `import` directives resolve: a bare `parse_source` here
+/// left imported overloads invisible, and overload resolution then
+/// failed with "Cannot determine which overload" even though the same
+/// program checked fine as a project. Package imports have no manifest
+/// to resolve against in this mode, so they error with a hint.
 fn run_single_file(file_path: &str, program_args: &[String], target: Target) -> ! {
     let source = std::fs::read_to_string(file_path).unwrap_or_else(|e| {
         eprintln!("Error reading '{}': {}", file_path, e);
         process::exit(1);
     });
     let temp_bin = temp_executable("run");
-    if let Err(diag) = nexa::compile_to_binary_for_target(
-        file_path,
-        &source,
+    if let Err(diag) = nexa::compile_file_to_binary_for_target(
+        std::path::Path::new(file_path),
         temp_bin.to_str().unwrap(),
+        &nexa::imports::ImportContext::empty(),
         target,
     ) {
-        eprint!("{}", diag.render(&source));
+        eprint!(
+            "{}",
+            nexa::render_diagnostic(&diag, &source, std::path::Path::new(file_path))
+        );
         process::exit(1);
     }
     if target != Target::host() {
@@ -167,7 +177,7 @@ fn main() {
         "update" => CliHandler::handle_update(),
         "clean" => CliHandler::handle_clean(),
         "--version" | "-V" => {
-            println!("nexa 1.5.0 (project system 1.1, native x86_64-linux)");
+            println!("nexa 1.3.0 (project system 1.1, native x86_64-linux)");
             Ok(())
         }
         other => {

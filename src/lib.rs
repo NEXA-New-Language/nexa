@@ -276,6 +276,21 @@ pub fn analyze_file(path: &Path, ctx: &imports::ImportContext) -> Result<Program
     Ok(program)
 }
 
+/// Check a program loaded from a file (resolving its imports), collecting
+/// every error instead of stopping at the first. Load failures (parse,
+/// IO, import) are a single error. Returns the errors, empty when the
+/// program is clean. Only `nexa check` uses this; build and run keep
+/// stopping at the first error.
+pub fn check_file(path: &Path, ctx: &imports::ImportContext) -> Vec<Diagnostic> {
+    match imports::load_program(path, ctx) {
+        Ok(program) => {
+            let mut analyzer = SemanticAnalyzer::new(path.display().to_string());
+            analyzer.analyze_program_multi(&program).1
+        }
+        Err(diag) => vec![diag],
+    }
+}
+
 /// Lint a program loaded from a file (resolving its imports).
 pub fn lint_file(
     path: &Path,
