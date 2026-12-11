@@ -176,12 +176,20 @@ impl CliHandler {
             "    Checking `{}` v{}",
             manifest.project.name, manifest.project.version
         );
-        match crate::analyze_file(&entry_path, &ctx) {
-            Ok(_) => {
-                println!("    Finished check: no syntax or semantic errors found.");
-                Ok(())
-            }
-            Err(diag) => Err(crate::render_diagnostic(&diag, &source, &entry_path)),
+        let errors = crate::check_file(&entry_path, &ctx);
+        if errors.is_empty() {
+            println!("    Finished check: no syntax or semantic errors found.");
+            Ok(())
+        } else {
+            // One rendered diagnostic per error, blank line between them.
+            // Each render keeps exactly the single-error shape, so tools
+            // parsing `nexa check` output (e.g. the VS Code extension)
+            // keep working.
+            let rendered: Vec<String> = errors
+                .iter()
+                .map(|diag| crate::render_diagnostic(diag, &source, &entry_path))
+                .collect();
+            Err(rendered.join("\n"))
         }
     }
 
