@@ -542,3 +542,713 @@ fn calculator_chains_operations() {
     assert_eq!(snapshots.len(), 8, "expected 7 snapshots, got:\n{}", stdout);
     assert!(snapshots[7].contains("Text 9"), "2 + 3 + 4:\n{}", stdout);
 }
+
+// ---- UI 1.6 slice 1: ForEach list rendering ----
+
+const TODOS: &str = r#"
+struct Todo {
+    title: String,
+    done: Bool,
+}
+
+app("Todos") {
+    state todos = [Todo { title: "Buy milk", done: false }, Todo { title: "Write code", done: true }]
+
+    Window {
+        title("Todos")
+        size(400, 300)
+
+        Column {
+            spacing(8)
+            padding(16)
+
+            Button("Add") {
+                on_click {
+                    append(todos, Todo { title: "New task", done: false })
+                }
+            }
+
+            ForEach(todo, i in todos) {
+                Row {
+                    Text(todo.title)
+                    Text(todo.done)
+                    Button("Toggle " + todo.title) {
+                        on_click {
+                            todo.done = todo.done == false
+                        }
+                    }
+                    Button("Delete " + todo.title) {
+                        on_click {
+                            remove_at(todos, i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn accepts_foreach_over_array_state() {
+    accepts(TODOS);
+}
+
+#[test]
+fn rejects_foreach_over_non_array() {
+    rejects(
+        r#"
+app("Bad") {
+    state n = 3
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(x, i in n) {
+            Text(x)
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_foreach_over_missing_variable() {
+    rejects(
+        r#"
+app("Bad") {
+    state todos = [1, 2, 3]
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(x, i in nope) {
+            Text(x)
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn parse_rejects_foreach_without_in() {
+    parse_rejects(
+        r#"
+app("Bad") {
+    state todos = [1, 2, 3]
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(x, i todos) {
+            Text(x)
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn parse_rejects_foreach_without_index() {
+    parse_rejects(
+        r#"
+app("Bad") {
+    state todos = [1, 2, 3]
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(x in todos) {
+            Text(x)
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_property_inside_foreach_template() {
+    rejects(
+        r#"
+app("Bad") {
+    state todos = [1, 2, 3]
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(x, i in todos) {
+            spacing(8)
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn foreach_renders_add_toggle_and_delete() {
+    let out = run_headless(
+        "todos",
+        TODOS,
+        "click Toggle Buy milk\nclick Delete Write code\nclick Add\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "todos exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    // Initial snapshot, then one snapshot per click.
+    let snapshots: Vec<&str> = stdout.split("Window Todos size=400x300").collect();
+    assert_eq!(snapshots.len(), 5, "expected 4 snapshots, got:\n{}", stdout);
+    // Initial: two items, one done and one not.
+    assert!(snapshots[1].contains("ForEach"), "initial:\n{}", stdout);
+    assert!(snapshots[1].contains("Text Buy milk"), "initial:\n{}", stdout);
+    assert!(snapshots[1].contains("Text Write code"), "initial:\n{}", stdout);
+    assert_eq!(snapshots[1].matches("Text false").count(), 1, "initial:\n{}", stdout);
+    assert_eq!(snapshots[1].matches("Text true").count(), 1, "initial:\n{}", stdout);
+    // After toggling "Buy milk": both done.
+    assert_eq!(snapshots[2].matches("Text false").count(), 0, "after toggle:\n{}", stdout);
+    assert_eq!(snapshots[2].matches("Text true").count(), 2, "after toggle:\n{}", stdout);
+    // After deleting "Write code": only "Buy milk" remains.
+    assert!(snapshots[3].contains("Text Buy milk"), "after delete:\n{}", stdout);
+    assert!(!snapshots[3].contains("Text Write code"), "after delete:\n{}", stdout);
+    // After adding: "New task" appears next to "Buy milk".
+    assert!(snapshots[4].contains("Text Buy milk"), "after add:\n{}", stdout);
+    assert!(snapshots[4].contains("Text New task"), "after add:\n{}", stdout);
+    assert!(!snapshots[4].contains("Text Write code"), "after add:\n{}", stdout);
+}
+
+#[test]
+fn computed_button_label_clicks_the_right_button() {
+    // Bug A (slice 1): a computed (owned) button label used to dangle
+    // in the headless registry — the key pointed at a released string,
+    // so `click` could miss or hit the wrong handler. The label here
+    // is a concatenation on a plain button, outside any ForEach.
+    let out = run_headless(
+        "computed_label",
+        r#"
+app("Labels") {
+    state word = "Go"
+    state pressed = false
+
+    Window {
+        title("Labels")
+        size(200, 200)
+
+        Column {
+            Button("Press " + word) {
+                on_click {
+                    pressed = true
+                }
+            }
+            Text(pressed)
+        }
+    }
+}
+"#,
+        "click Press Go\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "labels exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let snapshots: Vec<&str> = stdout.split("Window Labels size=200x200").collect();
+    assert_eq!(snapshots.len(), 3, "expected 2 snapshots, got:\n{}", stdout);
+    assert!(snapshots[1].contains("Text false"), "initial:\n{}", stdout);
+    assert!(snapshots[2].contains("Text true"), "after click:\n{}", stdout);
+}
+
+// ---- UI 1.6 slice 2: file save/load in a UI program ----
+
+const NOTE_APP: &str = r#"
+app("Note") {
+    state note = load_text("note.txt")
+
+    Window {
+        title("Note")
+        size(300, 200)
+
+        Column {
+            Text(note)
+            Button("Save") {
+                on_click {
+                    save_text("note.txt", "saved note")
+                    note = load_text("note.txt")
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn ui_note_persists_across_restarts() {
+    // Same directory for both runs: first launch has no note.txt
+    // (load_text is ""), clicking Save writes it, and the second
+    // launch restores it into state at startup.
+    let dir = PathBuf::from(format!(
+        "target/ui-tests/note-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("program");
+    compile_to_binary("note.nexa", NOTE_APP, bin.to_str().unwrap())
+        .unwrap_or_else(|e| panic!("UI compilation failed:\n{}", e));
+    let bin = fs::canonicalize(&bin).unwrap();
+
+    let run = |input: &str| -> String {
+        let mut child = Command::new(&bin)
+            .current_dir(&dir)
+            .env("NEXA_UI_HEADLESS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("execute UI binary");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait for UI binary");
+        assert!(
+            out.status.success(),
+            "note exited with {:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let first = run("click Save\nquit\n");
+    let snapshots: Vec<&str> = first.split("Window Note size=300x200").collect();
+    assert_eq!(snapshots.len(), 3, "expected 2 snapshots, got:\n{}", first);
+    assert!(
+        !snapshots[1].contains("saved note"),
+        "first launch starts empty:\n{}",
+        first
+    );
+    assert!(snapshots[2].contains("Text saved note"), "after save:\n{}", first);
+    assert_eq!(
+        fs::read_to_string(dir.join("note.txt")).unwrap(),
+        "saved note"
+    );
+
+    let second = run("quit\n");
+    assert!(
+        second.contains("Text saved note"),
+        "second launch restores:\n{}",
+        second
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ---- UI 1.6 slice 3: conditional rendering ----
+
+const SCREENS: &str = r#"
+app("Screens") {
+    state screen = "list"
+    state count = 0
+
+    Window {
+        title("Screens")
+        size(400, 300)
+
+        Column {
+            Row {
+                Button("List") {
+                    on_click { screen = "list" }
+                }
+                Button("Stats") {
+                    on_click { screen = "stats" }
+                }
+                Button("Bump") {
+                    on_click { count = count + 1 }
+                }
+            }
+            if screen == "list" {
+                Text("List screen")
+                if count == 0 {
+                    Text("Nothing yet")
+                } else {
+                    Text(count)
+                }
+            } else if screen == "stats" {
+                Text("Stats screen")
+                Text(count)
+            } else {
+                Text("Unknown screen")
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn accepts_if_else_if_in_ui_tree() {
+    accepts(SCREENS);
+}
+
+#[test]
+fn rejects_non_bool_if_condition() {
+    rejects(
+        r#"
+app("Bad") {
+    state n = 3
+    Window {
+        title("Bad")
+        size(200, 200)
+        if n {
+            Text("x")
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_property_directly_in_if_branch() {
+    rejects(
+        r#"
+app("Bad") {
+    state flag = true
+    Window {
+        title("Bad")
+        size(200, 200)
+        if flag {
+            spacing(8)
+            Text("x")
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn if_branches_render_and_switch() {
+    let out = run_headless(
+        "screens",
+        SCREENS,
+        "click Bump\nclick Stats\nclick List\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "screens exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let snapshots: Vec<&str> = stdout.split("Window Screens size=400x300").collect();
+    assert_eq!(snapshots.len(), 5, "expected 4 snapshots, got:\n{}", stdout);
+    // Initial: list screen, empty state.
+    assert!(snapshots[1].contains("Text List screen"), "initial:\n{}", stdout);
+    assert!(snapshots[1].contains("Text Nothing yet"), "initial:\n{}", stdout);
+    assert!(!snapshots[1].contains("Stats screen"), "initial:\n{}", stdout);
+    // After Bump: nested else shows the count.
+    assert!(snapshots[2].contains("Text List screen"), "bump:\n{}", stdout);
+    assert!(!snapshots[2].contains("Nothing yet"), "bump:\n{}", stdout);
+    assert!(snapshots[2].contains("Text 1"), "bump:\n{}", stdout);
+    // Stats screen via else-if.
+    assert!(snapshots[3].contains("Text Stats screen"), "stats:\n{}", stdout);
+    assert!(!snapshots[3].contains("List screen"), "stats:\n{}", stdout);
+    assert!(snapshots[3].contains("Text 1"), "stats:\n{}", stdout);
+    // Back to list.
+    assert!(snapshots[4].contains("Text List screen"), "back:\n{}", stdout);
+    assert!(!snapshots[4].contains("Stats screen"), "back:\n{}", stdout);
+}
+
+// ---- UI 1.6 slice 4: Tabs navigation ----
+
+const TABBED: &str = r#"
+app("Tabbed") {
+    state screen = "List"
+
+    Window {
+        title("Tabbed")
+        size(400, 300)
+
+        Column {
+            Tabs(screen, ["List", "Stats"])
+            if screen == "List" {
+                Text("List screen")
+            } else if screen == "Stats" {
+                Text("Stats screen")
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn accepts_tabs_bound_to_string_state() {
+    accepts(TABBED);
+}
+
+#[test]
+fn rejects_tabs_misuse() {
+    // Bound must be a String state.
+    rejects(
+        r#"
+app("Bad") {
+    state screen = 0
+    Window {
+        title("Bad")
+        size(200, 200)
+        Tabs(screen, ["List"])
+    }
+}
+"#,
+    );
+    // Labels must be [String].
+    rejects(
+        r#"
+app("Bad") {
+    state screen = "List"
+    Window {
+        title("Bad")
+        size(200, 200)
+        Tabs(screen, [1, 2])
+    }
+}
+"#,
+    );
+    // Bound must be a state variable, not a literal.
+    rejects(
+        r#"
+app("Bad") {
+    Window {
+        title("Bad")
+        size(200, 200)
+        Tabs("List", ["List", "Stats"])
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn tabs_switch_screens_headless() {
+    let out = run_headless("tabbed", TABBED, "click Stats\nclick List\nquit\n");
+    assert!(
+        out.status.success(),
+        "tabbed exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let snapshots: Vec<&str> = stdout.split("Window Tabbed size=400x300").collect();
+    assert_eq!(snapshots.len(), 4, "expected 3 snapshots, got:\n{}", stdout);
+    assert!(snapshots[1].contains("Tabs selected=List"), "initial:\n{}", stdout);
+    assert!(snapshots[1].contains("Text List screen"), "initial:\n{}", stdout);
+    assert!(snapshots[2].contains("Tabs selected=Stats"), "stats:\n{}", stdout);
+    assert!(snapshots[2].contains("Text Stats screen"), "stats:\n{}", stdout);
+    assert!(!snapshots[2].contains("List screen"), "stats:\n{}", stdout);
+    assert!(snapshots[3].contains("Tabs selected=List"), "back:\n{}", stdout);
+    assert!(snapshots[3].contains("Text List screen"), "back:\n{}", stdout);
+}
+
+// ---- UI 1.6 slice 5: Scroll container ----
+
+#[test]
+fn scroll_renders_children_headless() {
+    let out = run_headless(
+        "scroll",
+        r#"
+app("ScrollDemo") {
+    state items = ["one", "two", "three"]
+
+    Window {
+        title("ScrollDemo")
+        size(300, 200)
+
+        Column {
+            Text("Header")
+            Scroll {
+                height(120)
+                Column {
+                    ForEach(item, i in items) {
+                        Text(item)
+                    }
+                }
+            }
+        }
+    }
+}
+"#,
+        "quit\n",
+    );
+    assert!(
+        out.status.success(),
+        "scroll exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Scroll height=120"), "snapshot:\n{}", stdout);
+    assert!(stdout.contains("Text one"), "snapshot:\n{}", stdout);
+    assert!(stdout.contains("Text three"), "snapshot:\n{}", stdout);
+}
+
+// ---- UI 1.6 slice 6: styling props ----
+
+#[test]
+fn styling_props_render_headless() {
+    let out = run_headless(
+        "styled",
+        r##"
+app("Styled") {
+    state count = 0
+
+    Window {
+        title("Styled")
+        size(300, 200)
+
+        Column {
+            Text("Title") {
+                color("#1E90FF")
+                font_size(24)
+                bold(true)
+            }
+            Text(count) {
+                font_size(18)
+            }
+            Button("Bump") {
+                background("#222222")
+                color("#FFFFFF")
+                on_click { count = count + 1 }
+            }
+        }
+    }
+}
+"##,
+        "click Bump\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "styled exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("Text Title color=#1E90FF font_size=24 bold=true"),
+        "snapshot:\n{}",
+        stdout
+    );
+    assert!(stdout.contains("Text 0 font_size=18"), "snapshot:\n{}", stdout);
+    assert!(
+        stdout.contains("Button Bump background=#222222 color=#FFFFFF"),
+        "snapshot:\n{}",
+        stdout
+    );
+    assert!(stdout.contains("Text 1 font_size=18"), "after click:\n{}", stdout);
+}
+
+#[test]
+fn rejects_bad_styling_props() {
+    // Invalid color literal.
+    rejects(
+        r#"
+app("Bad") {
+    Window {
+        title("Bad")
+        size(200, 200)
+        Text("x") { color("blue") }
+    }
+}
+"#,
+    );
+    // font_size must be numeric, bold must be Bool.
+    rejects(
+        r#"
+app("Bad") {
+    Window {
+        title("Bad")
+        size(200, 200)
+        Text("x") { font_size("big") }
+    }
+}
+"#,
+    );
+    rejects(
+        r#"
+app("Bad") {
+    Window {
+        title("Bad")
+        size(200, 200)
+        Text("x") { bold(1) }
+    }
+}
+"#,
+    );
+    // Duplicate prop.
+    rejects(
+        r#"
+app("Bad") {
+    Window {
+        title("Bad")
+        size(200, 200)
+        Text("x") { bold(true) bold(false) }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn state_from_action_call_pins_array_param() {
+    // `state todos = load_todos()` must seed inference so that
+    // save_todos(todos) pins the [Todo] element type (08-todo demo).
+    accepts(
+        r#"
+struct Todo {
+    title: String,
+    done: Bool,
+}
+
+action load_todos() {
+    var todos = [Todo { title: "", done: false }]
+    remove_at(todos, 0)
+    return todos
+}
+
+action save_todos(todos) {
+    var i = 0
+    while i < len(todos) {
+        print(todos[i].title)
+        i = i + 1
+    }
+}
+
+app("Todos") {
+    state todos = load_todos()
+
+    Window {
+        title("Todos")
+        size(300, 200)
+        Button("Save") {
+            on_click { save_todos(todos) }
+        }
+    }
+}
+"#,
+    );
+}

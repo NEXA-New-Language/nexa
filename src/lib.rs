@@ -16,6 +16,11 @@ pub mod vm;
 
 use codegen::{AArch64CodeGen, MacosArmCodeGen, MacosCodeGen, Win64CodeGen, X86_64CodeGen};
 
+/// Embedded C source of the file runtime (save_text/load_text/split),
+/// linked into every generated program: those are language builtins,
+/// not UI-only.
+pub const FILE_RUNTIME_C: &str = include_str!("file_runtime.c");
+
 /// Compilation target. The default is the host x86-64; `Aarch64` emits
 /// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
 /// the `NEXA_AARCH64_CC` environment variable (default
@@ -395,18 +400,32 @@ pub fn link_native_binary_for_target(
     } else {
         None
     };
+    let file_runtime_path =
+        PathBuf::from(format!("{}.nexa-file-runtime.c", output_path.display()));
+    fs::write(&file_runtime_path, FILE_RUNTIME_C)
+        .map_err(|e| format!("Cannot write file runtime source: {}", e))?;
 
-    let result = link_attempt(asm_path, runtime_path.as_deref(), output_path, extra_cc_args, true, target);
+    let result = link_attempt(
+        asm_path,
+        runtime_path.as_deref(),
+        &file_runtime_path,
+        output_path,
+        extra_cc_args,
+        true,
+        target,
+    );
 
     if let Some(path) = &runtime_path {
         let _ = fs::remove_file(path);
     }
+    let _ = fs::remove_file(&file_runtime_path);
     result
 }
 
 fn link_attempt(
     asm_path: &Path,
     runtime_path: Option<&Path>,
+    file_runtime_path: &Path,
     output_path: &Path,
     extra_cc_args: &[&str],
     with_gtk: bool,
@@ -470,6 +489,7 @@ fn link_attempt(
         }
         args.push(runtime.to_string_lossy().into_owned());
     }
+    args.push(file_runtime_path.to_string_lossy().into_owned());
     args.push(asm_path.to_string_lossy().into_owned());
     args.push("-o".to_string());
     args.push(output_path.to_string_lossy().into_owned());
@@ -497,7 +517,15 @@ fn link_attempt(
             || stderr.contains("pango")
             || stderr.contains("cannot find -l"))
     {
-        return link_attempt(asm_path, runtime_path, output_path, extra_cc_args, false, target);
+        return link_attempt(
+            asm_path,
+            runtime_path,
+            file_runtime_path,
+            output_path,
+            extra_cc_args,
+            false,
+            target,
+        );
     }
     Err(format!(
         "Linker failed to generate native binary.{}",

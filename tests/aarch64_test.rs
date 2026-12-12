@@ -240,6 +240,28 @@ fn ui_app_emits_render_and_handlers() {
 }
 
 #[test]
+fn ui_foreach_button_uses_ctx_call() {
+    // A Button inside a ForEach template must call nexa_ui_button_ctx
+    // (not nexa_ui_button) so the runtime snapshots this row's
+    // item/index slots when the button is registered; the handler then
+    // acts on its own row instead of the last element. Mirrors
+    // ui_counter_asm_shape in tests/win64_test.rs.
+    let out = asm(
+        "app(\"List\") {\n    state items = [\"a\", \"b\"]\n\n    Window {\n        title(\"List\")\n        size(400, 300)\n\n        Column {\n            ForEach(item, i in items) {\n                Button(\"Tap \" + item) {\n                    on_click {\n                        print(i)\n                    }\n                }\n            }\n        }\n    }\n}\n",
+    );
+    assert!(
+        out.contains("__nexa_ui_foreach_body_0:"),
+        "expected a ForEach template body, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("bl nexa_ui_button_ctx"),
+        "expected the ctx button call inside the template, got:\n{}",
+        out
+    );
+}
+
+#[test]
 fn ui_counter_clicks_under_qemu() {
     let Some(out) = run_arm_ui(
         "ui_counter",

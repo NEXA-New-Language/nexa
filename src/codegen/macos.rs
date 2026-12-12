@@ -514,8 +514,9 @@ impl<'a> GenCtx<'a> {
         if const_eval(expr).is_some() {
             return false;
         }
-        matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
-            && self.expr_type(expr) == Type::String
+        (matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
+            && self.expr_type(expr) == Type::String)
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text")
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
@@ -531,7 +532,9 @@ impl<'a> GenCtx<'a> {
             Some(Type::String)
         } else if let Expr::StructLit { name, .. } = expr {
             Some(Type::Struct(name.name.clone()))
-        } else if matches!(expr, Expr::Array { .. }) {
+        } else if matches!(expr, Expr::Array { .. })
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
+        {
             Some(self.expr_type(expr))
         } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
             if self.owned_heap_type(base).is_some() {
@@ -2402,6 +2405,107 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
+                if callee.name == "remove_at" {
+                    // remove_at(arr, index): delete one element in place,
+                    // shifting the tail down with memmove. The removed
+                    // element is released when it owns heap data; the
+                    // array pointer never changes, so nothing is stored
+                    // back. An out-of-range index traps like an index load.
+                    let Expr::Variable { name } = &args[0] else {
+                        unreachable!("remove_at's first argument is a variable (semantics)")
+                    };
+                    let _ = self.binding(name.span);
+                    let arr_ty = self.gen_expr(&args[0], depth, out);
+                    let elem_ty = match &arr_ty {
+                        Type::Array(elem) => (**elem).clone(),
+                        _ => unreachable!("remove_at's first argument is an array (semantics)"),
+                    };
+                    let arr_temp = self.temp_offset(depth);
+                    store_temp(out, &arr_ty, arr_temp);
+                    let _index_ty = self.gen_expr(&args[1], depth + 1, out);
+                    let index_temp = self.temp_offset(depth + 1);
+                    store_temp(out, &Type::Int, index_temp);
+                    let bounds = self.label("bounds");
+                    let done = self.label("remove_at_done");
+                    out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                    out.push_str("    test rax, rax\n");
+                    out.push_str(&format!("    js {}\n", bounds));
+                    out.push_str(&format!("    mov rbx, [rbp - {}]\n", arr_temp));
+                    out.push_str("    cmp rax, [rbx - 24]\n");
+                    out.push_str(&format!("    jae {}\n", bounds));
+                    if Self::release_label(&elem_ty).is_some() {
+                        out.push_str("    mov rdi, [rbx + rax * 8]\n");
+                        self.emit_release_rdi(&elem_ty, out);
+                        // The release call may clobber rax; reload the
+                        // index and the array pointer from their temps.
+                        out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                        out.push_str(&format!("    mov rbx, [rbp - {}]\n", arr_temp));
+                    }
+                    self.spill_float_regs(out);
+                    out.push_str("    lea rdi, [rbx + rax * 8]\n");
+                    out.push_str("    lea rsi, [rbx + rax * 8 + 8]\n");
+                    out.push_str("    mov rcx, [rbx - 24]\n");
+                    out.push_str("    sub rcx, rax\n");
+                    out.push_str("    dec rcx\n");
+                    out.push_str("    shl rcx, 3\n");
+                    out.push_str("    mov rdx, rcx\n");
+                    out.push_str("    call _memmove\n");
+                    self.reload_float_regs(out);
+                    out.push_str("    dec qword ptr [rbx - 24]\n");
+                    out.push_str("    xor eax, eax\n");
+                    out.push_str(&format!("    jmp {}\n", done));
+                    out.push_str(&format!("{}:\n", bounds));
+                    out.push_str(
+                        "    sub rsp, 8\n    lea rdi, [rip + .Lerr_index]\n    mov rsi, 20\n    call ___nexa_runtime_error\n",
+                    );
+                    out.push_str(&format!("{}:\n", done));
+                    return Type::Void;
+                }
+
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" {
+                    // File builtins (src/file_runtime.c, linked into
+                    // every program; Mach-O adds a leading underscore
+                    // to the C symbols). Arguments are borrowed; owned
+                    // temporaries are released after the call.
+                    // load_text/split return a fresh owned heap value.
+                    let mut temps = Vec::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        let ty = self.gen_expr(arg, depth + i, out);
+                        let temp = self.temp_offset(depth + i);
+                        store_temp(out, &ty, temp);
+                        temps.push(temp);
+                    }
+                    self.spill_float_regs(out);
+                    out.push_str(&format!("    mov rdi, [rbp - {}]\n", temps[0]));
+                    if temps.len() > 1 {
+                        out.push_str(&format!("    mov rsi, [rbp - {}]\n", temps[1]));
+                    }
+                    out.push_str(&format!("    call ___nexa_{}\n", callee.name));
+                    self.reload_float_regs(out);
+                    let owned: Vec<usize> = args
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| self.owned_heap_type(a).is_some())
+                        .map(|(i, _)| temps[i])
+                        .collect();
+                    if !owned.is_empty() {
+                        out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
+                        for temp in owned {
+                            out.push_str(&format!("    mov rdi, [rbp - {}]\n", temp));
+                            self.emit_release_rdi(&Type::String, out);
+                        }
+                        out.push_str("    mov rax, [rsp]\n    add rsp, 16\n");
+                    }
+                    return match callee.name.as_str() {
+                        "save_text" => {
+                            out.push_str("    xor eax, eax\n");
+                            Type::Void
+                        }
+                        "load_text" => Type::String,
+                        _ => Type::Array(Box::new(Type::String)),
+                    };
+                }
+
                 let overloads = &self.analyzed.actions[&callee.name];
                 let target = self
                     .analyzed
@@ -2830,13 +2934,28 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
             .map(max_ui_item_depth)
             .max()
             .unwrap_or(0),
-        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
-            max_expr_depth(value)
+        UiComponent::Text { value, props, .. } => {
+            let mut m = max_expr_depth(value);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_expr_depth(arg));
+                }
+            }
+            m
         }
+        UiComponent::Image { source: value, .. } => max_expr_depth(value),
         UiComponent::Button {
-            label, handler, ..
+            label,
+            handler,
+            props,
+            ..
         } => {
             let mut m = max_expr_depth(label);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_expr_depth(arg));
+                }
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -2869,6 +2988,28 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
             m
         }
         UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+        UiComponent::ForEach { items, template, .. } => {
+            let mut m = max_expr_depth(items);
+            for item in template {
+                m = m.max(max_ui_item_depth(item));
+            }
+            m
+        }
+        UiComponent::If {
+            cond,
+            then_items,
+            else_items,
+            ..
+        } => {
+            let mut m = max_expr_depth(cond);
+            for item in then_items.iter().chain(else_items.iter()) {
+                m = m.max(max_ui_item_depth(item));
+            }
+            m
+        }
+        UiComponent::Tabs { bound, labels, .. } => {
+            max_expr_depth(bound).max(max_expr_depth(labels))
+        }
     }
 }
 
@@ -3020,13 +3161,28 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
             .map(max_call_ui_item)
             .max()
             .unwrap_or(0),
-        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
-            max_call_expr(value)
+        UiComponent::Text { value, props, .. } => {
+            let mut m = max_call_expr(value);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_call_expr(arg));
+                }
+            }
+            m
         }
+        UiComponent::Image { source: value, .. } => max_call_expr(value),
         UiComponent::Button {
-            label, handler, ..
+            label,
+            handler,
+            props,
+            ..
         } => {
             let mut m = max_call_expr(label);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_call_expr(arg));
+                }
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -3059,6 +3215,28 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
             m
         }
         UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+        UiComponent::ForEach { items, template, .. } => {
+            let mut m = max_call_expr(items);
+            for item in template {
+                m = m.max(max_call_ui_item(item));
+            }
+            m
+        }
+        UiComponent::If {
+            cond,
+            then_items,
+            else_items,
+            ..
+        } => {
+            let mut m = max_call_expr(cond);
+            for item in then_items.iter().chain(else_items.iter()) {
+                m = m.max(max_call_ui_item(item));
+            }
+            m
+        }
+        UiComponent::Tabs { bound, labels, .. } => {
+            max_call_expr(bound).max(max_call_expr(labels))
+        }
     }
 }
 

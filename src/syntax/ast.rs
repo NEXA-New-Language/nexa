@@ -244,7 +244,10 @@ impl Stmt {
 //   window_item     = property | component ;
 //   component       = layout_component | text_component | button_component
 //                   | input_component | checkbox_component
-//                   | spacer_component | divider_component | image_component ;
+//                   | spacer_component | divider_component | image_component
+//                   | foreach_component ;
+//   foreach_component = "ForEach", "(", identifier, ",", identifier, "in",
+//                       expression, ")", "{", { component_item }, "}" ;
 //   layout_component = layout_name, "{", { component_item }, "}" ;
 //   component_item  = property | component | event_handler | change_handler ;
 // ---------------------------------------------------------------------------
@@ -260,7 +263,8 @@ pub struct UiApp {
 }
 
 /// `state count = 0` inside an `app` block. The type is inferred from the
-/// initializer (Int, Float, String or Bool) and the state is mutable.
+/// initializer (Int, Float, String, Bool, a struct or an array) and the
+/// state is mutable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub name: Ident,
@@ -296,6 +300,8 @@ pub enum LayoutKind {
     Column,
     Row,
     Container,
+    /// `Scroll { ... }`: a vertically scrolling container.
+    Scroll,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -307,11 +313,14 @@ pub enum UiComponent {
     },
     Text {
         value: Expr,
+        /// Style props: `Text("Title") { color("#1E90FF") font_size(24) }`.
+        props: Vec<UiProperty>,
         span: Span,
     },
     Button {
         label: Expr,
         handler: Option<UiEventHandler>,
+        props: Vec<UiProperty>,
         span: Span,
     },
     TextField {
@@ -334,6 +343,32 @@ pub enum UiComponent {
         source: Expr,
         span: Span,
     },
+    /// `ForEach(todo, i in todos) { ... }`: render the template once per
+    /// element of an array. `todo` is bound to the element and `i` to its
+    /// index; both are visible inside the template (including handlers).
+    ForEach {
+        items: Expr,
+        item: Ident,
+        index: Ident,
+        template: Vec<UiItem>,
+        span: Span,
+    },
+    /// `if cond { ... } else { ... }` inside the UI tree: render only
+    /// the taken branch. `else if` is an else branch holding one If.
+    If {
+        cond: Expr,
+        then_items: Vec<UiItem>,
+        else_items: Vec<UiItem>,
+        span: Span,
+    },
+    /// `Tabs(screen, ["List", "Stats"])`: a tab bar bound to a String
+    /// state; clicking a tab sets the state to that label, and `if`
+    /// branches on it render the screens.
+    Tabs {
+        bound: Expr,
+        labels: Expr,
+        span: Span,
+    },
 }
 
 impl UiComponent {
@@ -346,7 +381,10 @@ impl UiComponent {
             | UiComponent::Checkbox { span, .. }
             | UiComponent::Spacer { span, .. }
             | UiComponent::Divider { span, .. }
-            | UiComponent::Image { span, .. } => *span,
+            | UiComponent::Image { span, .. }
+            | UiComponent::ForEach { span, .. }
+            | UiComponent::If { span, .. }
+            | UiComponent::Tabs { span, .. } => *span,
         }
     }
 }

@@ -51,6 +51,8 @@ static char *nexa_dup_string(const char *s) {
 
 /* State storage emitted by the generated code. */
 extern long long __nexa_ui_state[];
+/* String release helper emitted by the generated code. */
+extern void __nexa_release(void *ptr);
 
 enum { MODE_HEADLESS = 0, MODE_GTK = 1 };
 
@@ -59,6 +61,10 @@ static const char *g_app_name = "NEXA";
 static int g_mode = MODE_HEADLESS;
 static int g_building = 0;
 static int g_updating = 0;
+/* Depth of nested dynamic regions (ForEach / if): while > 0, components
+ * are created fresh on every render instead of reusing widget slots, so
+ * a region whose item count changes cannot misalign the slot sequence. */
+static int g_transient = 0;
 
 #ifndef NEXA_UI_NO_GTK
 /* GTK 3 declarations (stable C API; no headers needed). */
@@ -82,9 +88,14 @@ extern void *gtk_entry_new(void);
 extern void gtk_entry_set_text(void *entry, const char *text);
 extern const char *gtk_entry_get_text(void *entry);
 extern void *gtk_check_button_new_with_label(const char *label);
+extern void *gtk_toggle_button_new_with_label(const char *label);
 extern int gtk_toggle_button_get_active(void *toggle_button);
 extern void gtk_toggle_button_set_active(void *toggle_button, int is_active);
 extern void *gtk_separator_new(int orientation);
+extern void *gtk_scrolled_window_new(void *hadjustment, void *vadjustment);
+extern void gtk_scrolled_window_set_policy(void *scrolled, int hpolicy,
+                                           int vpolicy);
+extern void *gtk_bin_get_child(void *bin);
 extern void *gtk_image_new_from_file(const char *filename);
 extern void gtk_widget_set_size_request(void *widget, int width, int height);
 extern void gtk_widget_set_margin_top(void *widget, int margin);
@@ -101,8 +112,21 @@ extern unsigned long g_signal_connect_data(void *instance,
                                            void *c_handler, void *data,
                                            void *destroy_data,
                                            int connect_flags);
+/* glib: frees memory allocated by g_malloc (used as the destroy notify
+ * for per-widget ForEach handler contexts). */
+extern void g_free(void *mem);
 extern void gtk_widget_override_background_color(void *widget, int state,
                                                  const void *rgba);
+extern void gtk_widget_override_color(void *widget, int state,
+                                      const void *rgba);
+extern void gtk_widget_override_font(void *widget, const void *desc);
+extern void *pango_font_description_new(void);
+extern void pango_font_description_set_size(void *desc, int size);
+extern void pango_font_description_set_weight(void *desc, int weight);
+extern void pango_font_description_free(void *desc);
+extern void gtk_container_foreach(void *container, void *callback,
+                                  void *data);
+extern void gtk_widget_destroy(void *widget);
 
 typedef struct {
     double red, green, blue, alpha;
@@ -116,10 +140,12 @@ typedef struct {
 #define GTK_ALIGN_END 2
 #define GTK_ALIGN_CENTER 3
 #define GTK_STATE_FLAG_NORMAL 0
+#define GTK_POLICY_AUTOMATIC 1
+#define GTK_POLICY_NEVER 2
 
 /* ---- GTK widget bookkeeping (update-in-place rendering) ---- */
 enum { WK_LAYOUT = 0, WK_TEXT, WK_BUTTON, WK_TEXTFIELD, WK_CHECKBOX,
-       WK_SPACER, WK_DIVIDER, WK_IMAGE };
+       WK_SPACER, WK_DIVIDER, WK_IMAGE, WK_DYNAMIC, WK_SCROLL };
 
 typedef struct {
     int kind;
@@ -189,6 +215,13 @@ static WidgetSlot *find_slot(void *widget) {
     return NULL;
 }
 
+/* Destroy every child of a container (used when a dynamic region is
+ * rebuilt). Children created inside the region never took slots, so
+ * there is no slot bookkeeping to undo. */
+static void destroy_children(void *box) {
+    gtk_container_foreach(box, (void *)gtk_widget_destroy, NULL);
+}
+
 static void on_destroy(void *widget, void *data) {
     (void)widget;
     (void)data;
@@ -234,8 +267,103 @@ static void on_check_toggled(void *button, void *data) {
     }
 }
 
+/* ForEach handler context for GTK signal dispatch: a snapshot of the
+ * template's item/index values, captured while the template runs for
+ * one element. The struct is freed by g_free when the widget is
+ * destroyed (passed as the signal's destroy notify). */
+typedef struct {
+    void *handler;
+    long long item;
+    long long index;
+    long long item_slot;
+    long long index_slot;
+} UiHandlerCtx;
+
+static UiHandlerCtx *make_handler_ctx(void *handler, long long item_slot,
+                                      long long index_slot) {
+    UiHandlerCtx *ctx = malloc(sizeof(*ctx));
+    if (!ctx) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    ctx->handler = handler;
+    /* Snapshot the slots now: while the template runs for one element
+     * they hold that element's values; after the render they hold the
+     * last element's. */
+    ctx->item = (item_slot >= 0) ? __nexa_ui_state[item_slot] : 0;
+    ctx->index = (index_slot >= 0) ? __nexa_ui_state[index_slot] : 0;
+    ctx->item_slot = item_slot;
+    ctx->index_slot = index_slot;
+    return ctx;
+}
+
+static void restore_handler_ctx(UiHandlerCtx *ctx) {
+    if (ctx->item_slot >= 0 && ctx->index_slot >= 0) {
+        __nexa_ui_state[ctx->item_slot] = ctx->item;
+        __nexa_ui_state[ctx->index_slot] = ctx->index;
+    }
+}
+
+static void on_button_clicked_ctx(void *widget, void *data) {
+    (void)widget;
+    UiHandlerCtx *ctx = (UiHandlerCtx *)data;
+    if (!ctx) {
+        return;
+    }
+    restore_handler_ctx(ctx);
+    void (*handler)(void) = (void (*)(void))ctx->handler;
+    if (handler) {
+        handler();
+    }
+    if (g_render) {
+        g_render();
+    }
+}
+
+static void on_entry_changed_ctx(void *entry, void *data) {
+    if (g_updating) {
+        return;
+    }
+    UiHandlerCtx *ctx = (UiHandlerCtx *)data;
+    if (!ctx) {
+        return;
+    }
+    restore_handler_ctx(ctx);
+    const char *text = gtk_entry_get_text(entry);
+    void (*handler)(const char *) = (void (*)(const char *))ctx->handler;
+    if (handler) {
+        handler(nexa_dup_string(text ? text : ""));
+    }
+    if (g_render) {
+        g_render();
+    }
+}
+
+static void on_check_toggled_ctx(void *button, void *data) {
+    if (g_updating) {
+        return;
+    }
+    UiHandlerCtx *ctx = (UiHandlerCtx *)data;
+    if (!ctx) {
+        return;
+    }
+    restore_handler_ctx(ctx);
+    int active = gtk_toggle_button_get_active(button);
+    void (*handler)(int) = (void (*)(int))ctx->handler;
+    if (handler) {
+        handler(active);
+    }
+    if (g_render) {
+        g_render();
+    }
+}
+
 static void ui_text_value(const char *text) {
-    if (g_building) {
+    if (g_transient > 0) {
+        void *label = gtk_label_new(text ? text : "");
+        pack_widget(label);
+        g_last_widget = label;
+    } else if (g_building) {
         void *label = gtk_label_new(text ? text : "");
         pack_widget(label);
         next_slot(WK_TEXT, label);
@@ -254,6 +382,62 @@ static void apply_margins(void *widget, int value) {
     gtk_widget_set_margin_bottom(widget, value);
     gtk_widget_set_margin_start(widget, value);
     gtk_widget_set_margin_end(widget, value);
+}
+
+/* Per-widget font state: font_size and bold arrive as separate props,
+ * so both are remembered and applied together. Entries are keyed by
+ * widget pointer; props are re-emitted every render, so a reused
+ * address gets its values overwritten before it is shown. */
+typedef struct {
+    void *widget;
+    int size;
+    int bold;
+} FontState;
+
+#define MAX_FONT_STATES 512
+static FontState g_fonts[MAX_FONT_STATES];
+static int g_font_count = 0;
+
+static FontState *font_state(void *widget) {
+    for (int i = 0; i < g_font_count; i++) {
+        if (g_fonts[i].widget == widget) {
+            return &g_fonts[i];
+        }
+    }
+    if (g_font_count >= MAX_FONT_STATES) {
+        return NULL;
+    }
+    FontState *st = &g_fonts[g_font_count++];
+    st->widget = widget;
+    st->size = 0;
+    st->bold = 0;
+    return st;
+}
+
+static void apply_font(void *widget) {
+    FontState *st = font_state(widget);
+    if (!st) {
+        return;
+    }
+    void *desc = pango_font_description_new();
+    if (st->size > 0) {
+        pango_font_description_set_size(desc, st->size * 1024);
+    }
+    pango_font_description_set_weight(desc, st->bold ? 700 : 400);
+    gtk_widget_override_font(widget, desc);
+    pango_font_description_free(desc);
+}
+
+static int parse_rrggbb(const char *s, GdkRGBA *rgba) {
+    if (!s || s[0] != '#' || strlen(s) != 7) {
+        return 0;
+    }
+    unsigned int rgb = (unsigned int)strtoul(s + 1, NULL, 16);
+    rgba->red = ((rgb >> 16) & 0xff) / 255.0;
+    rgba->green = ((rgb >> 8) & 0xff) / 255.0;
+    rgba->blue = (rgb & 0xff) / 255.0;
+    rgba->alpha = 1.0;
+    return 1;
 }
 
 static void apply_int_prop(const char *name, long long v) {
@@ -297,18 +481,35 @@ static void apply_int_prop(const char *name, long long v) {
         }
     } else if (strcmp(name, "margin") == 0) {
         apply_margins(g_last_widget, (int)v);
+    } else if (strcmp(name, "font_size") == 0) {
+        FontState *st = font_state(g_last_widget);
+        if (st) {
+            st->size = (int)v;
+            apply_font(g_last_widget);
+        }
     }
 }
 #endif /* !NEXA_UI_NO_GTK */
 
 /* ---- Headless registry: interactive nodes, keyed for stdin events ---- */
-enum { HK_BUTTON = 0, HK_TEXTFIELD, HK_CHECKBOX };
+enum { HK_BUTTON = 0, HK_TEXTFIELD, HK_CHECKBOX, HK_TAB };
 
 typedef struct {
     int kind;
     const char *key;
     void *handler;
     long long state_slot;
+    /* ForEach context, captured when a handler inside a template is
+     * registered: the snapshot values of the template's item/index
+     * state slots, restored into those slots before the handler runs,
+     * so the handler sees its own row's item instead of the
+     * last-rendered element's. has_ctx == 0 means a plain
+     * (non-template) registration. */
+    int has_ctx;
+    long long item;
+    long long index;
+    long long item_slot;
+    long long index_slot;
 } HeadlessEntry;
 
 #define MAX_HEADLESS 256
@@ -324,16 +525,60 @@ static HeadlessEntry *find_headless(int kind, const char *key) {
     return NULL;
 }
 
-static void register_headless(int kind, const char *key, void *handler,
-                              long long state_slot) {
+/* Restore a registered handler's ForEach context into the state slots
+ * before the handler runs. */
+static void restore_headless_ctx(HeadlessEntry *e) {
+    if (e->has_ctx && e->item_slot >= 0 && e->index_slot >= 0) {
+        __nexa_ui_state[e->item_slot] = e->item;
+        __nexa_ui_state[e->index_slot] = e->index;
+    }
+}
+
+/* Headless keys are copied: a generated button label can be a computed
+ * (owned) string that the generated code releases right after the
+ * widget call, so storing the raw pointer would dangle and later
+ * allocations would reuse the buffer (a click could then hit the wrong
+ * handler or no handler at all). Keys are freed in
+ * nexa_ui_begin_render before the count is reset. */
+static char *dup_headless_key(const char *key) {
+    if (!key) {
+        key = "";
+    }
+    size_t len = strlen(key);
+    char *copy = malloc(len + 1);
+    if (!copy) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    memcpy(copy, key, len + 1);
+    return copy;
+}
+
+static void register_headless_ctx(int kind, const char *key, void *handler,
+                                  long long state_slot, long long item_slot,
+                                  long long index_slot) {
     if (g_headless_count >= MAX_HEADLESS) {
         return;
     }
-    g_headless[g_headless_count].kind = kind;
-    g_headless[g_headless_count].key = key ? key : "";
-    g_headless[g_headless_count].handler = handler;
-    g_headless[g_headless_count].state_slot = state_slot;
+    HeadlessEntry *e = &g_headless[g_headless_count];
+    e->kind = kind;
+    e->key = dup_headless_key(key);
+    e->handler = handler;
+    e->state_slot = state_slot;
+    e->has_ctx = (item_slot >= 0 && index_slot >= 0);
+    /* Snapshot the slots now: while the template runs for one element
+     * they hold that element's values; after the render they hold the
+     * last element's. */
+    e->item = e->has_ctx ? __nexa_ui_state[item_slot] : 0;
+    e->index = e->has_ctx ? __nexa_ui_state[index_slot] : 0;
+    e->item_slot = item_slot;
+    e->index_slot = index_slot;
     g_headless_count++;
+}
+
+static void register_headless(int kind, const char *key, void *handler,
+                              long long state_slot) {
+    register_headless_ctx(kind, key, handler, state_slot, -1, -1);
 }
 
 /* ---- Public API used by generated code ---- */
@@ -411,9 +656,27 @@ void nexa_ui_run(void) {
             const char *key = line + 6;
             HeadlessEntry *e = find_headless(HK_BUTTON, key);
             if (!e) {
-                fprintf(stderr, "Unknown button: %s\n", key);
+                e = find_headless(HK_TAB, key);
+                if (!e) {
+                    fprintf(stderr, "Unknown button: %s\n", key);
+                    continue;
+                }
+                /* Tab click: set the bound String state to the label. */
+                if (e->state_slot >= 0) {
+                    char *old = (char *)__nexa_ui_state[e->state_slot];
+                    __nexa_ui_state[e->state_slot] =
+                        (long long)nexa_dup_string(e->key);
+                    if (old) {
+                        __nexa_release(old);
+                    }
+                }
+                if (g_render) {
+                    g_render();
+                }
+                fflush(stdout);
                 continue;
             }
+            restore_headless_ctx(e);
             void (*handler)(void) = (void (*)(void))e->handler;
             if (handler) {
                 handler();
@@ -436,6 +699,7 @@ void nexa_ui_run(void) {
                 fprintf(stderr, "Unknown text field: %s\n", rest);
                 continue;
             }
+            restore_headless_ctx(e);
             void (*handler)(const char *) = (void (*)(const char *))e->handler;
             if (handler) {
                 handler(nexa_dup_string(value));
@@ -451,6 +715,7 @@ void nexa_ui_run(void) {
                 fprintf(stderr, "Unknown checkbox: %s\n", key);
                 continue;
             }
+            restore_headless_ctx(e);
             long long current = 0;
             if (e->state_slot >= 0) {
                 current = __nexa_ui_state[e->state_slot];
@@ -470,10 +735,17 @@ void nexa_ui_run(void) {
 }
 
 void nexa_ui_begin_render(void) {
+    /* Keys were copied by register_headless_ctx; free them now that
+     * this render's registry is discarded. */
+    for (int i = 0; i < g_headless_count; i++) {
+        free((void *)g_headless[i].key);
+        g_headless[i].key = "";
+    }
     g_headless_count = 0;
 #ifndef NEXA_UI_NO_GTK
     g_slot_index = 0;
     g_stack_top = 0;
+    g_transient = 0;
 #endif
 }
 
@@ -514,7 +786,42 @@ void nexa_ui_begin_layout(int kind) {
         return;
     }
 #ifndef NEXA_UI_NO_GTK
-    if (g_building) {
+    if (kind == 3) {
+        /* Scroll: a GtkScrolledWindow (vertical scrolling) holding one
+         * vertical box that children pack into. The slot (when static)
+         * is the scrolled window; props like height apply to it. */
+        if (g_transient > 0 || g_building) {
+            void *scrolled = gtk_scrolled_window_new(NULL, NULL);
+            gtk_scrolled_window_set_policy(scrolled, GTK_POLICY_NEVER,
+                                           GTK_POLICY_AUTOMATIC);
+            void *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+            gtk_container_add(scrolled, box);
+            pack_widget(scrolled);
+            if (g_transient == 0) {
+                next_slot(WK_SCROLL, scrolled);
+            }
+            push_container(box);
+            g_last_widget = scrolled;
+        } else {
+            WidgetSlot *slot = next_slot(WK_SCROLL, NULL);
+            if (slot && slot->widget) {
+                void *box = gtk_bin_get_child(slot->widget);
+                if (box) {
+                    push_container(box);
+                }
+                g_last_widget = slot->widget;
+            }
+        }
+        return;
+    }
+    if (g_transient > 0) {
+        void *box = gtk_box_new(kind == 1 ? GTK_ORIENTATION_HORIZONTAL
+                                          : GTK_ORIENTATION_VERTICAL,
+                                0);
+        pack_widget(box);
+        push_container(box);
+        g_last_widget = box;
+    } else if (g_building) {
         void *box = gtk_box_new(kind == 1 ? GTK_ORIENTATION_HORIZONTAL
                                           : GTK_ORIENTATION_VERTICAL,
                                 0);
@@ -539,6 +846,157 @@ void nexa_ui_end_layout(void) {
 #ifndef NEXA_UI_NO_GTK
     pop_container();
 #endif
+}
+
+/* ---- Dynamic regions (ForEach / if): rebuilt on every render ----
+ *
+ * A dynamic region is a container with ONE stable slot. On every render
+ * its children are destroyed and re-created fresh (transient mode), so
+ * the region's contents may change shape or count freely — the slot
+ * sequence of the surrounding static tree never shifts. A region nested
+ * inside another dynamic region takes no slot at all: its parent is
+ * rebuilt every render anyway, so the nested container is fresh too.
+ * Stateful widgets (TextField, Checkbox) inside a region lose focus on
+ * re-render in GTK mode; that is a documented limitation. In headless
+ * mode these are no-ops: the snapshot is printed by generated code. */
+void nexa_ui_begin_dynamic(void) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+#ifndef NEXA_UI_NO_GTK
+    if (g_transient > 0) {
+        void *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        pack_widget(box);
+        push_container(box);
+        g_last_widget = box;
+    } else if (g_building) {
+        void *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        pack_widget(box);
+        next_slot(WK_DYNAMIC, box);
+        push_container(box);
+        g_last_widget = box;
+    } else {
+        WidgetSlot *slot = next_slot(WK_DYNAMIC, NULL);
+        if (slot && slot->widget) {
+            destroy_children(slot->widget);
+            push_container(slot->widget);
+            g_last_widget = slot->widget;
+        }
+    }
+    g_transient++;
+#endif
+}
+
+void nexa_ui_end_dynamic(void) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+#ifndef NEXA_UI_NO_GTK
+    pop_container();
+    if (g_transient > 0) {
+        g_transient--;
+    }
+#endif
+}
+
+/* Render an array as a repeated template: calls fn(element, index) once
+ * per element. Array elements are 8-byte slots, so the element value is
+ * read as a plain 64-bit word whatever its type. The template is emitted
+ * by generated code as a function like an event handler. The region is
+ * opened even for an empty array so the slot sequence stays stable. */
+void nexa_ui_foreach(void *arr, long long len,
+                     void (*fn)(long long, long long)) {
+    nexa_ui_begin_dynamic();
+    if (arr && fn && len > 0) {
+        long long *elems = (long long *)arr;
+        for (long long i = 0; i < len; i++) {
+            fn(elems[i], i);
+        }
+    }
+    nexa_ui_end_dynamic();
+}
+
+/* ---- Tabs: tab bar bound to a String state (UI 1.6 slice 4) ---- */
+#ifndef NEXA_UI_NO_GTK
+typedef struct {
+    long long slot;
+    char *value;
+} TabCtx;
+
+static void free_tab_ctx(void *p) {
+    TabCtx *ctx = (TabCtx *)p;
+    if (ctx) {
+        free(ctx->value);
+        free(ctx);
+    }
+}
+
+static void on_tab_toggled(void *button, void *data) {
+    if (g_updating) {
+        return;
+    }
+    TabCtx *ctx = (TabCtx *)data;
+    if (!ctx) {
+        return;
+    }
+    if (!gtk_toggle_button_get_active(button)) {
+        /* Clicking the selected tab toggles it off visually; re-render
+         * to restore it (the state never changed). */
+        if (g_render) {
+            g_render();
+        }
+        return;
+    }
+    char *old = (char *)__nexa_ui_state[ctx->slot];
+    __nexa_ui_state[ctx->slot] = (long long)nexa_dup_string(ctx->value);
+    if (old) {
+        __nexa_release(old);
+    }
+    if (g_render) {
+        g_render();
+    }
+}
+#endif
+
+/* Render a row of tab buttons; clicking one sets the bound String
+ * state (at `slot`) to that label. The whole bar lives in a dynamic
+ * region, so it is rebuilt on every render and the selected tab
+ * always reflects `current`. Headless: each label is registered for
+ * `click <label>`. */
+void nexa_ui_tabs(const char **labels, long long len, long long slot,
+                  const char *current) {
+    if (g_mode == MODE_GTK) {
+#ifndef NEXA_UI_NO_GTK
+        nexa_ui_begin_dynamic();
+        void *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        pack_widget(box);
+        push_container(box);
+        for (long long i = 0; i < len; i++) {
+            const char *label = labels[i] ? labels[i] : "";
+            void *btn = gtk_toggle_button_new_with_label(label);
+            if (current && strcmp(current, label) == 0) {
+                gtk_toggle_button_set_active(btn, 1);
+            }
+            pack_widget(btn);
+            TabCtx *ctx = malloc(sizeof(*ctx));
+            if (!ctx) {
+                fprintf(stderr, "out of memory\n");
+                exit(1);
+            }
+            ctx->slot = slot;
+            ctx->value = dup_headless_key(label);
+            g_signal_connect_data(btn, "toggled", (void *)on_tab_toggled,
+                                  ctx, (void *)free_tab_ctx, 0);
+        }
+        pop_container();
+        g_last_widget = box;
+        nexa_ui_end_dynamic();
+#endif
+        return;
+    }
+    for (long long i = 0; i < len; i++) {
+        register_headless(HK_TAB, labels[i] ? labels[i] : "", NULL, slot);
+    }
 }
 
 void nexa_ui_text_str(const char *s) {
@@ -603,7 +1061,16 @@ void nexa_ui_text_bool(int v) {
 void nexa_ui_button(const char *label, void (*handler)(void)) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK
-        if (g_building) {
+        if (g_transient > 0) {
+            void *btn = gtk_button_new_with_label(label ? label : "");
+            pack_widget(btn);
+            if (handler) {
+                g_signal_connect_data(btn, "clicked",
+                                      (void *)on_button_clicked,
+                                      (void *)handler, NULL, 0);
+            }
+            g_last_widget = btn;
+        } else if (g_building) {
             void *btn = gtk_button_new_with_label(label ? label : "");
             pack_widget(btn);
             WidgetSlot *slot = next_slot(WK_BUTTON, btn);
@@ -629,11 +1096,51 @@ void nexa_ui_button(const char *label, void (*handler)(void)) {
     register_headless(HK_BUTTON, label, (void *)handler, -1);
 }
 
+/* Button inside a ForEach template: captures this row's item/index
+ * (the slots hold the current element's values while the template
+ * runs) and restores them before the handler runs, so the handler
+ * acts on its own row instead of the last-rendered element. Outside
+ * a dynamic region this behaves like nexa_ui_button. */
+void nexa_ui_button_ctx(const char *label, void (*handler)(void),
+                        long long item_slot, long long index_slot) {
+    if (g_mode == MODE_GTK) {
+#ifndef NEXA_UI_NO_GTK
+        if (g_transient > 0) {
+            void *btn = gtk_button_new_with_label(label ? label : "");
+            pack_widget(btn);
+            if (handler) {
+                UiHandlerCtx *ctx =
+                    make_handler_ctx((void *)handler, item_slot, index_slot);
+                g_signal_connect_data(btn, "clicked",
+                                      (void *)on_button_clicked_ctx, ctx,
+                                      (void *)g_free, 0);
+            }
+            g_last_widget = btn;
+        } else {
+            nexa_ui_button(label, handler);
+        }
+#endif
+        return;
+    }
+    register_headless_ctx(HK_BUTTON, label, (void *)handler, -1, item_slot,
+                          index_slot);
+}
+
 void nexa_ui_textfield(const char *key, const char *value,
                        void (*handler)(const char *)) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK
-        if (g_building) {
+        if (g_transient > 0) {
+            void *entry = gtk_entry_new();
+            gtk_entry_set_text(entry, value ? value : "");
+            pack_widget(entry);
+            if (handler) {
+                g_signal_connect_data(entry, "changed",
+                                      (void *)on_entry_changed,
+                                      (void *)handler, NULL, 0);
+            }
+            g_last_widget = entry;
+        } else if (g_building) {
             void *entry = gtk_entry_new();
             gtk_entry_set_text(entry, value ? value : "");
             pack_widget(entry);
@@ -666,11 +1173,51 @@ void nexa_ui_textfield(const char *key, const char *value,
     register_headless(HK_TEXTFIELD, key, (void *)handler, -1);
 }
 
+/* TextField inside a ForEach template: same context capture as
+ * nexa_ui_button_ctx (see there). Outside a dynamic region this
+ * behaves like nexa_ui_textfield. */
+void nexa_ui_textfield_ctx(const char *key, const char *value,
+                           void (*handler)(const char *),
+                           long long item_slot, long long index_slot) {
+    if (g_mode == MODE_GTK) {
+#ifndef NEXA_UI_NO_GTK
+        if (g_transient > 0) {
+            void *entry = gtk_entry_new();
+            gtk_entry_set_text(entry, value ? value : "");
+            pack_widget(entry);
+            if (handler) {
+                UiHandlerCtx *ctx =
+                    make_handler_ctx((void *)handler, item_slot, index_slot);
+                g_signal_connect_data(entry, "changed",
+                                      (void *)on_entry_changed_ctx, ctx,
+                                      (void *)g_free, 0);
+            }
+            g_last_widget = entry;
+        } else {
+            nexa_ui_textfield(key, value, handler);
+        }
+#endif
+        return;
+    }
+    register_headless_ctx(HK_TEXTFIELD, key, (void *)handler, -1, item_slot,
+                          index_slot);
+}
+
 void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
                       long long state_slot) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK
-        if (g_building) {
+        if (g_transient > 0) {
+            void *btn = gtk_check_button_new_with_label(key ? key : "");
+            gtk_toggle_button_set_active(btn, checked ? 1 : 0);
+            pack_widget(btn);
+            if (handler) {
+                g_signal_connect_data(btn, "toggled",
+                                      (void *)on_check_toggled,
+                                      (void *)handler, NULL, 0);
+            }
+            g_last_widget = btn;
+        } else if (g_building) {
             void *btn = gtk_check_button_new_with_label(key ? key : "");
             gtk_toggle_button_set_active(btn, checked ? 1 : 0);
             pack_widget(btn);
@@ -703,12 +1250,47 @@ void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
     register_headless(HK_CHECKBOX, key, (void *)handler, state_slot);
 }
 
+/* Checkbox inside a ForEach template: same context capture as
+ * nexa_ui_button_ctx (see there). Outside a dynamic region this
+ * behaves like nexa_ui_checkbox. */
+void nexa_ui_checkbox_ctx(const char *key, int checked,
+                          void (*handler)(int), long long state_slot,
+                          long long item_slot, long long index_slot) {
+    if (g_mode == MODE_GTK) {
+#ifndef NEXA_UI_NO_GTK
+        if (g_transient > 0) {
+            void *btn = gtk_check_button_new_with_label(key ? key : "");
+            gtk_toggle_button_set_active(btn, checked ? 1 : 0);
+            pack_widget(btn);
+            if (handler) {
+                UiHandlerCtx *ctx =
+                    make_handler_ctx((void *)handler, item_slot, index_slot);
+                g_signal_connect_data(btn, "toggled",
+                                      (void *)on_check_toggled_ctx, ctx,
+                                      (void *)g_free, 0);
+            }
+            g_last_widget = btn;
+        } else {
+            nexa_ui_checkbox(key, checked, handler, state_slot);
+        }
+#endif
+        return;
+    }
+    register_headless_ctx(HK_CHECKBOX, key, (void *)handler, state_slot,
+                          item_slot, index_slot);
+}
+
 void nexa_ui_spacer(void) {
     if (g_mode != MODE_GTK) {
         return;
     }
 #ifndef NEXA_UI_NO_GTK
-    if (g_building) {
+    if (g_transient > 0) {
+        void *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+        gtk_widget_set_size_request(box, -1, 12);
+        pack_widget(box);
+        g_last_widget = box;
+    } else if (g_building) {
         void *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
         gtk_widget_set_size_request(box, -1, 12);
         pack_widget(box);
@@ -728,7 +1310,11 @@ void nexa_ui_divider(void) {
         return;
     }
 #ifndef NEXA_UI_NO_GTK
-    if (g_building) {
+    if (g_transient > 0) {
+        void *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        pack_widget(sep);
+        g_last_widget = sep;
+    } else if (g_building) {
         void *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
         pack_widget(sep);
         next_slot(WK_DIVIDER, sep);
@@ -747,7 +1333,20 @@ void nexa_ui_image(const char *path) {
         return;
     }
 #ifndef NEXA_UI_NO_GTK
-    if (g_building) {
+    if (g_transient > 0) {
+        void *widget;
+        FILE *f = path ? fopen(path, "rb") : NULL;
+        if (f) {
+            fclose(f);
+            widget = gtk_image_new_from_file(path);
+        } else {
+            char buf[512];
+            snprintf(buf, sizeof buf, "Image: %s", path ? path : "");
+            widget = gtk_label_new(buf);
+        }
+        pack_widget(widget);
+        g_last_widget = widget;
+    } else if (g_building) {
         void *widget;
         FILE *f = path ? fopen(path, "rb") : NULL;
         if (f) {
@@ -796,15 +1395,13 @@ void nexa_ui_prop_str(const char *name, const char *s) {
     if (!g_last_widget || !name) {
         return;
     }
-    if (strcmp(name, "background") == 0 && s && s[0] == '#' && strlen(s) == 7) {
-        unsigned int rgb = (unsigned int)strtoul(s + 1, NULL, 16);
-        GdkRGBA rgba;
-        rgba.red = ((rgb >> 16) & 0xff) / 255.0;
-        rgba.green = ((rgb >> 8) & 0xff) / 255.0;
-        rgba.blue = (rgb & 0xff) / 255.0;
-        rgba.alpha = 1.0;
+    GdkRGBA rgba;
+    if (strcmp(name, "background") == 0 && parse_rrggbb(s, &rgba)) {
         gtk_widget_override_background_color(g_last_widget,
                                              GTK_STATE_FLAG_NORMAL, &rgba);
+    } else if (strcmp(name, "color") == 0 && parse_rrggbb(s, &rgba)) {
+        gtk_widget_override_color(g_last_widget, GTK_STATE_FLAG_NORMAL,
+                                  &rgba);
     } else if (strcmp(name, "align") == 0 && s) {
         if (strcmp(s, "left") == 0) {
             gtk_widget_set_halign(g_last_widget, GTK_ALIGN_START);
@@ -829,6 +1426,12 @@ void nexa_ui_prop_bool(const char *name, int v) {
 #ifndef NEXA_UI_NO_GTK
     if (g_last_widget && name && strcmp(name, "visible") == 0) {
         gtk_widget_set_visible(g_last_widget, v ? 1 : 0);
+    } else if (g_last_widget && name && strcmp(name, "bold") == 0) {
+        FontState *st = font_state(g_last_widget);
+        if (st) {
+            st->bold = v ? 1 : 0;
+            apply_font(g_last_widget);
+        }
     }
 #endif
 }

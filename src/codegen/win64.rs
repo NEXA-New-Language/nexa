@@ -196,6 +196,12 @@ impl Win64CodeGen {
             .enumerate()
             .map(|(i, h)| (h.span, i))
             .collect();
+        let foreach_bodies = collect_ui_foreach_bodies(app);
+        let foreach_indices: HashMap<Span, usize> = foreach_bodies
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.span, i))
+            .collect();
 
         let reg_alloc = RegAlloc::new(analyzed);
         let mut ctx = GenCtx {
@@ -239,6 +245,15 @@ impl Win64CodeGen {
         for (i, handler) in handlers.iter().enumerate() {
             ctx.gen_ui_handler(handler, i, &mut functions_code);
         }
+        for (i, body) in foreach_bodies.iter().enumerate() {
+            ctx.gen_ui_foreach_body(
+                body,
+                i,
+                &handler_indices,
+                &foreach_indices,
+                &mut functions_code,
+            );
+        }
         // The release helpers are standalone functions; clear the
         // current-function registers so no spill is emitted inside them.
         ctx.current_int_regs = Vec::new();
@@ -249,7 +264,7 @@ impl Win64CodeGen {
         ctx.emit_struct_print_helpers(&mut functions_code);
         ctx.emit_struct_eq_helpers(&mut functions_code);
         let mut render_code = String::new();
-        ctx.gen_ui_render(app, &handler_indices, &mut render_code);
+        ctx.gen_ui_render(app, &handler_indices, &foreach_indices, None, &mut render_code);
 
         // Registers main's own slots use (state slots live in the global
         // array and are never allocated, so this is usually empty).
@@ -408,6 +423,96 @@ fn collect_ui_component_handlers<'a>(comp: &'a UiComponent, out: &mut Vec<UiHand
                     param: Some((h.param.clone(), Type::Bool)),
                     span: h.span,
                 });
+            }
+        }
+        UiComponent::ForEach { template, .. } => {
+            for item in template {
+                collect_ui_item_handlers(item, out);
+            }
+        }
+        UiComponent::If {
+            then_items,
+            else_items,
+            ..
+        } => {
+            for item in then_items.iter().chain(else_items.iter()) {
+                collect_ui_item_handlers(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One compiled ForEach template: a `ForEach(item, i in items) { ... }`
+/// block, emitted as its own function (like an event handler) and called
+/// once per element by the runtime's `nexa_ui_foreach`. `depth` is the
+/// snapshot depth the template items print at.
+struct UiForeachInfo<'a> {
+    items: &'a Expr,
+    item: &'a Ident,
+    index: &'a Ident,
+    template: &'a [UiItem],
+    depth: usize,
+    span: Span,
+}
+
+fn collect_ui_foreach_bodies<'a>(app: &'a UiApp) -> Vec<UiForeachInfo<'a>> {
+    let mut out = Vec::new();
+    if let Some(window) = &app.window {
+        for item in &window.items {
+            collect_ui_foreach_item_bodies(item, 1, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_ui_foreach_item_bodies<'a>(
+    item: &'a UiItem,
+    depth: usize,
+    out: &mut Vec<UiForeachInfo<'a>>,
+) {
+    if let UiItem::Component(comp) = item {
+        collect_ui_foreach_component_bodies(comp, depth, out);
+    }
+}
+
+fn collect_ui_foreach_component_bodies<'a>(
+    comp: &'a UiComponent,
+    depth: usize,
+    out: &mut Vec<UiForeachInfo<'a>>,
+) {
+    match comp {
+        UiComponent::Layout { items, .. } => {
+            for item in items {
+                collect_ui_foreach_item_bodies(item, depth + 1, out);
+            }
+        }
+        UiComponent::ForEach {
+            items,
+            item,
+            index,
+            template,
+            span,
+        } => {
+            out.push(UiForeachInfo {
+                items,
+                item,
+                index,
+                template,
+                depth: depth + 1,
+                span: *span,
+            });
+            for t in template {
+                collect_ui_foreach_item_bodies(t, depth + 1, out);
+            }
+        }
+        UiComponent::If {
+            then_items,
+            else_items,
+            ..
+        } => {
+            for item in then_items.iter().chain(else_items.iter()) {
+                collect_ui_foreach_item_bodies(item, depth + 1, out);
             }
         }
         _ => {}
@@ -717,6 +822,158 @@ impl<'a> GenCtx<'a> {
         self.current_float_regs = Vec::new();
     }
 
+    /// All binding slots referenced by these UI items (declarations and
+    /// every variable read in an expression), including nested layouts.
+    /// Handler bodies are separate functions and are NOT descended into;
+    /// a nested ForEach contributes only its array expression, since its
+    /// template is a separate function with its own slots.
+    fn slots_in_ui_items(&self, items: &[UiItem]) -> HashSet<usize> {
+        let mut slots = HashSet::new();
+        for item in items {
+            self.slots_in_ui_item(item, &mut slots);
+        }
+        slots
+    }
+
+    fn slots_in_ui_item(&self, item: &UiItem, slots: &mut HashSet<usize>) {
+        match item {
+            UiItem::Property(prop) => {
+                for arg in &prop.args {
+                    self.slots_in_expr(arg, slots);
+                }
+            }
+            UiItem::Component(comp) => self.slots_in_ui_component(comp, slots),
+            UiItem::EventHandler(_) | UiItem::ChangeHandler(_) => {}
+        }
+    }
+
+    fn slots_in_ui_component(&self, comp: &UiComponent, slots: &mut HashSet<usize>) {
+        match comp {
+            UiComponent::Layout { items, .. } => {
+                for item in items {
+                    self.slots_in_ui_item(item, slots);
+                }
+            }
+            UiComponent::Text { value, props, .. } => {
+                self.slots_in_expr(value, slots);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.slots_in_expr(arg, slots);
+                    }
+                }
+            }
+            UiComponent::Image { source: value, .. } => {
+                self.slots_in_expr(value, slots);
+            }
+            UiComponent::Button { label, props, .. } => {
+                self.slots_in_expr(label, slots);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.slots_in_expr(arg, slots);
+                    }
+                }
+            }
+            UiComponent::TextField { bound, .. } | UiComponent::Checkbox { bound, .. } => {
+                self.slots_in_expr(bound, slots);
+            }
+            UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
+            UiComponent::ForEach { items, .. } => {
+                self.slots_in_expr(items, slots);
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                self.slots_in_expr(cond, slots);
+                for item in then_items.iter().chain(else_items.iter()) {
+                    self.slots_in_ui_item(item, slots);
+                }
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.slots_in_expr(bound, slots);
+                self.slots_in_expr(labels, slots);
+            }
+        }
+    }
+
+    /// One ForEach template body, emitted as its own function (like an
+    /// event handler). The runtime calls it once per element with the
+    /// element in rcx and its index in rdx. Both are stored into the
+    /// global state array with plain moves — never retained or released,
+    /// because the array owns them. The template owns no heap values, so
+    /// there is no release step on return.
+    fn gen_ui_foreach_body(
+        &mut self,
+        info: &UiForeachInfo,
+        index: usize,
+        handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        out: &mut String,
+    ) {
+        out.push_str(&format!("__nexa_ui_foreach_body_{}:\n", index));
+        // Registers this template's slots use (item and index included).
+        let mut slots = self.slots_in_ui_items(info.template);
+        slots.insert(self.binding(info.item.span));
+        slots.insert(self.binding(info.index.span));
+        let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
+        self.current_int_regs = int_regs_used.clone();
+        self.current_float_regs = float_regs_used.clone();
+        // Like gen_ui_handler: the integer and float callee-saved
+        // registers this template uses are saved before `push rbp`, each
+        // list padded to an even count so the stack stays 16-byte aligned.
+        let saved = Self::push_callee_saved(&int_regs_used, out);
+        let saved_float = Self::push_float_regs(&float_regs_used, out);
+        out.push_str("    push rbp\n    mov rbp, rsp\n");
+        out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
+        self.emit_zero_frame(out);
+        self.zero_heap_regs(&slots, out);
+        let elem_ty = match self.expr_type(info.items) {
+            Type::Array(elem) => *elem,
+            _ => unreachable!("ForEach items checked to be an array by semantics"),
+        };
+        for (param, arg, ty) in [
+            (info.item, "rcx", elem_ty),
+            (info.index, "rdx", Type::Int),
+        ] {
+            let slot = self.binding(param.span);
+            if self.is_state_slot(slot) {
+                out.push_str(&format!(
+                    "    mov [rip + __nexa_ui_state + {}], {}\n",
+                    slot * 8,
+                    arg
+                ));
+            } else if let Some(reg) = self.slot_reg(slot) {
+                if ty == Type::Float {
+                    out.push_str(&format!("    movq {}, {}\n", reg, arg));
+                } else {
+                    out.push_str(&format!("    mov {}, {}\n", reg, arg));
+                }
+            } else {
+                let off = self.offset(slot);
+                out.push_str(&format!("    mov [rbp - {}], {}\n", off, arg));
+            }
+        }
+        self.gen_ui_items(
+            info.template,
+            info.depth,
+            handler_indices,
+            foreach_indices,
+            Some((
+                self.binding(info.item.span),
+                self.binding(info.index.span),
+            )),
+            out,
+        );
+        out.push_str("    leave\n");
+        Self::pop_float_regs(saved_float, &float_regs_used, out);
+        Self::pop_callee_saved(&saved, out);
+        out.push_str("    ret\n");
+        self.current_int_regs = Vec::new();
+        self.current_float_regs = Vec::new();
+    }
+
     /// The render function: prints the snapshot (headless backend) and
     /// creates/updates the native widgets (windowed backend) in one pass.
     /// Called by the C runtime, so the prologue is just `push rbp` and
@@ -728,6 +985,8 @@ impl<'a> GenCtx<'a> {
         &mut self,
         app: &UiApp,
         handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        foreach_ctx: Option<(usize, usize)>,
         out: &mut String,
     ) {
         out.push_str("__nexa_ui_render:\n");
@@ -735,7 +994,7 @@ impl<'a> GenCtx<'a> {
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
         out.push_str("    call nexa_ui_begin_render\n");
         if let Some(window) = &app.window {
-            self.gen_ui_window(app, window, handler_indices, out);
+            self.gen_ui_window(app, window, handler_indices, foreach_indices, foreach_ctx, out);
         }
         out.push_str("    xor eax, eax\n    leave\n    ret\n");
     }
@@ -745,6 +1004,8 @@ impl<'a> GenCtx<'a> {
         app: &UiApp,
         window: &UiWindow,
         handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        foreach_ctx: Option<(usize, usize)>,
         out: &mut String,
     ) {
         let title_prop = window.items.iter().find_map(|item| match item {
@@ -837,10 +1098,19 @@ impl<'a> GenCtx<'a> {
                 self.gen_ui_prop_call(prop, out);
             }
         }
-        for item in &window.items {
-            if let UiItem::Component(comp) = item {
-                self.gen_ui_component(comp, 1, handler_indices, out);
+        self.gen_ui_items(&window.items, 1, handler_indices, foreach_indices, foreach_ctx, out);
+    }
+
+    /// Snapshot-print ` name=value` for each prop (headless backend).
+    fn print_ui_props(&mut self, props: &[UiProperty], out: &mut String) {
+        for prop in props {
+            if prop.args.is_empty() {
+                continue;
             }
+            self.print_static(" ", out);
+            self.print_static(&prop.name.name, out);
+            self.print_static("=", out);
+            self.print_expr_value(&prop.args[0], out);
         }
     }
 
@@ -873,11 +1143,48 @@ impl<'a> GenCtx<'a> {
         }
     }
 
+    /// Emit one item inside a Window, layout or ForEach template.
+    fn gen_ui_item(
+        &mut self,
+        item: &UiItem,
+        depth: usize,
+        handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        foreach_ctx: Option<(usize, usize)>,
+        out: &mut String,
+    ) {
+        match item {
+            UiItem::Component(comp) => {
+                self.gen_ui_component(comp, depth, handler_indices, foreach_indices, foreach_ctx, out)
+            }
+            _ => {}
+        }
+    }
+
+    /// Emit a run of items (a Window's, a layout's or a template's
+    /// children). Properties are handled by the enclosing component;
+    /// bare handlers are rejected by semantics.
+    fn gen_ui_items(
+        &mut self,
+        items: &[UiItem],
+        depth: usize,
+        handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        foreach_ctx: Option<(usize, usize)>,
+        out: &mut String,
+    ) {
+        for item in items {
+            self.gen_ui_item(item, depth, handler_indices, foreach_indices, foreach_ctx, out);
+        }
+    }
+
     fn gen_ui_component(
         &mut self,
         comp: &UiComponent,
         depth: usize,
         handler_indices: &HashMap<Span, usize>,
+        foreach_indices: &HashMap<Span, usize>,
+        foreach_ctx: Option<(usize, usize)>,
         out: &mut String,
     ) {
         match comp {
@@ -886,6 +1193,7 @@ impl<'a> GenCtx<'a> {
                     LayoutKind::Column => ("Column", 0),
                     LayoutKind::Row => ("Row", 1),
                     LayoutKind::Container => ("Container", 2),
+                    LayoutKind::Scroll => ("Scroll", 3),
                 };
                 self.print_indent(depth, out);
                 self.print_static(kind_name, out);
@@ -907,17 +1215,14 @@ impl<'a> GenCtx<'a> {
                         self.gen_ui_prop_call(prop, out);
                     }
                 }
-                for item in items {
-                    if let UiItem::Component(child) = item {
-                        self.gen_ui_component(child, depth + 1, handler_indices, out);
-                    }
-                }
+                self.gen_ui_items(items, depth + 1, handler_indices, foreach_indices, foreach_ctx, out);
                 out.push_str("    call nexa_ui_end_layout\n");
             }
-            UiComponent::Text { value, .. } => {
+            UiComponent::Text { value, props, .. } => {
                 self.print_indent(depth, out);
                 self.print_static("Text ", out);
                 self.print_expr_value(value, out);
+                self.print_ui_props(props, out);
                 out.push_str("    call nexa_ui_print_nl\n");
                 match self.expr_type(value) {
                     Type::Float => {
@@ -953,11 +1258,20 @@ impl<'a> GenCtx<'a> {
                         out.push_str("    mov rcx, rax\n    call nexa_ui_text_int\n");
                     }
                 }
+                for prop in props {
+                    self.gen_ui_prop_call(prop, out);
+                }
             }
-            UiComponent::Button { label, handler, .. } => {
+            UiComponent::Button {
+                label,
+                handler,
+                props,
+                ..
+            } => {
                 self.print_indent(depth, out);
                 self.print_static("Button ", out);
                 self.print_expr_value(label, out);
+                self.print_ui_props(props, out);
                 out.push_str("    call nexa_ui_print_nl\n");
                 let label_owns = self.owned_heap_type(label).is_some();
                 self.gen_expr(label, 0, out);
@@ -971,12 +1285,31 @@ impl<'a> GenCtx<'a> {
                 out.push_str("    mov rcx, rax\n");
                 let span = handler.as_ref().map(|h| h.span);
                 self.emit_handler_ptr(handler_indices, span, "rdx", out);
-                out.push_str("    call nexa_ui_button\n");
+                // nexa_ui_button_ctx(label, handler, item_slot,
+                // index_slot): the extra slots go in r8/r9. Inside a
+                // ForEach template the runtime captures this row's
+                // item/index (the slots hold the current element while
+                // the template runs) and restores them before the
+                // handler runs, so the handler acts on its own row.
+                match foreach_ctx {
+                    Some((item_slot, index_slot)) => {
+                        out.push_str(&format!(
+                            "    mov r8, {}\n    mov r9, {}\n    call nexa_ui_button_ctx\n",
+                            item_slot, index_slot
+                        ));
+                    }
+                    None => {
+                        out.push_str("    call nexa_ui_button\n");
+                    }
+                }
                 if label_owns {
                     out.push_str(&format!(
                         "    mov rcx, [rbp - {}]\n    call __nexa_release\n",
                         temp
                     ));
+                }
+                for prop in props {
+                    self.gen_ui_prop_call(prop, out);
                 }
             }
             UiComponent::TextField { bound, handler, .. } => {
@@ -997,7 +1330,23 @@ impl<'a> GenCtx<'a> {
                 ));
                 let span = handler.as_ref().map(|h| h.span);
                 self.emit_handler_ptr(handler_indices, span, "r8", out);
-                out.push_str("    call nexa_ui_textfield\n");
+                // nexa_ui_textfield_ctx(key, value, handler, item_slot,
+                // index_slot): the first four go in rcx/rdx/r8/r9 and
+                // the fifth on the stack at [rsp + 32] (32-byte shadow
+                // space plus the 16-byte aligned sub rsp, 48), restored
+                // after the call. Inside a ForEach template the runtime
+                // captures this row's item/index (see the Button arm).
+                match foreach_ctx {
+                    Some((item_slot, index_slot)) => {
+                        out.push_str(&format!(
+                            "    mov r9, {}\n    mov rax, {}\n    sub rsp, 48\n    mov [rsp + 32], rax\n    call nexa_ui_textfield_ctx\n    add rsp, 48\n",
+                            item_slot, index_slot
+                        ));
+                    }
+                    None => {
+                        out.push_str("    call nexa_ui_textfield\n");
+                    }
+                }
             }
             UiComponent::Checkbox { bound, handler, .. } => {
                 self.print_indent(depth, out);
@@ -1022,7 +1371,23 @@ impl<'a> GenCtx<'a> {
                 // nexa_ui_checkbox(key, checked, handler, state_slot):
                 // the state slot index is the fourth argument, in r9.
                 out.push_str(&format!("    mov r9, {}\n", slot));
-                out.push_str("    call nexa_ui_checkbox\n");
+                // nexa_ui_checkbox_ctx(key, checked, handler,
+                // state_slot, item_slot, index_slot): the first four go
+                // in rcx/rdx/r8/r9 and the fifth/sixth on the stack at
+                // [rsp + 32]/[rsp + 40] (see the TextField arm). Inside
+                // a ForEach template the runtime captures this row's
+                // item/index (see the Button arm).
+                match foreach_ctx {
+                    Some((item_slot, index_slot)) => {
+                        out.push_str(&format!(
+                            "    mov rax, {}\n    sub rsp, 48\n    mov [rsp + 32], rax\n    mov rax, {}\n    mov [rsp + 40], rax\n    call nexa_ui_checkbox_ctx\n    add rsp, 48\n",
+                            item_slot, index_slot
+                        ));
+                    }
+                    None => {
+                        out.push_str("    call nexa_ui_checkbox\n");
+                    }
+                }
             }
             UiComponent::Spacer { .. } => {
                 self.print_indent(depth, out);
@@ -1043,6 +1408,110 @@ impl<'a> GenCtx<'a> {
                 out.push_str("    call nexa_ui_print_nl\n");
                 self.gen_expr(source, 0, out);
                 out.push_str("    mov rcx, rax\n    call nexa_ui_image\n");
+            }
+            UiComponent::ForEach { items, span, .. } => {
+                let index = foreach_indices
+                    .get(span)
+                    .copied()
+                    .expect("foreach body collected");
+                self.print_indent(depth, out);
+                self.print_static("ForEach", out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                // Evaluate the array into a temp (no push: the stack
+                // must stay 16-byte aligned across the runtime call).
+                // rcx is the array data pointer; its length lives in the
+                // header at -24. The runtime calls the template function
+                // once per element.
+                let items_ty = self.expr_type(items);
+                let items_owns = self.owned_heap_type(items).is_some();
+                self.eval_to_temp(items, 0, out);
+                let temp = self.temp_offset(0);
+                out.push_str(&format!("    mov rcx, [rbp - {}]\n", temp));
+                out.push_str("    mov rdx, [rcx - 24]\n");
+                out.push_str(&format!(
+                    "    lea r8, [rip + __nexa_ui_foreach_body_{}]\n",
+                    index
+                ));
+                out.push_str("    call nexa_ui_foreach\n");
+                if items_owns {
+                    out.push_str(&format!("    mov rcx, [rbp - {}]\n", temp));
+                    self.emit_release_rcx(&items_ty, out);
+                }
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                // Conditional rendering: only the taken branch renders.
+                // The branch contents live in a dynamic region (like a
+                // ForEach) so the GTK slot sequence stays stable when
+                // the branch shape changes between renders.
+                self.print_indent(depth, out);
+                self.print_static("If", out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                out.push_str("    call nexa_ui_begin_dynamic\n");
+                self.gen_expr(cond, 0, out);
+                let else_label = self.label("ui_if_else");
+                let end_label = self.label("ui_if_end");
+                out.push_str("    test rax, rax\n");
+                out.push_str(&format!("    jz {}\n", else_label));
+                self.gen_ui_items(
+                    then_items,
+                    depth + 1,
+                    handler_indices,
+                    foreach_indices,
+                    foreach_ctx,
+                    out,
+                );
+                out.push_str(&format!("    jmp {}\n", end_label));
+                out.push_str(&format!("{}:\n", else_label));
+                self.gen_ui_items(
+                    else_items,
+                    depth + 1,
+                    handler_indices,
+                    foreach_indices,
+                    foreach_ctx,
+                    out,
+                );
+                out.push_str(&format!("{}:\n", end_label));
+                out.push_str("    call nexa_ui_end_dynamic\n");
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.print_indent(depth, out);
+                self.print_static("Tabs selected=", out);
+                self.print_expr_value(bound, out);
+                out.push_str("    call nexa_ui_print_nl\n");
+                let slot = match bound {
+                    Expr::Variable { name } => self.binding(name.span),
+                    _ => 0,
+                };
+                let labels_ty = self.expr_type(labels);
+                let labels_owns = self.owned_heap_type(labels).is_some();
+                self.eval_to_temp(labels, 0, out);
+                self.eval_to_temp(bound, 1, out);
+                // nexa_ui_tabs(labels, len, state_slot, current):
+                // rcx, rdx, r8, r9. The labels array length lives in
+                // the header at -24 (see the ForEach arm).
+                out.push_str(&format!(
+                    "    mov rcx, [rbp - {}]\n",
+                    self.temp_offset(0)
+                ));
+                out.push_str("    mov rdx, [rcx - 24]\n");
+                out.push_str(&format!("    mov r8, {}\n", slot));
+                out.push_str(&format!(
+                    "    mov r9, [rbp - {}]\n",
+                    self.temp_offset(1)
+                ));
+                out.push_str("    call nexa_ui_tabs\n");
+                if labels_owns {
+                    out.push_str(&format!(
+                        "    mov rcx, [rbp - {}]\n",
+                        self.temp_offset(0)
+                    ));
+                    self.emit_release_rcx(&labels_ty, out);
+                }
             }
         }
     }
@@ -1376,8 +1845,9 @@ impl<'a> GenCtx<'a> {
         if const_eval(expr).is_some() {
             return false;
         }
-        matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
-            && self.expr_type(expr) == Type::String
+        (matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
+            && self.expr_type(expr) == Type::String)
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text")
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
@@ -1393,7 +1863,9 @@ impl<'a> GenCtx<'a> {
             Some(Type::String)
         } else if let Expr::StructLit { name, .. } = expr {
             Some(Type::Struct(name.name.clone()))
-        } else if matches!(expr, Expr::Array { .. }) {
+        } else if matches!(expr, Expr::Array { .. })
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
+        {
             Some(self.expr_type(expr))
         } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
             if self.owned_heap_type(base).is_some() {
@@ -3108,6 +3580,111 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
+                if callee.name == "remove_at" {
+                    // remove_at(arr, index): delete one element in place,
+                    // shifting the tail down with memmove. The removed
+                    // element is released when it owns heap data; the
+                    // array pointer never changes, so nothing is stored
+                    // back. An out-of-range index traps like an index load.
+                    let Expr::Variable { name } = &args[0] else {
+                        unreachable!("remove_at's first argument is a variable (semantics)")
+                    };
+                    let _ = self.binding(name.span);
+                    let arr_ty = self.gen_expr(&args[0], depth, out);
+                    let elem_ty = match &arr_ty {
+                        Type::Array(elem) => (**elem).clone(),
+                        _ => unreachable!("remove_at's first argument is an array (semantics)"),
+                    };
+                    let arr_temp = self.temp_offset(depth);
+                    store_temp(out, &arr_ty, arr_temp);
+                    let _index_ty = self.gen_expr(&args[1], depth + 1, out);
+                    let index_temp = self.temp_offset(depth + 1);
+                    store_temp(out, &Type::Int, index_temp);
+                    let bounds = self.label("bounds");
+                    let done = self.label("remove_at_done");
+                    out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                    out.push_str("    test rax, rax\n");
+                    out.push_str(&format!("    js {}\n", bounds));
+                    out.push_str(&format!("    mov rbx, [rbp - {}]\n", arr_temp));
+                    out.push_str("    cmp rax, [rbx - 24]\n");
+                    out.push_str(&format!("    jae {}\n", bounds));
+                    if Self::release_label(&elem_ty).is_some() {
+                        out.push_str("    mov rcx, [rbx + rax * 8]\n");
+                        self.emit_release_rcx(&elem_ty, out);
+                        // The release call may clobber rax; reload the
+                        // index and the array pointer from their temps.
+                        out.push_str(&format!("    mov rax, [rbp - {}]\n", index_temp));
+                        out.push_str(&format!("    mov rbx, [rbp - {}]\n", arr_temp));
+                    }
+                    self.spill_float_regs(out);
+                    out.push_str("    mov r8, [rbx - 24]\n");
+                    out.push_str("    sub r8, rax\n");
+                    out.push_str("    dec r8\n");
+                    out.push_str("    shl r8, 3\n");
+                    out.push_str("    lea rcx, [rbx + rax * 8]\n");
+                    out.push_str("    lea rdx, [rbx + rax * 8 + 8]\n");
+                    out.push_str("    call memmove\n");
+                    self.reload_float_regs(out);
+                    out.push_str("    dec qword ptr [rbx - 24]\n");
+                    out.push_str("    xor eax, eax\n");
+                    out.push_str(&format!("    jmp {}\n", done));
+                    out.push_str(&format!("{}:\n", bounds));
+                    out.push_str(
+                        "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
+                    );
+                    out.push_str(&format!("{}:\n", done));
+                    return Type::Void;
+                }
+
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" {
+                    // File builtins (src/file_runtime.c, linked into
+                    // every program). Arguments are borrowed (rcx, rdx;
+                    // the frame reserves the 32-byte shadow space);
+                    // owned temporaries are released after the call.
+                    // load_text/split return a fresh owned heap value.
+                    let mut temps = Vec::new();
+                    for (i, arg) in args.iter().enumerate() {
+                        let ty = self.gen_expr(arg, depth + i, out);
+                        let temp = self.temp_offset(depth + i);
+                        store_temp(out, &ty, temp);
+                        temps.push(temp);
+                    }
+                    self.spill_float_regs(out);
+                    out.push_str(&format!("    mov rcx, [rbp - {}]\n", temps[0]));
+                    if temps.len() > 1 {
+                        out.push_str(&format!("    mov rdx, [rbp - {}]\n", temps[1]));
+                    }
+                    out.push_str(&format!("    call __nexa_{}\n", callee.name));
+                    self.reload_float_regs(out);
+                    let owned: Vec<usize> = args
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| self.owned_heap_type(a).is_some())
+                        .map(|(i, _)| temps[i])
+                        .collect();
+                    if !owned.is_empty() {
+                        // Preserve the result across the releases: stash
+                        // it above the 32-byte shadow space in 48 bytes
+                        // of stack (32 shadow + 16 stash, so the stack
+                        // stays 16-byte aligned for the release calls)
+                        // instead of push/pop.
+                        out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
+                        for temp in owned {
+                            out.push_str(&format!("    mov rcx, [rbp - {}]\n", temp));
+                            self.emit_release_rcx(&Type::String, out);
+                        }
+                        out.push_str("    mov rax, [rsp + 32]\n    add rsp, 48\n");
+                    }
+                    return match callee.name.as_str() {
+                        "save_text" => {
+                            out.push_str("    xor eax, eax\n");
+                            Type::Void
+                        }
+                        "load_text" => Type::String,
+                        _ => Type::Array(Box::new(Type::String)),
+                    };
+                }
+
                 let overloads = &self.analyzed.actions[&callee.name];
                 let target = self
                     .analyzed
@@ -3548,13 +4125,28 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
             .map(max_ui_item_depth)
             .max()
             .unwrap_or(0),
-        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
-            max_expr_depth(value)
+        UiComponent::Text { value, props, .. } => {
+            let mut m = max_expr_depth(value);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_expr_depth(arg));
+                }
+            }
+            m
         }
+        UiComponent::Image { source: value, .. } => max_expr_depth(value),
         UiComponent::Button {
-            label, handler, ..
+            label,
+            handler,
+            props,
+            ..
         } => {
             let mut m = max_expr_depth(label);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_expr_depth(arg));
+                }
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -3587,6 +4179,28 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
             m
         }
         UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+        UiComponent::ForEach { items, template, .. } => {
+            let mut m = max_expr_depth(items);
+            for item in template {
+                m = m.max(max_ui_item_depth(item));
+            }
+            m
+        }
+        UiComponent::If {
+            cond,
+            then_items,
+            else_items,
+            ..
+        } => {
+            let mut m = max_expr_depth(cond);
+            for item in then_items.iter().chain(else_items.iter()) {
+                m = m.max(max_ui_item_depth(item));
+            }
+            m
+        }
+        UiComponent::Tabs { bound, labels, .. } => {
+            max_expr_depth(bound).max(max_expr_depth(labels))
+        }
     }
 }
 
@@ -3738,13 +4352,28 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
             .map(max_call_ui_item)
             .max()
             .unwrap_or(0),
-        UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
-            max_call_expr(value)
+        UiComponent::Text { value, props, .. } => {
+            let mut m = max_call_expr(value);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_call_expr(arg));
+                }
+            }
+            m
         }
+        UiComponent::Image { source: value, .. } => max_call_expr(value),
         UiComponent::Button {
-            label, handler, ..
+            label,
+            handler,
+            props,
+            ..
         } => {
             let mut m = max_call_expr(label);
+            for prop in props {
+                for arg in &prop.args {
+                    m = m.max(max_call_expr(arg));
+                }
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -3777,6 +4406,28 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
             m
         }
         UiComponent::Spacer { .. } | UiComponent::Divider { .. } => 0,
+        UiComponent::ForEach { items, template, .. } => {
+            let mut m = max_call_expr(items);
+            for item in template {
+                m = m.max(max_call_ui_item(item));
+            }
+            m
+        }
+        UiComponent::If {
+            cond,
+            then_items,
+            else_items,
+            ..
+        } => {
+            let mut m = max_call_expr(cond);
+            for item in then_items.iter().chain(else_items.iter()) {
+                m = m.max(max_call_ui_item(item));
+            }
+            m
+        }
+        UiComponent::Tabs { bound, labels, .. } => {
+            max_call_expr(bound).max(max_call_expr(labels))
+        }
     }
 }
 
