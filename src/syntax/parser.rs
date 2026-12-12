@@ -433,6 +433,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ui_item(&mut self) -> Result<UiItem, Diagnostic> {
+        if matches!(self.peek_kind(), TokenKind::If) {
+            return Ok(UiItem::Component(self.parse_ui_if()?));
+        }
         match self.peek_kind() {
             TokenKind::Ident(name) => {
                 let name = name.clone();
@@ -464,7 +467,7 @@ impl<'a> Parser<'a> {
                         self.current_span(),
                         format!("Unknown component or property '{}'.", name),
                         Some(
-                            "Valid components: Window, Column, Row, Container, Text, Button, TextField, Checkbox, Spacer, Divider, Image."
+                            "Valid components: Window, Column, Row, Container, Text, Button, TextField, Checkbox, Spacer, Divider, Image, ForEach, Tabs, Scroll, if."
                                 .into(),
                         ),
                     ))
@@ -478,6 +481,42 @@ impl<'a> Parser<'a> {
                 None,
             )),
         }
+    }
+
+    /// `if cond { items } else { items }` / `else if cond { items }`
+    /// inside the UI tree (conditional rendering).
+    fn parse_ui_if(&mut self) -> Result<UiComponent, Diagnostic> {
+        let if_tok = self.advance(); // `if`
+        let cond = self.parse_expression(0)?;
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "Expected '{' after if condition.")?;
+        let then_items = self.parse_ui_items()?;
+        let mut end_span = self
+            .expect(&TokenKind::RBrace, "Expected '}' to end if branch.")?
+            .span;
+        self.skip_newlines();
+        let mut else_items = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Else) {
+            self.advance();
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::If) {
+                let nested = self.parse_ui_if()?;
+                end_span = nested.span();
+                else_items.push(UiItem::Component(nested));
+            } else {
+                self.expect(&TokenKind::LBrace, "Expected '{' after else.")?;
+                else_items = self.parse_ui_items()?;
+                end_span = self
+                    .expect(&TokenKind::RBrace, "Expected '}' to end else branch.")?
+                    .span;
+            }
+        }
+        Ok(UiComponent::If {
+            cond,
+            then_items,
+            else_items,
+            span: if_tok.span.to(end_span),
+        })
     }
 
     fn parse_ui_property(&mut self) -> Result<UiProperty, Diagnostic> {
@@ -510,10 +549,11 @@ impl<'a> Parser<'a> {
         };
         let start_span = name_tok.span;
         match name.as_str() {
-            "Column" | "Row" | "Container" => {
+            "Column" | "Row" | "Container" | "Scroll" => {
                 let kind = match name.as_str() {
                     "Column" => LayoutKind::Column,
                     "Row" => LayoutKind::Row,
+                    "Scroll" => LayoutKind::Scroll,
                     _ => LayoutKind::Container,
                 };
                 self.skip_newlines();
@@ -531,9 +571,39 @@ impl<'a> Parser<'a> {
                 let value = self.parse_expression(0)?;
                 let rparen =
                     self.expect(&TokenKind::RParen, "Expected ')' after Text argument.")?;
+                let mut end_span = rparen.span;
+                let mut props = Vec::new();
+                self.skip_newlines();
+                if self.check(&TokenKind::LBrace) {
+                    self.advance();
+                    loop {
+                        self.skip_newlines();
+                        if self.check(&TokenKind::RBrace) || self.is_at_end() {
+                            break;
+                        }
+                        match self.peek_kind() {
+                            TokenKind::Ident(name) if is_ui_property_name(name) => {
+                                props.push(self.parse_ui_property()?);
+                            }
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    "Syntax Error",
+                                    self.file_name,
+                                    self.current_span(),
+                                    "A Text block may only contain properties.",
+                                    Some("Example: Text(\"Title\") { font_size(24) bold(true) }".into()),
+                                ));
+                            }
+                        }
+                    }
+                    end_span = self
+                        .expect(&TokenKind::RBrace, "Expected '}' to end Text block.")?
+                        .span;
+                }
                 Ok(UiComponent::Text {
                     value,
-                    span: start_span.to(rparen.span),
+                    props,
+                    span: start_span.to(end_span),
                 })
             }
             "Button" => {
@@ -542,11 +612,45 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen, "Expected ')' after Button label.")?;
                 self.skip_newlines();
                 self.expect(&TokenKind::LBrace, "Expected '{' after Button(...).")?;
-                let handler = self.parse_ui_event_handler()?;
+                let mut props = Vec::new();
+                let mut handler = None;
+                loop {
+                    self.skip_newlines();
+                    if self.check(&TokenKind::RBrace) || self.is_at_end() {
+                        break;
+                    }
+                    match self.peek_kind() {
+                        TokenKind::Ident(name) if is_ui_property_name(name) => {
+                            props.push(self.parse_ui_property()?);
+                        }
+                        TokenKind::Ident(name) if name == "on_click" => {
+                            if handler.is_some() {
+                                return Err(Diagnostic::error(
+                                    "Syntax Error",
+                                    self.file_name,
+                                    self.current_span(),
+                                    "A Button block may only contain one on_click handler.",
+                                    None,
+                                ));
+                            }
+                            handler = self.parse_ui_event_handler()?;
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "Syntax Error",
+                                self.file_name,
+                                self.current_span(),
+                                "Expected a property, 'on_click', or '}' inside Button.",
+                                None,
+                            ));
+                        }
+                    }
+                }
                 let rbrace = self.expect(&TokenKind::RBrace, "Expected '}' to end Button.")?;
                 Ok(UiComponent::Button {
                     label,
                     handler,
+                    props,
                     span: start_span.to(rbrace.span),
                 })
             }
@@ -601,6 +705,56 @@ impl<'a> Parser<'a> {
                     span: start_span.to(rparen.span),
                 })
             }
+            "ForEach" => {
+                self.expect(&TokenKind::LParen, "Expected '(' after 'ForEach'.")?;
+                let item = self.expect_identifier("loop item name")?;
+                self.expect(&TokenKind::Comma, "Expected ',' after ForEach item name.")?;
+                let index = self.expect_identifier("loop index name")?;
+                // `in` is a plain identifier here, not a keyword.
+                let in_tok = self
+                    .expect_identifier("Expected 'in' after ForEach index name.")?;
+                if in_tok.name != "in" {
+                    return Err(Diagnostic::error(
+                        "Syntax Error",
+                        self.file_name,
+                        in_tok.span,
+                        format!(
+                            "Expected 'in' after ForEach index name, found '{}'.",
+                            in_tok.name
+                        ),
+                        Some("Write ForEach(item, i in items).".into()),
+                    ));
+                }
+                let items = self.parse_expression(0)?;
+                self.expect(&TokenKind::RParen, "Expected ')' after ForEach items.")?;
+                self.skip_newlines();
+                self.expect(&TokenKind::LBrace, "Expected '{' after ForEach(...).")?;
+                let template = self.parse_ui_items()?;
+                let rbrace = self.expect(&TokenKind::RBrace, "Expected '}' to end ForEach.")?;
+                Ok(UiComponent::ForEach {
+                    items,
+                    item,
+                    index,
+                    template,
+                    span: start_span.to(rbrace.span),
+                })
+            }
+            "Tabs" => {
+                self.expect(&TokenKind::LParen, "Expected '(' after 'Tabs'.")?;
+                let bound = self.parse_expression(0)?;
+                self.expect(
+                    &TokenKind::Comma,
+                    "Expected ',' between Tabs state and labels.",
+                )?;
+                let labels = self.parse_expression(0)?;
+                let rparen =
+                    self.expect(&TokenKind::RParen, "Expected ')' after Tabs labels.")?;
+                Ok(UiComponent::Tabs {
+                    bound,
+                    labels,
+                    span: start_span.to(rparen.span),
+                })
+            }
             _ => Err(Diagnostic::error(
                 "Syntax Error",
                 self.file_name,
@@ -622,16 +776,6 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let body = self.parse_block()?;
                 let span = body.span;
-                self.skip_newlines();
-                if !self.check(&TokenKind::RBrace) {
-                    return Err(Diagnostic::error(
-                        "Syntax Error",
-                        self.file_name,
-                        self.current_span(),
-                        "A Button block may only contain one on_click handler.",
-                        None,
-                    ));
-                }
                 Ok(Some(UiEventHandler { body, span }))
             }
             _ => Err(Diagnostic::error(
@@ -1025,7 +1169,7 @@ fn is_ui_property_name(name: &str) -> bool {
             | "padding"
             | "margin"
             | "spacing"
-            | "background"
+            | "background" | "color" | "font_size" | "bold"
             | "align"
             | "visible"
             | "title"
@@ -1039,6 +1183,7 @@ fn is_ui_component_name(name: &str) -> bool {
         "Column"
             | "Row"
             | "Container"
+            | "Scroll"
             | "Text"
             | "Button"
             | "TextField"
@@ -1046,5 +1191,7 @@ fn is_ui_component_name(name: &str) -> bool {
             | "Spacer"
             | "Divider"
             | "Image"
+            | "ForEach"
+            | "Tabs"
     )
 }

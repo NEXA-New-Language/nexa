@@ -342,11 +342,26 @@ impl<'a> Inliner<'a> {
                     self.inline_ui_item(item);
                 }
             }
-            UiComponent::Text { value, .. } => self.inline_expr(value),
+            UiComponent::Text { value, props, .. } => {
+                self.inline_expr(value);
+                for prop in props.iter_mut() {
+                    for arg in prop.args.iter_mut() {
+                        self.inline_expr(arg);
+                    }
+                }
+            }
             UiComponent::Button {
-                label, handler, ..
+                label,
+                handler,
+                props,
+                ..
             } => {
                 self.inline_expr(label);
+                for prop in props.iter_mut() {
+                    for arg in prop.args.iter_mut() {
+                        self.inline_expr(arg);
+                    }
+                }
                 if let Some(h) = handler {
                     self.inline_block(&mut h.body);
                 }
@@ -360,6 +375,29 @@ impl<'a> Inliner<'a> {
             }
             UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
             UiComponent::Image { source, .. } => self.inline_expr(source),
+            UiComponent::ForEach {
+                items, template, ..
+            } => {
+                self.inline_expr(items);
+                for t in template.iter_mut() {
+                    self.inline_ui_item(t);
+                }
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                self.inline_expr(cond);
+                for item in then_items.iter_mut().chain(else_items.iter_mut()) {
+                    self.inline_ui_item(item);
+                }
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.inline_expr(bound);
+                self.inline_expr(labels);
+            }
         }
     }
 }

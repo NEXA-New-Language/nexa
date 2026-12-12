@@ -668,6 +668,28 @@ fn rejects_append_misuse() {
 const UI_COUNTER: &str = include_str!("../examples/ui_counter.nexa");
 const UI_FORM: &str = include_str!("../examples/ui_form.nexa");
 
+// A ForEach template with a Button: the button must register with
+// the _ctx runtime call so its handler acts on its own row (UI 1.6
+// slice 1, bug B), not the last-rendered element.
+const UI_FOREACH: &str = r#"
+app("List") {
+    state items = ["a", "b"]
+
+    Window {
+        title("List")
+        size(200, 200)
+
+        ForEach(item, i in items) {
+            Button(item) {
+                on_click {
+                    remove_at(items, i)
+                }
+            }
+        }
+    }
+}
+"#;
+
 #[test]
 fn ui_counter_asm_shape() {
     // A UI program no longer panics: the assembly hands the render
@@ -695,6 +717,31 @@ fn ui_counter_asm_shape() {
     assert!(
         out.contains("lea rcx, [rip + __nexa_ui_render]"),
         "expected the render pointer in rcx, got:\n{}",
+        out
+    );
+}
+
+#[test]
+fn ui_foreach_button_ctx_asm_shape() {
+    // A Button inside a ForEach template registers with the _ctx
+    // call (item/index slots in r8/r9), so the runtime can restore
+    // this row's item/index before the handler runs; the plain call
+    // must not appear, since this program has no button outside a
+    // template.
+    let out = asm(UI_FOREACH);
+    assert!(
+        out.contains("__nexa_ui_foreach_body_0:"),
+        "expected the ForEach template body, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("call nexa_ui_button_ctx"),
+        "expected nexa_ui_button_ctx in the ForEach assembly, got:\n{}",
+        out
+    );
+    assert!(
+        !out.contains("call nexa_ui_button\n"),
+        "expected no plain nexa_ui_button call, got:\n{}",
         out
     );
 }

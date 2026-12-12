@@ -196,7 +196,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" {
                     return (
                         None,
                         vec![self.error(
@@ -857,12 +857,17 @@ impl SemanticAnalyzer {
         for state in &app.states {
             let ty = self.analyze_expr(&state.value)?;
             match ty {
-                Type::Int | Type::Float | Type::String | Type::Bool | Type::Struct(_) => {}
+                Type::Int
+                | Type::Float
+                | Type::String
+                | Type::Bool
+                | Type::Struct(_)
+                | Type::Array(_) => {}
                 _ => {
                     return Err(self.error(
                         state.value.span(),
                         format!(
-                            "state '{}' must start as Int, Float, String, Bool or a struct, found {:?}.",
+                            "state '{}' must start as Int, Float, String, Bool, a struct or an array, found {:?}.",
                             state.name.name, ty
                         ),
                         None,
@@ -974,7 +979,7 @@ impl SemanticAnalyzer {
                     self.require_type(&ty, &Type::Int, arg.span())?;
                 }
             }
-            "width" | "height" | "padding" | "margin" | "spacing" => {
+            "width" | "height" | "padding" | "margin" | "spacing" | "font_size" => {
                 expect_args(1, prop, self)?;
                 let ty = self.analyze_expr(&prop.args[0])?;
                 if ty != Type::Int && ty != Type::Float {
@@ -988,7 +993,7 @@ impl SemanticAnalyzer {
                     ));
                 }
             }
-            "background" => {
+            "background" | "color" => {
                 expect_args(1, prop, self)?;
                 let ty = self.analyze_expr(&prop.args[0])?;
                 self.require_type(&ty, &Type::String, prop.args[0].span())?;
@@ -1001,7 +1006,7 @@ impl SemanticAnalyzer {
                         return Err(self.error(
                             prop.args[0].span(),
                             format!(
-                                "Background color '{}' is not a valid #RRGGBB color.",
+                                "Color '{}' is not a valid #RRGGBB color.",
                                 value
                             ),
                             Some("Use the form \"#RRGGBB\", for example \"#1E90FF\".".into()),
@@ -1014,7 +1019,7 @@ impl SemanticAnalyzer {
                 let ty = self.analyze_expr(&prop.args[0])?;
                 self.require_type(&ty, &Type::String, prop.args[0].span())?;
             }
-            "visible" => {
+            "visible" | "bold" => {
                 expect_args(1, prop, self)?;
                 let ty = self.analyze_expr(&prop.args[0])?;
                 self.require_type(&ty, &Type::Bool, prop.args[0].span())?;
@@ -1024,7 +1029,7 @@ impl SemanticAnalyzer {
                     prop.name.span,
                     format!("Unknown property '{}'.", other),
                     Some(
-                        "Valid properties: width, height, padding, margin, spacing, background, align, visible, title (Window only), size (Window only)."
+                        "Valid properties: width, height, padding, margin, spacing, background, color, font_size, bold, align, visible, title (Window only), size (Window only)."
                             .into(),
                     ),
                 ));
@@ -1036,20 +1041,36 @@ impl SemanticAnalyzer {
     fn analyze_ui_component(&mut self, comp: &UiComponent) -> Result<(), Diagnostic> {
         match comp {
             UiComponent::Layout { items, .. } => self.analyze_ui_items(items, false),
-            UiComponent::Text { value, .. } => {
+            UiComponent::Text { value, props, .. } => {
                 let ty = self.analyze_expr(value)?;
                 match ty {
-                    Type::Int | Type::Float | Type::String | Type::Bool => Ok(()),
-                    _ => Err(self.error(
-                        value.span(),
-                        format!("Text() expects Int, Float, String or Bool, found {:?}.", ty),
-                        None,
-                    )),
+                    Type::Int | Type::Float | Type::String | Type::Bool => {}
+                    _ => {
+                        return Err(self.error(
+                            value.span(),
+                            format!("Text() expects Int, Float, String or Bool, found {:?}.", ty),
+                            None,
+                        ));
+                    }
                 }
+                let mut seen = HashSet::new();
+                for prop in props {
+                    self.analyze_ui_property(prop, false, &mut seen)?;
+                }
+                Ok(())
             }
-            UiComponent::Button { label, handler, .. } => {
+            UiComponent::Button {
+                label,
+                handler,
+                props,
+                ..
+            } => {
                 let ty = self.analyze_expr(label)?;
                 self.require_type(&ty, &Type::String, label.span())?;
+                let mut seen = HashSet::new();
+                for prop in props {
+                    self.analyze_ui_property(prop, false, &mut seen)?;
+                }
                 if let Some(h) = handler {
                     self.analyze_ui_handler_body(&h.body, None)?;
                 }
@@ -1073,6 +1094,97 @@ impl SemanticAnalyzer {
             UiComponent::Image { source, .. } => {
                 let ty = self.analyze_expr(source)?;
                 self.require_type(&ty, &Type::String, source.span())?;
+                Ok(())
+            }
+            UiComponent::ForEach {
+                items,
+                item,
+                index,
+                template,
+                ..
+            } => {
+                let items_ty = self.analyze_expr(items)?;
+                let elem_ty = match items_ty {
+                    Type::Array(elem) => *elem,
+                    _ => {
+                        return Err(self.error(
+                            items.span(),
+                            format!("ForEach expects an array, found {:?}.", items_ty),
+                            Some(
+                                "Pass an array state, for example ForEach(todo, i in todos)."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                };
+                // The item and index live in the global state array (like
+                // state variables): the template is compiled as a separate
+                // function, so stack slots would not survive the call, and
+                // globals also let a nested template read an outer loop's
+                // item.
+                self.push_scope();
+                self.declare(item, elem_ty, true, item.span)?;
+                self.declare(index, Type::Int, true, index.span)?;
+                if let Some(var) = self.lookup_variable(&item.name) {
+                    self.state_slots.insert(var.slot);
+                }
+                if let Some(var) = self.lookup_variable(&index.name) {
+                    self.state_slots.insert(var.slot);
+                }
+                for t in template {
+                    if let UiItem::Property(prop) = t {
+                        return Err(self.error(
+                            prop.name.span,
+                            format!(
+                                "Property '{}' is not allowed directly in a ForEach template.",
+                                prop.name.name
+                            ),
+                            Some("Put properties on a component inside the template.".into()),
+                        ));
+                    }
+                }
+                let result = self.analyze_ui_items(template, false);
+                self.pop_scope();
+                result
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                let cond_ty = self.analyze_expr(cond)?;
+                self.require_type(&cond_ty, &Type::Bool, cond.span())?;
+                for branch in [then_items, else_items] {
+                    for item in branch {
+                        if let UiItem::Property(prop) = item {
+                            return Err(self.error(
+                                prop.name.span,
+                                format!(
+                                    "Property '{}' is not allowed directly in an if branch.",
+                                    prop.name.name
+                                ),
+                                Some("Put properties on a component inside the branch.".into()),
+                            ));
+                        }
+                    }
+                    self.analyze_ui_items(branch, false)?;
+                }
+                Ok(())
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.check_ui_bound(bound, &Type::String, "Tabs")?;
+                let labels_ty = self.analyze_expr(labels)?;
+                if labels_ty != Type::Array(Box::new(Type::String)) {
+                    return Err(self.error(
+                        labels.span(),
+                        format!(
+                            "Tabs expects an array of String labels, found {:?}.",
+                            labels_ty
+                        ),
+                        Some("Write Tabs(screen, [\"List\", \"Stats\"]).".into()),
+                    ));
+                }
                 Ok(())
             }
         }
@@ -1355,6 +1467,84 @@ impl SemanticAnalyzer {
                             ));
                         }
                     }
+                } else if callee.name == "remove_at" {
+                    // `remove_at` deletes one element of an array in
+                    // place (shifting the tail down), so a list can
+                    // shrink as well as grow. Like `append` it returns
+                    // Void and its first argument must be an array
+                    // variable. An out-of-range index traps at runtime.
+                    if args.len() != 2 {
+                        return Err(self.error(
+                            *span,
+                            "remove_at() requires exactly two arguments.",
+                            Some("Example: remove_at(scores, 0)".into()),
+                        ));
+                    }
+                    if !matches!(args[0], Expr::Variable { .. }) {
+                        return Err(self.error(
+                            args[0].span(),
+                            "remove_at() requires an array variable as its first argument.",
+                            Some("Remove from a named array, e.g. remove_at(scores, 0).".into()),
+                        ));
+                    }
+                    let array_type = self.analyze_expr(&args[0])?;
+                    if !matches!(array_type, Type::Array(_)) {
+                        return Err(self.error(
+                            args[0].span(),
+                            format!(
+                                "remove_at() requires an array as its first argument, found {:?}.",
+                                array_type
+                            ),
+                            None,
+                        ));
+                    }
+                    let index_type = self.analyze_expr(&args[1])?;
+                    self.require_type(&index_type, &Type::Int, args[1].span())?;
+                    Type::Void
+                } else if callee.name == "save_text" {
+                    // `save_text(path, text)` overwrites a file with a
+                    // string. Paths are used as given (relative to the
+                    // working directory); there is no sandbox.
+                    if args.len() != 2 {
+                        return Err(self.error(
+                            *span,
+                            "save_text() requires exactly two arguments.",
+                            Some("Example: save_text(\"todos.txt\", text)".into()),
+                        ));
+                    }
+                    let path_type = self.analyze_expr(&args[0])?;
+                    self.require_type(&path_type, &Type::String, args[0].span())?;
+                    let text_type = self.analyze_expr(&args[1])?;
+                    self.require_type(&text_type, &Type::String, args[1].span())?;
+                    Type::Void
+                } else if callee.name == "load_text" {
+                    // `load_text(path)` returns the file's contents, or
+                    // "" when the file does not exist (first launch).
+                    if args.len() != 1 {
+                        return Err(self.error(
+                            *span,
+                            "load_text() requires exactly one argument.",
+                            Some("Example: load_text(\"todos.txt\")".into()),
+                        ));
+                    }
+                    let path_type = self.analyze_expr(&args[0])?;
+                    self.require_type(&path_type, &Type::String, args[0].span())?;
+                    Type::String
+                } else if callee.name == "split" {
+                    // `split(text, sep)` returns the pieces as [String];
+                    // split("", sep) is [].
+                    if args.len() != 2 {
+                        return Err(self.error(
+                            *span,
+                            "split() requires exactly two arguments.",
+                            Some("Example: split(text, \"\\n\")".into()),
+                        ));
+                    }
+                    let text_type = self.analyze_expr(&args[0])?;
+                    self.require_type(&text_type, &Type::String, args[0].span())?;
+                    let sep_type = self.analyze_expr(&args[1])?;
+                    self.require_type(&sep_type, &Type::String, args[1].span())?;
+                    Type::Array(Box::new(Type::String))
                 } else {
                     let overloads = self.actions.get(&callee.name).cloned().ok_or_else(|| {
                         self.error(
@@ -2041,11 +2231,29 @@ impl<'a> InferCtx<'a> {
                     self.walk_ui_item(item);
                 }
             }
-            UiComponent::Text { value, .. } | UiComponent::Image { source: value, .. } => {
+            UiComponent::Text { value, props, .. } => {
+                self.walk_expr(value);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.walk_expr(arg);
+                    }
+                }
+            }
+            UiComponent::Image { source: value, .. } => {
                 self.walk_expr(value);
             }
-            UiComponent::Button { label, handler, .. } => {
+            UiComponent::Button {
+                label,
+                handler,
+                props,
+                ..
+            } => {
                 self.walk_expr(label);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.walk_expr(arg);
+                    }
+                }
                 if let Some(h) = handler {
                     for s in &h.body.statements {
                         self.walk_stmt(s);
@@ -2062,6 +2270,27 @@ impl<'a> InferCtx<'a> {
                 }
             }
             UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
+            UiComponent::ForEach { items, template, .. } => {
+                self.walk_expr(items);
+                for item in template {
+                    self.walk_ui_item(item);
+                }
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                self.walk_expr(cond);
+                for item in then_items.iter().chain(else_items.iter()) {
+                    self.walk_ui_item(item);
+                }
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.walk_expr(bound);
+                self.walk_expr(labels);
+            }
         }
     }
 
@@ -2181,7 +2410,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" {
                     return;
                 }
                 // Record the call site (once) for the unresolved check.
@@ -2574,7 +2803,12 @@ impl<'a> InferCtx<'a> {
                 Type::Array(elem) => Some(*elem),
                 _ => None,
             },
-            _ => None,
+            Expr::Call { callee, .. } => match callee.name.as_str() {
+                "len" => Some(Type::Int),
+                "load_text" => Some(Type::String),
+                "split" => Some(Type::Array(Box::new(Type::String))),
+                _ => None,
+            },
         }
     }
 }
@@ -2587,17 +2821,114 @@ fn infer_top_scope(
     structs: &HashMap<String, StructDef>,
 ) -> HashMap<String, Type> {
     let mut scope = HashMap::new();
+    // Simple action return types (`return todos` where the local is an
+    // array literal), so `state todos = load_todos()` seeds the scope
+    // and call sites passing `todos` pin array element types.
+    let action_returns = simple_action_returns(program, structs);
+    let value_type = |value: &Expr, scope: &HashMap<String, Type>| {
+        simple_expr_type(value, scope, structs).or_else(|| match value {
+            Expr::Call { callee, .. } => action_returns.get(&callee.name).cloned(),
+            _ => None,
+        })
+    };
     for stmt in &program.statements {
-        if let Stmt::Let { name, value, .. }
-        | Stmt::Var { name, value, .. }
-        | Stmt::Const { name, value, .. } = stmt
-        {
-            if let Some(t) = simple_expr_type(value, &scope, structs) {
-                scope.insert(name.name.clone(), t);
+        match stmt {
+            Stmt::Let { name, value, .. }
+            | Stmt::Var { name, value, .. }
+            | Stmt::Const { name, value, .. } => {
+                if let Some(t) = value_type(value, &scope) {
+                    scope.insert(name.name.clone(), t);
+                }
             }
+            Stmt::UiApp { app, .. } => {
+                for state in &app.states {
+                    if let Some(t) = value_type(&state.value, &scope) {
+                        scope.insert(state.name.name.clone(), t);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     scope
+}
+
+/// Return types of single-definition actions whose valued returns all
+/// have the same simple type (locals seeded from simple initializers).
+/// Used only to seed inference scope; the real return inference runs
+/// later and remains authoritative.
+fn simple_action_returns(
+    program: &Program,
+    structs: &HashMap<String, StructDef>,
+) -> HashMap<String, Type> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for stmt in &program.statements {
+        if let Stmt::Action { name, .. } = stmt {
+            *counts.entry(name.name.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut returns = HashMap::new();
+    for stmt in &program.statements {
+        let Stmt::Action { name, body, .. } = stmt else {
+            continue;
+        };
+        if counts.get(&name.name).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let mut scope = HashMap::new();
+        let mut found: Option<Type> = None;
+        let mut ok = true;
+        fn scan(
+            stmts: &[Stmt],
+            scope: &mut HashMap<String, Type>,
+            structs: &HashMap<String, StructDef>,
+            found: &mut Option<Type>,
+            ok: &mut bool,
+        ) {
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Let { name, value, .. }
+                    | Stmt::Var { name, value, .. }
+                    | Stmt::Const { name, value, .. } => {
+                        if let Some(t) = simple_expr_type(value, scope, structs) {
+                            scope.insert(name.name.clone(), t);
+                        }
+                    }
+                    Stmt::Return { value: Some(expr), .. } => {
+                        match simple_expr_type(expr, scope, structs) {
+                            Some(t) => match found {
+                                None => *found = Some(t),
+                                Some(prev) if *prev == t => {}
+                                Some(_) => *ok = false,
+                            },
+                            None => *ok = false,
+                        }
+                    }
+                    Stmt::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        scan(&then_branch.statements, scope, structs, found, ok);
+                        if let Some(else_branch) = else_branch {
+                            scan(&else_branch.statements, scope, structs, found, ok);
+                        }
+                    }
+                    Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                        scan(&body.statements, scope, structs, found, ok);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scan(&body.statements, &mut scope, structs, &mut found, &mut ok);
+        if ok {
+            if let Some(t) = found {
+                returns.insert(name.name.clone(), t);
+            }
+        }
+    }
+    returns
 }
 
 /// The type of a simple expression, if it can be known without inference:
@@ -2667,7 +2998,12 @@ fn simple_expr_type(
             Type::Array(elem) => Some(*elem),
             _ => None,
         },
-        Expr::Call { .. } => None,
+        Expr::Call { callee, .. } => match callee.name.as_str() {
+            "len" => Some(Type::Int),
+            "load_text" => Some(Type::String),
+            "split" => Some(Type::Array(Box::new(Type::String))),
+            _ => None,
+        },
     }
 }
 
@@ -2862,8 +3198,17 @@ fn infer_expr_type(
             }
         }
         Expr::Call { callee, span, .. } => {
-            if callee.name == "print" || callee.name == "assert" || callee.name == "append" {
+            if callee.name == "print" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" {
                 return Some(Type::Void);
+            }
+            if callee.name == "len" {
+                return Some(Type::Int);
+            }
+            if callee.name == "load_text" {
+                return Some(Type::String);
+            }
+            if callee.name == "split" {
+                return Some(Type::Array(Box::new(Type::String)));
             }
             let target = resolved.get(span)?;
             ret.get(&(callee.name.clone(), *target))

@@ -404,3 +404,148 @@ print(a[0])
         "array value is the data pointer past the header"
     );
 }
+
+#[test]
+fn remove_at_deletes_middle_and_shifts() {
+    let out = run_native(
+        "remove_at_middle",
+        r#"
+var a = [10, 20, 30, 40]
+remove_at(a, 1)
+print(len(a))
+print(a[0])
+print(a[1])
+print(a[2])
+"#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "3\n10\n30\n40\n");
+}
+
+#[test]
+fn remove_at_first_and_last() {
+    let out = run_native(
+        "remove_at_ends",
+        r#"
+var a = [10, 20, 30]
+remove_at(a, 0)
+print(a[0])
+print(a[1])
+remove_at(a, 1)
+print(len(a))
+print(a[0])
+"#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "20\n30\n1\n20\n");
+}
+
+#[test]
+fn remove_at_string_and_struct_elements() {
+    let out = run_native(
+        "remove_at_owned",
+        r#"
+struct Todo { title: String, done: Bool }
+var names = ["alpha", "beta", "gamma"]
+remove_at(names, 1)
+print(len(names))
+print(names[0])
+print(names[1])
+var todos = [Todo { title: "one", done: false }, Todo { title: "two", done: true }, Todo { title: "three", done: false }]
+remove_at(todos, 0)
+print(len(todos))
+print(todos[0].title)
+print(todos[1].done)
+"#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "2\nalpha\ngamma\n2\ntwo\nfalse\n");
+}
+
+#[test]
+fn remove_at_out_of_range_traps() {
+    let out = run_native(
+        "remove_at_oob",
+        r#"
+var a = [1, 2, 3]
+remove_at(a, 3)
+print(a[0])
+"#,
+    );
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index out of bounds"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn remove_at_negative_index_traps() {
+    let out = run_native(
+        "remove_at_negative",
+        r#"
+var a = [1, 2, 3]
+remove_at(a, 0 - 1)
+print(a[0])
+"#,
+    );
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("index out of bounds"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn rejects_remove_at_misuse() {
+    rejects(
+        r#"
+var a = [1, 2, 3]
+remove_at(a)
+"#,
+    );
+    rejects(
+        r#"
+var a = [1, 2, 3]
+remove_at(a, 0, 1)
+"#,
+    );
+    rejects(
+        r#"
+var a = [1, 2, 3]
+remove_at([1, 2, 3], 0)
+"#,
+    );
+    rejects(
+        r#"
+var n = 5
+remove_at(n, 0)
+"#,
+    );
+    rejects(
+        r#"
+var a = [1, 2, 3]
+remove_at(a, "zero")
+"#,
+    );
+    rejects(
+        r#"
+var a = [1, 2, 3]
+remove_at(a, 0.5)
+"#,
+    );
+    rejects(
+        r#"
+var a = [1, 2, 3]
+let x = remove_at(a, 0)
+"#,
+    );
+    // NOTE: `let a = [...]; remove_at(a, 0)` is ACCEPTED, matching the
+    // pre-existing `append` behavior: `let` prevents rebinding the
+    // variable, not mutating the array's contents in place. Tightening
+    // that is a language-wide change, out of scope for UI 1.6.
+}

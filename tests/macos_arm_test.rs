@@ -1232,6 +1232,51 @@ fn ui_form_asm_shape() {
     assert_no_unprefixed_ui_calls(&out);
 }
 
+const UI_FOREACH_BUTTON_CTX: &str = r#"
+app("List") {
+    state items = [1, 2, 3]
+
+    Window {
+        title("List")
+        size(300, 200)
+
+        Column {
+            ForEach(x, i in items) {
+                Button("Show") {
+                    on_click {
+                        print(x)
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+
+#[test]
+fn ui_foreach_button_ctx_asm_shape() {
+    // A Button inside a ForEach template must call nexa_ui_button_ctx
+    // (not the plain nexa_ui_button) so the runtime snapshots this
+    // row's item/index slots and restores them before the handler runs.
+    let out = asm(UI_FOREACH_BUTTON_CTX);
+    assert!(
+        out.contains("___nexa_ui_foreach_body_0:"),
+        "expected ___nexa_ui_foreach_body_0, got:\n{}",
+        out
+    );
+    assert!(
+        out.contains("bl _nexa_ui_button_ctx"),
+        "expected bl _nexa_ui_button_ctx, got:\n{}",
+        out
+    );
+    assert!(
+        !out.contains("bl _nexa_ui_button\n"),
+        "must not call the plain nexa_ui_button inside a ForEach template, got:\n{}",
+        out
+    );
+    assert_no_unprefixed_ui_calls(&out);
+}
+
 #[test]
 fn ui_counter_links() {
     let Some(bin) = compile_macos_arm("ui_counter", UI_COUNTER) else {

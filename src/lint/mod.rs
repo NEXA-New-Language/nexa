@@ -263,7 +263,7 @@ impl Linter {
                 self.walk_expr(right);
             }
             Expr::Call { callee, args, .. } => {
-                if callee.name != "print" && callee.name != "assert" && callee.name != "len" {
+                if callee.name != "print" && callee.name != "assert" && callee.name != "len" && callee.name != "append" && callee.name != "remove_at" && callee.name != "save_text" && callee.name != "load_text" && callee.name != "split" {
                     if let Some(action) = self.actions.get_mut(&callee.name) {
                         action.used = true;
                     }
@@ -335,11 +335,26 @@ impl Linter {
                     self.walk_ui_item(item);
                 }
             }
-            UiComponent::Text { value, .. } => self.walk_expr(value),
+            UiComponent::Text { value, props, .. } => {
+                self.walk_expr(value);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.walk_expr(arg);
+                    }
+                }
+            }
             UiComponent::Button {
-                label, handler, ..
+                label,
+                handler,
+                props,
+                ..
             } => {
                 self.walk_expr(label);
+                for prop in props {
+                    for arg in &prop.args {
+                        self.walk_expr(arg);
+                    }
+                }
                 if let Some(handler) = handler {
                     self.walk_block(&handler.body);
                 }
@@ -358,6 +373,37 @@ impl Linter {
             }
             UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
             UiComponent::Image { source, .. } => self.walk_expr(source),
+            UiComponent::ForEach {
+                items,
+                item,
+                index,
+                template,
+                ..
+            } => {
+                self.walk_expr(items);
+                self.push_scope();
+                self.declare(item, DeclKind::Param);
+                self.declare(index, DeclKind::Param);
+                for t in template {
+                    self.walk_ui_item(t);
+                }
+                self.pop_scope();
+            }
+            UiComponent::If {
+                cond,
+                then_items,
+                else_items,
+                ..
+            } => {
+                self.walk_expr(cond);
+                for item in then_items.iter().chain(else_items.iter()) {
+                    self.walk_ui_item(item);
+                }
+            }
+            UiComponent::Tabs { bound, labels, .. } => {
+                self.walk_expr(bound);
+                self.walk_expr(labels);
+            }
         }
     }
 }
