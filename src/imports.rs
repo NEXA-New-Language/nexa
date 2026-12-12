@@ -150,8 +150,8 @@ impl<'a> Loader<'a> {
                             name
                         ),
                         Some(format!(
-                            "Add it with: nexa add {} --path <directory>",
-                            name
+                            "Add it with: nexa add {} (index), nexa add --git <url>, or nexa add {} --path <directory>",
+                            name, name
                         )),
                     ));
                 }

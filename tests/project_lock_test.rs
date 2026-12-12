@@ -34,6 +34,10 @@ fn build_verifies_and_updates_lockfile_for_path_dependencies() {
         nexa::project::manifest::DependencyConfig::Detailed {
             version: Some("1.0.0".to_string()),
             path: Some("../lib".to_string()),
+            git: None,
+            rev: None,
+            tag: None,
+            branch: None,
         },
     );
     manifest.save(&path).unwrap();
@@ -101,6 +105,10 @@ fn transitive_path_dependencies_are_resolved() {
         nexa::project::manifest::DependencyConfig::Detailed {
             version: None,
             path: Some("../b".to_string()),
+            git: None,
+            rev: None,
+            tag: None,
+            branch: None,
         },
     );
     ma.save(&pa).unwrap();
@@ -111,6 +119,10 @@ fn transitive_path_dependencies_are_resolved() {
         nexa::project::manifest::DependencyConfig::Detailed {
             version: None,
             path: Some("../a".to_string()),
+            git: None,
+            rev: None,
+            tag: None,
+            branch: None,
         },
     );
     mapp.save(&papp).unwrap();
