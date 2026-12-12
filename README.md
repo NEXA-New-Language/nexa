@@ -76,6 +76,9 @@ nexa build
 nexa build --release
 nexa run
 nexa test
+nexa add math
+nexa search math
+nexa add --git https://github.com/user/lib --tag v0.1.0
 nexa add helper --path ../helper
 nexa remove helper
 nexa update
@@ -358,8 +361,9 @@ Split a program across files and reuse libraries:
 - `import "utils.nexa"` loads a file relative to the importing file.
   `import "lib/helpers.nexa"` works for subdirectories.
 - `import mylib` loads a package declared in nexa.toml `[dependencies]`
-  (added with `nexa add mylib --path ../mylib`); it resolves to that
-  package's entry file, so the dependency system is now usable from code.
+  (added with `nexa add mylib`, `nexa add --git <url>`, or
+  `nexa add mylib --path ../mylib`); it resolves to that package's
+  entry file.
 
 The imported file's statements run at the import point, in program order,
 before the importing file's later statements, and its actions and
@@ -503,10 +507,15 @@ UI counter example.
 
 ## Project system notes
 
-`nexa.toml` and `nexa.lock` are preserved. Local path dependencies are resolved
-transitively, cycle-checked, version-checked when a version is supplied, and
-verified against `nexa.lock` during builds. Remote registry dependencies are not
-available in the current implementation and produce an explicit error.
+`nexa.toml` and `nexa.lock` are preserved. Dependencies come from the
+curated index (`nexa add math`, `nexa search`), a git URL
+(`nexa add --git <url> --tag v0.1.0`), or a local path. Git checkouts are
+cached under `~/.cache/nexa/git/`; `nexa.lock` pins the full commit SHA
+(`git+<url>#<SHA>`), so cached commits rebuild offline and only
+`nexa update` fetches. Dependencies resolve transitively and are
+cycle-checked and verified against `nexa.lock` during builds. There is no
+build-time code execution, but dependency code runs with the program's full
+runtime permissions — only add packages you trust.
 `import mylib` resolves a package dependency to its entry file and merges its
 source into the program (see Modules (import)).
 

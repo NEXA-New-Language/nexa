@@ -71,10 +71,18 @@ impl Default for BuildConfig {
 pub enum DependencyConfig {
     Simple(String),
     Detailed {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
     },
 }
 
@@ -158,6 +166,10 @@ impl Manifest {
             ));
         }
 
+        for (name, dep) in self.dependencies.iter().chain(self.dev_dependencies.iter()) {
+            validate_dependency(name, dep, &filename)?;
+        }
+
         validate_relative_path("build.entry", &self.build.entry, &filename)?;
         validate_relative_path("build.output", &self.build.output, &filename)?;
         if self.build.output == "." || self.build.output.is_empty() {
@@ -201,6 +213,73 @@ fn validate_relative_path(field: &str, value: &str, filename: &str) -> Result<()
                 "Error: {} must stay inside the project directory in {} (found '{}').",
                 field, filename, value
             ));
+        }
+    }
+    Ok(())
+}
+
+
+fn validate_dependency(name: &str, dep: &DependencyConfig, filename: &str) -> Result<(), String> {
+    match dep {
+        DependencyConfig::Simple(version) => {
+            if version.trim().is_empty() {
+                return Err(format!(
+                    "Error: Dependency '{}' in {} has an empty version.",
+                    name, filename
+                ));
+            }
+        }
+        DependencyConfig::Detailed {
+            path,
+            git,
+            rev,
+            tag,
+            branch,
+            ..
+        } => {
+            match (path, git) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "Error: Dependency '{}' in {} specifies both 'path' and 'git'; choose one.",
+                        name, filename
+                    ));
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "Error: Dependency '{}' in {} must specify 'path' or 'git'.",
+                        name, filename
+                    ));
+                }
+                _ => {}
+            }
+            if git.is_none() && (rev.is_some() || tag.is_some() || branch.is_some()) {
+                return Err(format!(
+                    "Error: Dependency '{}' in {} uses rev/tag/branch without 'git'.",
+                    name, filename
+                ));
+            }
+            if let Some(url) = git {
+                if url.trim().is_empty() || url.starts_with('-') {
+                    return Err(format!(
+                        "Error: Dependency '{}' in {} has an invalid git URL.",
+                        name, filename
+                    ));
+                }
+            }
+            for (field, value) in [("rev", rev), ("tag", tag), ("branch", branch)] {
+                if let Some(value) = value {
+                    if value.trim().is_empty()
+                        || value.starts_with('-')
+                        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+                        || value.contains("..")
+                    {
+                        return Err(format!(
+                            "Error: Dependency '{}' in {} has an invalid {} '{}'.",
+                            name, filename, field, value
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())

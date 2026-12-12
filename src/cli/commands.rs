@@ -1,5 +1,8 @@
 use crate::project::builder::{BuildMode, NativeBuilder};
 use crate::project::dependency::DependencyManager;
+use crate::project::git::{checkout_git, GitSelector};
+use crate::project::index::{find_package, load_index, search as index_search, IndexOptions};
+use crate::project::manifest::DependencyConfig;
 use crate::project::lockfile::Lockfile;
 use crate::project::manifest::Manifest;
 use crate::project::template::ProjectTemplate;
@@ -328,15 +331,189 @@ impl CliHandler {
         Ok(())
     }
 
-    pub fn handle_add(name: &str, path_opt: Option<&str>) -> Result<(), String> {
+    /// `nexa add` has three forms:
+    ///   nexa add <name>[@<version>]      from the package index
+    ///   nexa add --git <url> [--tag|--branch|--rev <ref>]
+    ///   nexa add <name> --path <dir>     local path dependency
+    /// The dependency is fetched and validated before nexa.toml is
+    /// touched, so a bad name/URL never leaves a broken manifest.
+    pub fn handle_add(
+        name: Option<&str>,
+        path_opt: Option<&str>,
+        git_opt: Option<&str>,
+        selector: Option<(&str, &str)>,
+        version_opt: Option<&str>,
+    ) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let (mut manifest, manifest_path) = Manifest::load_from_dir(&project_dir)?;
+        let options = IndexOptions::default();
 
-        DependencyManager::add_dependency(&mut manifest, name, path_opt);
+        let (dep_name, dep) = if let Some(path) = path_opt {
+            let name = name.ok_or(
+                "Error: Package name required with --path. Example: nexa add helper --path ../helper",
+            )?;
+            let dep_dir = project_dir.join(path);
+            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir)
+                .map_err(|e| format!("Error adding dependency '{}':\n{}", name, e))?;
+            if dep_manifest.project.name != name {
+                return Err(format!(
+                    "Error: '{}' is a project named '{}', not '{}'.",
+                    path, dep_manifest.project.name, name
+                ));
+            }
+            (
+                name.to_string(),
+                DependencyConfig::Detailed {
+                    version: None,
+                    path: Some(path.to_string()),
+                    git: None,
+                    rev: None,
+                    tag: None,
+                    branch: None,
+                },
+            )
+        } else if let Some(url) = git_opt {
+            let (kind, value) = selector.unwrap_or(("head", ""));
+            let git_selector = match kind {
+                "tag" => GitSelector::Tag(value.to_string()),
+                "branch" => GitSelector::Branch(value.to_string()),
+                "rev" => GitSelector::Rev(value.to_string()),
+                _ => GitSelector::Head,
+            };
+            let checkout = checkout_git(
+                &options.cache_dir,
+                url,
+                &git_selector,
+                None,
+                true,
+                options.offline,
+            )?;
+            let (dep_manifest, _) = Manifest::load_from_dir(&checkout.path).map_err(|e| {
+                format!(
+                    "Error: '{}' does not look like a NEXA package:\n{}",
+                    url, e
+                )
+            })?;
+            if let Some(expected) = name {
+                if expected != dep_manifest.project.name {
+                    return Err(format!(
+                        "Error: '{}' is a project named '{}', not '{}'.",
+                        url, dep_manifest.project.name, expected
+                    ));
+                }
+            }
+            let (rev, tag, branch) = match kind {
+                "tag" => (None, Some(value.to_string()), None),
+                "branch" => (None, None, Some(value.to_string())),
+                "rev" => (Some(value.to_string()), None, None),
+                _ => (None, None, None),
+            };
+            (
+                dep_manifest.project.name.clone(),
+                DependencyConfig::Detailed {
+                    version: None,
+                    path: None,
+                    git: Some(url.to_string()),
+                    rev,
+                    tag,
+                    branch,
+                },
+            )
+        } else {
+            let raw = name.ok_or(
+                "Error: Package name required. Examples: nexa add math | nexa add --git <url> | nexa add helper --path ../helper",
+            )?;
+            let (pkg_name, at_version) = match raw.split_once('@') {
+                Some((n, v)) => (n, Some(v)),
+                None => (raw, None),
+            };
+            if at_version.is_some() && version_opt.is_some() {
+                return Err(
+                    "Error: Specify the version once, either as name@version or --version."
+                        .to_string(),
+                );
+            }
+            let entries = load_index(&options)?;
+            let entry = find_package(&entries, pkg_name).ok_or_else(|| {
+                format!(
+                    "Error: Package '{}' was not found in the package index.\nHint: Run 'nexa search {}' to look for similar names, or add it by git URL: nexa add --git <url>",
+                    pkg_name, pkg_name
+                )
+            })?;
+            let want = at_version.or(version_opt);
+            let version = match want {
+                Some(v) => entry.version(v).ok_or_else(|| {
+                    let available: Vec<&str> =
+                        entry.versions.iter().map(|x| x.version.as_str()).collect();
+                    format!(
+                        "Error: Package '{}' has no version '{}' in the index (available: {}).",
+                        pkg_name,
+                        v,
+                        available.join(", ")
+                    )
+                })?,
+                None => entry.latest().ok_or_else(|| {
+                    format!("Error: Package '{}' has no versions in the index.", pkg_name)
+                })?,
+            };
+            let dep = entry.dependency_for(version);
+            // Fetch + validate before writing the manifest.
+            let checkout = checkout_git(
+                &options.cache_dir,
+                &entry.git,
+                &GitSelector::Rev(version.rev.clone()),
+                Some(&version.rev),
+                false,
+                options.offline,
+            )?;
+            let (dep_manifest, _) = Manifest::load_from_dir(&checkout.path).map_err(|e| {
+                format!(
+                    "Error: Index package '{}' does not look like a NEXA package:\n{}",
+                    pkg_name, e
+                )
+            })?;
+            if dep_manifest.project.name != pkg_name
+                || dep_manifest.project.version != version.version
+            {
+                return Err(format!(
+                    "Error: Index entry '{}' {} resolves to project '{}' {}. Refusing to add a mismatched package.",
+                    pkg_name,
+                    version.version,
+                    dep_manifest.project.name,
+                    dep_manifest.project.version
+                ));
+            }
+            (pkg_name.to_string(), dep)
+        };
+
+        manifest.dependencies.insert(dep_name.clone(), dep);
         manifest.save(&manifest_path)?;
+        println!("      Adding `{}` to dependencies in nexa.toml", dep_name);
+        Self::handle_update_inner(false)?;
+        Ok(())
+    }
 
-        println!("      Adding `{}` to dependencies in nexa.toml", name);
-        Self::handle_update()?;
+    /// `nexa search [query]` — list index packages whose name or
+    /// description contains the query (all of them with no query).
+    pub fn handle_search(query: &str) -> Result<(), String> {
+        let options = IndexOptions::default();
+        let entries = load_index(&options)?;
+        let hits = index_search(&entries, query);
+        if hits.is_empty() {
+            println!("No packages found for '{}'.", query);
+            return Ok(());
+        }
+        for entry in hits {
+            let version = entry
+                .latest()
+                .map(|v| v.version.as_str())
+                .unwrap_or("-");
+            if entry.description.is_empty() {
+                println!("{} {}", entry.name, version);
+            } else {
+                println!("{} {} — {}", entry.name, version, entry.description);
+            }
+        }
         Ok(())
     }
 
@@ -347,19 +524,30 @@ impl CliHandler {
         if DependencyManager::remove_dependency(&mut manifest, name) {
             manifest.save(&manifest_path)?;
             println!("    Removing `{}` from dependencies in nexa.toml", name);
-            Self::handle_update()?;
+            Self::handle_update_inner(false)?;
         } else {
             println!("   Dependency `{}` was not found in nexa.toml", name);
         }
         Ok(())
     }
 
+    /// `nexa update` fetches: branch dependencies and the index move
+    /// to their latest state, then nexa.lock is rewritten with the
+    /// new pinned commits.
     pub fn handle_update() -> Result<(), String> {
+        Self::handle_update_inner(true)
+    }
+
+    fn handle_update_inner(refresh: bool) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let (manifest, _) = Manifest::load_from_dir(&project_dir)?;
         let lock_path = project_dir.join("nexa.lock");
 
-        let resolved = DependencyManager::resolve_all(&manifest, &project_dir)?;
+        let resolved = if refresh {
+            DependencyManager::resolve_all_for_update(&manifest, &project_dir)?
+        } else {
+            DependencyManager::resolve_all(&manifest, &project_dir)?
+        };
         let mut lockfile = Lockfile::new();
         lockfile
             .packages

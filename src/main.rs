@@ -19,7 +19,10 @@ fn print_usage() {
     println!("  check            Analyze syntax and semantics without building binary");
     println!("  lint             Report advisory warnings (unused code, shadowing)");
     println!("  test             Execute all tests in tests/");
-    println!("  add <package>    Add a dependency to nexa.toml");
+    println!("  add <package>[@<version>]  Add a package from the index");
+    println!("  add --git <url> [--tag|--branch|--rev <ref>]  Add a git dependency");
+    println!("  add <package> --path <dir>  Add a local path dependency");
+    println!("  search [query]   Search the package index");
     println!("  remove <package> Remove a dependency from nexa.toml");
     println!("  update           Update dependencies and sync nexa.lock");
     println!("  clean            Remove build artifacts");
@@ -153,20 +156,56 @@ fn main() {
         "lint" => CliHandler::handle_lint(),
         "test" => CliHandler::handle_test(),
         "add" => {
-            if args.len() < 3 {
-                eprintln!(
-                    "Error: Package name required. Example: nexa add helper --path ../helper"
-                );
+            // Options may appear in any order; at most one positional
+            // (the package name, optional with --git).
+            let mut name: Option<&str> = None;
+            let mut path_opt: Option<&str> = None;
+            let mut git_opt: Option<&str> = None;
+            let mut selector: Option<(&str, &str)> = None;
+            let mut version_opt: Option<&str> = None;
+            let mut i = 2;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                let flag_value = |i: &mut usize| -> &str {
+                    if *i + 1 >= args.len() {
+                        eprintln!("Error: {} requires a value.", arg);
+                        process::exit(1);
+                    }
+                    *i += 1;
+                    args[*i].as_str()
+                };
+                match arg {
+                    "--path" => path_opt = Some(flag_value(&mut i)),
+                    "--git" => git_opt = Some(flag_value(&mut i)),
+                    "--tag" => selector = Some(("tag", flag_value(&mut i))),
+                    "--branch" => selector = Some(("branch", flag_value(&mut i))),
+                    "--rev" => selector = Some(("rev", flag_value(&mut i))),
+                    "--version" => version_opt = Some(flag_value(&mut i)),
+                    _ if arg.starts_with("--") => {
+                        eprintln!("Error: Unknown option '{}' for 'nexa add'.", arg);
+                        process::exit(1);
+                    }
+                    _ => {
+                        if name.is_some() {
+                            eprintln!("Error: Unexpected extra argument '{}'.", arg);
+                            process::exit(1);
+                        }
+                        name = Some(arg);
+                    }
+                }
+                i += 1;
+            }
+            if path_opt.is_some() && git_opt.is_some() {
+                eprintln!("Error: Specify either --path or --git, not both.");
                 process::exit(1);
             }
-            let name = &args[2];
-            let path_opt = if args.len() >= 5 && args[3] == "--path" {
-                Some(args[4].as_str())
-            } else {
-                None
-            };
-            CliHandler::handle_add(name, path_opt)
+            if selector.is_some() && git_opt.is_none() {
+                eprintln!("Error: --tag/--branch/--rev only apply with --git.");
+                process::exit(1);
+            }
+            CliHandler::handle_add(name, path_opt, git_opt, selector, version_opt)
         }
+        "search" => CliHandler::handle_search(&args[2..].join(" ")),
         "remove" => {
             if args.len() < 3 {
                 eprintln!("Error: Package name required. Example: nexa remove helper");
