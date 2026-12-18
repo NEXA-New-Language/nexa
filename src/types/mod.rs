@@ -1,4 +1,6 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+use std::fmt;
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum Type {
     Int,
     Float,
@@ -17,5 +19,39 @@ pub enum Type {
     /// element-aware `__nexa_release_array_<Elem>` helper frees it (and
     /// its heap elements) at 0.
     Array(Box<Type>),
-    Function { params: Vec<Type>, ret: Box<Type> },
+    Function {
+        params: Vec<Type>,
+        ret: Box<Type>,
+    },
+    /// An inference variable, created for the element type of an empty
+    /// array literal (`[]` is `Array(Unknown(id))`). Semantic analysis
+    /// binds it by unification — the first `append`, an assignment, or
+    /// another use that pins the element type — and rewrites every
+    /// recorded type before returning, so an `Unknown` never reaches
+    /// code generation: one that is still unbound at the end of
+    /// analysis is an error at the literal. The id distinguishes
+    /// separate empty literals whose element types are inferred
+    /// independently.
+    Unknown(u32),
+}
+
+// Hand-written so diagnostics keep the derived format for real types
+// (`Int`, `Array(Int)`, `Struct("Point")`) while an inference variable
+// reads as `unknown` instead of leaking its internal id.
+impl fmt::Debug for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Int => write!(f, "Int"),
+            Type::Float => write!(f, "Float"),
+            Type::String => write!(f, "String"),
+            Type::Bool => write!(f, "Bool"),
+            Type::Void => write!(f, "Void"),
+            Type::Struct(name) => write!(f, "Struct({:?})", name),
+            Type::Array(elem) => write!(f, "Array({:?})", elem),
+            Type::Function { params, ret } => {
+                write!(f, "Function {{ params: {:?}, ret: {:?} }}", params, ret)
+            }
+            Type::Unknown(_) => write!(f, "unknown"),
+        }
+    }
 }

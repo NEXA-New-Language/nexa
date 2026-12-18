@@ -128,3 +128,1130 @@ char **__nexa_split(const char *text, const char *sep) {
     items[i] = nexa_make_string(start, strlen(start));
     return items;
 }
+
+/* ------------------------------------------------------------------ */
+/* datetime builtins: now / today / format_datetime                    */
+/*                                                                     */
+/* now() is Unix seconds (UTC epoch). today() and format_datetime(ts)  */
+/* render in the machine's LOCAL timezone: "YYYY-MM-DD" and            */
+/* "YYYY-MM-DD HH:MM:SS". An out-of-range timestamp renders as "".     */
+/* ------------------------------------------------------------------ */
+
+#include <time.h>
+
+int64_t __nexa_now(void) {
+    return (int64_t)time(NULL);
+}
+
+static int nexa_local_time(int64_t ts, struct tm *out) {
+    time_t t = (time_t)ts;
+#ifdef _WIN32
+    return localtime_s(out, &t) == 0;
+#else
+    return localtime_r(&t, out) != NULL;
+#endif
+}
+
+char *__nexa_today(void) {
+    struct tm tmv;
+    char buf[16];
+    if (!nexa_local_time(__nexa_now(), &tmv)) {
+        return nexa_make_string("", 0);
+    }
+    int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return nexa_make_string(buf, n > 0 ? (size_t)n : 0);
+}
+
+char *__nexa_format_datetime(int64_t ts) {
+    struct tm tmv;
+    char buf[32];
+    if (!nexa_local_time(ts, &tmv)) {
+        return nexa_make_string("", 0);
+    }
+    int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return nexa_make_string(buf, n > 0 ? (size_t)n : 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* JSON builtins (no map type yet, so extraction from a string):       */
+/*   json_escape(s)            -> escaped string contents (no quotes)  */
+/*   json_has(json, key)       -> Bool                                 */
+/*   json_get_string(json, key)-> String, "" when missing/wrong type   */
+/*   json_get_int(json, key)   -> Int, 0 when missing/wrong type       */
+/*   json_get_float(json, key) -> Float bits in int64 (codegen moves   */
+/*                                them to the float return register),  */
+/*                                0.0 when missing/wrong type          */
+/*   json_get_bool(json, key)  -> Bool, false when missing/wrong type  */
+/*                                                                     */
+/* Only the TOP-LEVEL object's keys are searched; nested objects and   */
+/* arrays are skipped correctly (strings included) but not searched.  */
+/* Duplicate keys: the first wins. Malformed JSON behaves like a       */
+/* missing key. This mirrors load_text returning "" for a missing      */
+/* file: absence is a value, not a crash. Use json_has to tell a       */
+/* missing key apart from an empty/zero/false value.                   */
+/* ------------------------------------------------------------------ */
+
+char *__nexa_json_escape(const char *s) {
+    size_t cap = strlen(s) * 2 + 16;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char tmp[8];
+        const char *piece = tmp;
+        size_t plen;
+        switch (*p) {
+            case '"': piece = "\\\""; plen = 2; break;
+            case '\\': piece = "\\\\"; plen = 2; break;
+            case '\n': piece = "\\n"; plen = 2; break;
+            case '\r': piece = "\\r"; plen = 2; break;
+            case '\t': piece = "\\t"; plen = 2; break;
+            case '\b': piece = "\\b"; plen = 2; break;
+            case '\f': piece = "\\f"; plen = 2; break;
+            default:
+                if (*p < 0x20) {
+                    plen = (size_t)snprintf(tmp, sizeof(tmp), "\\u%04x", *p);
+                } else {
+                    tmp[0] = (char)*p;
+                    plen = 1;
+                }
+                break;
+        }
+        if (len + plen > cap) {
+            cap = (len + plen) * 2;
+            buf = realloc(buf, cap);
+            if (!buf) {
+                fprintf(stderr, "out of memory\n");
+                exit(1);
+            }
+        }
+        memcpy(buf + len, piece, plen);
+        len += plen;
+    }
+    char *result = nexa_make_string(buf, len);
+    free(buf);
+    return result;
+}
+
+static const char *json_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return p;
+}
+
+static int json_hex4(const char *p, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v;
+    return 1;
+}
+
+/* Append one Unicode code point as UTF-8. Returns bytes written. */
+static size_t json_put_utf8(char *buf, unsigned cp) {
+    if (cp < 0x80) {
+        buf[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        buf[0] = (char)(0xC0 | (cp >> 6));
+        buf[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        buf[0] = (char)(0xE0 | (cp >> 12));
+        buf[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    buf[0] = (char)(0xF0 | (cp >> 18));
+    buf[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Parse a JSON string at `p` (must point at the opening quote).
+ * On success returns a malloc'd decoded string and sets *end past the
+ * closing quote. On malformed input returns NULL. */
+static char *json_parse_string(const char *p, const char **end) {
+    if (*p != '"') return NULL;
+    p++;
+    size_t cap = 32, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    for (;;) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c < 0x20) {
+            free(buf);
+            return NULL;
+        }
+        if (c == '"') {
+            p++;
+            break;
+        }
+        char tmp[4];
+        size_t tlen;
+        if (c == '\\') {
+            p++;
+            switch (*p) {
+                case '"': tmp[0] = '"'; tlen = 1; p++; break;
+                case '\\': tmp[0] = '\\'; tlen = 1; p++; break;
+                case '/': tmp[0] = '/'; tlen = 1; p++; break;
+                case 'b': tmp[0] = '\b'; tlen = 1; p++; break;
+                case 'f': tmp[0] = '\f'; tlen = 1; p++; break;
+                case 'n': tmp[0] = '\n'; tlen = 1; p++; break;
+                case 'r': tmp[0] = '\r'; tlen = 1; p++; break;
+                case 't': tmp[0] = '\t'; tlen = 1; p++; break;
+                case 'u': {
+                    unsigned cp;
+                    if (!json_hex4(p + 1, &cp)) {
+                        free(buf);
+                        return NULL;
+                    }
+                    p += 5;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                        unsigned lo;
+                        if (json_hex4(p + 2, &lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            p += 6;
+                        }
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                    tlen = json_put_utf8(tmp, cp);
+                    break;
+                }
+                default:
+                    free(buf);
+                    return NULL;
+            }
+        } else {
+            tmp[0] = (char)c;
+            tlen = 1;
+            p++;
+        }
+        if (len + tlen + 1 > cap) {
+            cap = (len + tlen + 1) * 2;
+            buf = realloc(buf, cap);
+            if (!buf) {
+                fprintf(stderr, "out of memory\n");
+                exit(1);
+            }
+        }
+        memcpy(buf + len, tmp, tlen);
+        len += tlen;
+    }
+    buf[len] = '\0';
+    *end = p;
+    return buf;
+}
+
+/* Skip one JSON value at `p`. Returns past the value, or NULL if
+ * malformed. Depth is capped so hostile nesting cannot overflow. */
+static const char *json_skip_value(const char *p, int depth) {
+    if (depth > 64) return NULL;
+    p = json_skip_ws(p);
+    if (*p == '"') {
+        const char *end;
+        char *s = json_parse_string(p, &end);
+        if (!s) return NULL;
+        free(s);
+        return end;
+    }
+    if (*p == '{' || *p == '[') {
+        char close = (*p == '{') ? '}' : ']';
+        p = json_skip_ws(p + 1);
+        if (*p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                const char *end;
+                char *k = json_parse_string(json_skip_ws(p), &end);
+                if (!k) return NULL;
+                free(k);
+                p = json_skip_ws(end);
+                if (*p != ':') return NULL;
+                p++;
+            }
+            p = json_skip_value(p, depth + 1);
+            if (!p) return NULL;
+            p = json_skip_ws(p);
+            if (*p == ',') {
+                p++;
+                continue;
+            }
+            if (*p == close) return p + 1;
+            return NULL;
+        }
+    }
+    if (strncmp(p, "true", 4) == 0) return p + 4;
+    if (strncmp(p, "false", 5) == 0) return p + 5;
+    if (strncmp(p, "null", 4) == 0) return p + 4;
+    /* Number: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)? */
+    const char *q = p;
+    if (*q == '-') q++;
+    if (*q == '0') {
+        q++;
+    } else if (*q >= '1' && *q <= '9') {
+        while (*q >= '0' && *q <= '9') q++;
+    } else {
+        return NULL;
+    }
+    if (*q == '.') {
+        q++;
+        if (!(*q >= '0' && *q <= '9')) return NULL;
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    if (*q == 'e' || *q == 'E') {
+        q++;
+        if (*q == '+' || *q == '-') q++;
+        if (!(*q >= '0' && *q <= '9')) return NULL;
+        while (*q >= '0' && *q <= '9') q++;
+    }
+    return q;
+}
+
+/* Find `key` in the top-level object. Returns a pointer to the value,
+ * or NULL when absent/malformed. */
+static const char *json_find(const char *json, const char *key) {
+    const char *p = json_skip_ws(json);
+    if (*p != '{') return NULL;
+    p = json_skip_ws(p + 1);
+    if (*p == '}') return NULL;
+    for (;;) {
+        const char *end;
+        char *k = json_parse_string(p, &end);
+        if (!k) return NULL;
+        int match = strcmp(k, key) == 0;
+        free(k);
+        p = json_skip_ws(end);
+        if (*p != ':') return NULL;
+        p = json_skip_ws(p + 1);
+        if (match) return p;
+        p = json_skip_value(p, 0);
+        if (!p) return NULL;
+        p = json_skip_ws(p);
+        if (*p == ',') {
+            p = json_skip_ws(p + 1);
+            continue;
+        }
+        return NULL;
+    }
+}
+
+int64_t __nexa_json_has(const char *json, const char *key) {
+    const char *v = json_find(json, key);
+    if (!v) return 0;
+    /* A malformed value counts as absent. */
+    return json_skip_value(v, 0) != NULL;
+}
+
+char *__nexa_json_get_string(const char *json, const char *key) {
+    const char *v = json_find(json, key);
+    if (!v || *v != '"') return nexa_make_string("", 0);
+    const char *end;
+    char *s = json_parse_string(v, &end);
+    if (!s) return nexa_make_string("", 0);
+    char *result = nexa_make_string(s, strlen(s));
+    free(s);
+    return result;
+}
+
+int64_t __nexa_json_get_int(const char *json, const char *key) {
+    const char *v = json_find(json, key);
+    if (!v) return 0;
+    const char *end = json_skip_value(v, 0);
+    if (!end) return 0;
+    /* Integers only: a fraction/exponent is a Float, not an Int. */
+    for (const char *p = v; p < end; p++) {
+        if (*p == '.' || *p == 'e' || *p == 'E') return 0;
+    }
+    return (int64_t)strtoll(v, NULL, 10);
+}
+
+int64_t __nexa_json_get_float(const char *json, const char *key) {
+    const char *v = json_find(json, key);
+    double d = 0.0;
+    if (v && json_skip_value(v, 0) &&
+        (*v == '-' || (*v >= '0' && *v <= '9'))) {
+        d = strtod(v, NULL);
+    }
+    int64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return bits;
+}
+
+int64_t __nexa_json_get_bool(const char *json, const char *key) {
+    const char *v = json_find(json, key);
+    if (!v) return 0;
+    if (strncmp(v, "true", 4) == 0 && json_skip_value(v, 0)) return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP builtins: http_get / http_post / http_status, plus the        */
+/* header variants http_get_headers(url, headers) and                 */
+/* http_post_headers(url, body, headers), where headers is a          */
+/* [String] of "Name: value" lines (e.g. an Authorization bearer      */
+/* token). An empty header array behaves exactly like the plain       */
+/* variant.                                                            */
+/*                                                                     */
+/*   http_get(url)        -> String, response body                     */
+/*   http_post(url, body) -> String, response body                     */
+/*                             (Content-Type: application/json,        */
+/*                              body sent exactly as given)            */
+/*   http_status()        -> Int, status of the last request,          */
+/*                             0 when it never completed               */
+/*                                                                     */
+/* Headers are validated before any request is made: the name must    */
+/* be an RFC token, the value must not contain CR/LF or other         */
+/* control characters, framing/hop-by-hop headers (Content-Length,   */
+/* Transfer-Encoding, Connection, ...) are refused, and count /       */
+/* name / value / total sizes are capped. An invalid header fails     */
+/* the whole request as "" with http_status() == 0; nothing is sent.  */
+/* A user-supplied Content-Type replaces the http_post default (two   */
+/* Content-Type headers are refused as ambiguous). An empty value     */
+/* ("Name:") sends an empty header. Header values never travel in     */
+/* curl's argv, where other processes of the same user could read     */
+/* them from the process list: on POSIX they are fed to curl as a     */
+/* config file over an inherited pipe fd, on Windows through a       */
+/* delete-on-close temporary config file. On redirects curl strips    */
+/* Authorization when the host changes (kept on same-host redirects); */
+/* other custom headers (e.g. X-Api-Key) are forwarded by curl even   */
+/* cross-host, so prefer Authorization for secrets.                   */
+/*                                                                     */
+/* Transport is the system `curl` executable, spawned directly with    */
+/* an argv array (never through a shell, so URL/body cannot inject     */
+/* commands; the POST body travels over stdin, not argv). Why curl:    */
+/* TLS needs a maintained stack and CA store, linking libcurl would    */
+/* add a link dependency to every generated program on all five        */
+/* targets (and break the zig/MinGW cross links), and a hand-rolled    */
+/* socket client cannot do https at all. curl ships by default on      */
+/* Linux, macOS and Windows 10+. If curl is missing, requests fail     */
+/* as "" with http_status() == 0. Certificate verification is curl's   */
+/* default and is never disabled; `-q` is passed first so a user       */
+/* ~/.curlrc cannot weaken these settings.                             */
+/*                                                                     */
+/* Failure model mirrors load_text ("absence is a value"): a           */
+/* transport failure (bad URL, DNS, connect, TLS, timeout, oversize)   */
+/* returns "" and sets http_status() to 0. An HTTP error status is     */
+/* NOT a transport failure: the body is returned as-is (APIs put       */
+/* error detail there) and http_status() reports e.g. 404, so check    */
+/* http_status() to tell success from failure.                         */
+/*                                                                     */
+/* Limits: http/https URLs only (no userinfo credentials in the URL),  */
+/* redirects followed up to 5 (http/https only; a POST redirected      */
+/* with 301/302/303 becomes a GET, per curl/HTTP convention), 10s      */
+/* connect timeout, 30s total, response body capped at 10 MiB.         */
+/* Proxy environment variables are honored by curl as usual.           */
+/* ------------------------------------------------------------------ */
+
+#define NEXA_HTTP_MAX_BODY (10 * 1024 * 1024)
+#define NEXA_HTTP_MARKER "\n__NEXA_HTTP_STATUS__:"
+
+static int64_t nexa_http_last_status = 0;
+
+int64_t __nexa_http_status(void) {
+    return nexa_http_last_status;
+}
+
+static int nexa_http_url_ok(const char *url) {
+    const char *authority;
+    if (strncmp(url, "http://", 7) == 0) {
+        authority = url + 7;
+    } else if (strncmp(url, "https://", 8) == 0) {
+        authority = url + 8;
+    } else {
+        return 0;
+    }
+    if (*authority == '\0' || *authority == '/' || *authority == '?' ||
+        *authority == '#') {
+        return 0;
+    }
+    int in_authority = 1;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        /* No whitespace/control (request splitting, Windows command
+         * line quoting), no quote/backslash/backtick. argv passing
+         * already prevents shell injection; this is belt and braces
+         * and keeps the Windows command line trivially quotable. */
+        if (*p <= 0x20 || *p == 0x7f || *p == '"' || *p == '\\' ||
+            *p == '`') {
+            return 0;
+        }
+        if (in_authority && p >= (const unsigned char *)authority) {
+            if (*p == '/' || *p == '?' || *p == '#') {
+                in_authority = 0;
+            } else if (*p == '@') {
+                /* No credentials embedded in the URL. */
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+#define NEXA_HTTP_MAX_HEADERS 64
+#define NEXA_HTTP_MAX_HEADER_NAME 128
+#define NEXA_HTTP_MAX_HEADER_VALUE 8192
+#define NEXA_HTTP_MAX_HEADERS_TOTAL 32768
+
+static int nexa_http_header_name_char(unsigned char c) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9')) {
+        return 1;
+    }
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int nexa_http_name_is(const char *name, size_t len,
+                             const char *word) {
+    size_t i;
+    if (strlen(word) != len) return 0;
+    for (i = 0; i < len; i++) {
+        char a = name[i], b = word[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+/* Validate the [String] header array and render it as a curl config
+ * fragment (one `header = "Name: value"` line per header, with the
+ * value's quotes/backslashes escaped for the config parser). Returns
+ * a malloc'd string ("" for an empty array), or NULL when any header
+ * is invalid; *has_content_type reports a user Content-Type. The
+ * array header (len, cap, refcount) sits 24 bytes before the data,
+ * as with every NEXA array. */
+static char *nexa_http_build_config(char **headers,
+                                    int *has_content_type) {
+    *has_content_type = 0;
+    int64_t count = ((int64_t *)headers)[-3];
+    if (count < 0 || count > NEXA_HTTP_MAX_HEADERS) return NULL;
+    /* Worst case: every value byte escaped, plus per-line framing. */
+    size_t cap = 2 * NEXA_HTTP_MAX_HEADERS_TOTAL +
+                 NEXA_HTTP_MAX_HEADERS * 32 + 1;
+    char *config = malloc(cap);
+    if (!config) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    size_t used = 0;
+    size_t total = 0;
+    config[0] = '\0';
+    for (int64_t h = 0; h < count; h++) {
+        const char *line = headers[h];
+        if (!line) goto invalid;
+        const char *colon = strchr(line, ':');
+        if (!colon) goto invalid;
+        size_t name_len = (size_t)(colon - line);
+        if (name_len == 0 || name_len > NEXA_HTTP_MAX_HEADER_NAME) {
+            goto invalid;
+        }
+        for (size_t i = 0; i < name_len; i++) {
+            if (!nexa_http_header_name_char((unsigned char)line[i])) {
+                goto invalid;
+            }
+        }
+        /* Framing and hop-by-hop headers are curl's business; a
+         * user-supplied Content-Length could desync the body. */
+        static const char *const refused[] = {
+            "content-length", "transfer-encoding", "connection",
+            "keep-alive", "te", "trailer", "upgrade", "proxy-connection",
+        };
+        for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+            if (nexa_http_name_is(line, name_len, refused[i])) {
+                goto invalid;
+            }
+        }
+        if (nexa_http_name_is(line, name_len, "content-type")) {
+            if (*has_content_type) goto invalid; /* ambiguous */
+            *has_content_type = 1;
+        }
+        const unsigned char *value = (const unsigned char *)colon + 1;
+        while (*value == ' ' || *value == '\t') value++;
+        size_t value_len = strlen((const char *)value);
+        while (value_len > 0 &&
+               (value[value_len - 1] == ' ' ||
+                value[value_len - 1] == '\t')) {
+            value_len--;
+        }
+        if (value_len > NEXA_HTTP_MAX_HEADER_VALUE) goto invalid;
+        for (size_t i = 0; i < value_len; i++) {
+            unsigned char c = value[i];
+            /* No CR/LF or other controls (header injection); tab,
+             * printable ASCII and obs-text (UTF-8) are fine. */
+            if ((c < 0x20 && c != '\t') || c == 0x7f) goto invalid;
+        }
+        total += name_len + value_len;
+        if (total > NEXA_HTTP_MAX_HEADERS_TOTAL) goto invalid;
+        used += (size_t)snprintf(config + used, cap - used,
+                                 "header = \"");
+        memcpy(config + used, line, name_len);
+        used += name_len;
+        if (value_len == 0) {
+            /* curl sends an empty header for "Name;" ("Name:" would
+             * remove it instead). */
+            used += (size_t)snprintf(config + used, cap - used, ";\"\n");
+        } else {
+            used += (size_t)snprintf(config + used, cap - used, ": ");
+            for (size_t i = 0; i < value_len; i++) {
+                if (value[i] == '"' || value[i] == '\\') {
+                    config[used++] = '\\';
+                }
+                config[used++] = (char)value[i];
+            }
+            used += (size_t)snprintf(config + used, cap - used, "\"\n");
+        }
+    }
+    config[used] = '\0';
+    return config;
+invalid:
+    free(config);
+    return NULL;
+}
+
+/* Parse curl's trailing write-out marker. On success sets *status and
+ * *body_len (excluding the marker) and returns 1. */
+static int nexa_http_parse_result(char *buf, size_t len, int64_t *status,
+                                  size_t *body_len) {
+    size_t marker_len = strlen(NEXA_HTTP_MARKER) + 3;
+    if (len < marker_len) return 0;
+    const char *tail = buf + len - marker_len;
+    if (strncmp(tail, NEXA_HTTP_MARKER, strlen(NEXA_HTTP_MARKER)) != 0) {
+        return 0;
+    }
+    const char *digits = tail + strlen(NEXA_HTTP_MARKER);
+    for (int i = 0; i < 3; i++) {
+        if (digits[i] < '0' || digits[i] > '9') return 0;
+    }
+    *status = (digits[0] - '0') * 100 + (digits[1] - '0') * 10 +
+              (digits[2] - '0');
+    *body_len = len - marker_len;
+    return 1;
+}
+
+#ifndef _WIN32
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Run curl, feeding `body` (NULL for GET) on stdin and capturing
+ * stdout. When `config` is non-empty it carries the validated custom
+ * headers as a curl config fragment, fed over an inherited pipe on
+ * fd 3 (`-K /dev/fd/3`) so header values -- bearer tokens included --
+ * never appear in curl's argv / the process list. Returns a malloc'd
+ * buffer (body + status marker) or NULL on any transport failure;
+ * *out_len receives its length. */
+static char *nexa_http_run_curl(const char *url, const char *body,
+                                const char *config, int has_content_type,
+                                size_t *out_len) {
+    int use_config = config && config[0] != '\0';
+    int out_pipe[2];
+    int in_pipe[2] = {-1, -1};
+    int cfg_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) return NULL;
+    if ((body && pipe(in_pipe) != 0) ||
+        (use_config && pipe(cfg_pipe) != 0)) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        if (in_pipe[0] >= 0) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        if (body) {
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
+        if (use_config) {
+            close(cfg_pipe[0]);
+            close(cfg_pipe[1]);
+        }
+        return NULL;
+    }
+    if (pid == 0) {
+        /* Child: stdout to the pipe, stderr to /dev/null, stdin from
+         * the body pipe (or /dev/null for GET), config on fd 3. */
+        int devnull = open("/dev/null", O_RDWR);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        if (devnull >= 0) dup2(devnull, STDERR_FILENO);
+        if (body) {
+            dup2(in_pipe[0], STDIN_FILENO);
+        } else if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+        }
+        if (use_config && cfg_pipe[0] != 3) {
+            dup2(cfg_pipe[0], 3);
+        }
+        int fds[7] = {out_pipe[0], out_pipe[1], in_pipe[0], in_pipe[1],
+                      cfg_pipe[0], cfg_pipe[1], devnull};
+        for (int i = 0; i < 7; i++) {
+            if (fds[i] > STDERR_FILENO && !(use_config && fds[i] == 3)) {
+                close(fds[i]);
+            }
+        }
+        char *argv[32];
+        int i = 0;
+        argv[i++] = "curl";
+        argv[i++] = "-q"; /* ignore ~/.curlrc */
+        if (use_config) {
+            argv[i++] = "-K";
+            argv[i++] = "/dev/fd/3";
+        }
+        argv[i++] = "--silent";
+        argv[i++] = "--proto";
+        argv[i++] = "=http,https";
+        argv[i++] = "--proto-redir";
+        argv[i++] = "=http,https";
+        argv[i++] = "--location";
+        argv[i++] = "--max-redirs";
+        argv[i++] = "5";
+        argv[i++] = "--connect-timeout";
+        argv[i++] = "10";
+        argv[i++] = "--max-time";
+        argv[i++] = "30";
+        argv[i++] = "--max-filesize";
+        argv[i++] = "10485760";
+        argv[i++] = "--compressed";
+        argv[i++] = "-A";
+        argv[i++] = "NEXA";
+        argv[i++] = "-w";
+        argv[i++] = NEXA_HTTP_MARKER "%{http_code}";
+        if (body) {
+            if (!has_content_type) {
+                argv[i++] = "-H";
+                argv[i++] = "Content-Type: application/json";
+            }
+            argv[i++] = "--data-binary";
+            argv[i++] = "@-";
+        }
+        argv[i++] = "--";
+        argv[i++] = (char *)url;
+        argv[i] = NULL;
+        execvp("curl", argv);
+        _exit(127);
+    }
+    /* Parent. Two writers (POST body, header config) and one reader,
+     * all non-blocking under poll so none can deadlock the others. */
+    close(out_pipe[1]);
+    if (body) close(in_pipe[0]);
+    if (use_config) close(cfg_pipe[0]);
+    int out_fd = out_pipe[0];
+    struct {
+        int fd;
+        const char *data;
+        size_t len;
+        size_t sent;
+    } writers[2] = {
+        {body ? in_pipe[1] : -1, body, body ? strlen(body) : 0, 0},
+        {use_config ? cfg_pipe[1] : -1, config,
+         use_config ? strlen(config) : 0, 0},
+    };
+    fcntl(out_fd, F_SETFL, O_NONBLOCK);
+    for (int w = 0; w < 2; w++) {
+        if (writers[w].fd >= 0) {
+            fcntl(writers[w].fd, F_SETFL, O_NONBLOCK);
+            if (writers[w].len == 0) {
+                close(writers[w].fd);
+                writers[w].fd = -1;
+            }
+        }
+    }
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    int failed = 0;
+    int reading = 1;
+    while (reading || writers[0].fd >= 0 || writers[1].fd >= 0) {
+        struct pollfd fds[3];
+        fds[0].fd = reading ? out_fd : -1;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        for (int w = 0; w < 2; w++) {
+            fds[w + 1].fd = writers[w].fd;
+            fds[w + 1].events = POLLOUT;
+            fds[w + 1].revents = 0;
+        }
+        int ready = poll(fds, 3, 35000);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            failed = 1;
+            break;
+        }
+        if (ready == 0) { /* curl's own --max-time should fire first */
+            failed = 1;
+            break;
+        }
+        for (int w = 0; w < 2; w++) {
+            if (writers[w].fd < 0) continue;
+            if (fds[w + 1].revents & (POLLOUT | POLLERR | POLLHUP)) {
+                ssize_t n = write(writers[w].fd,
+                                  writers[w].data + writers[w].sent,
+                                  writers[w].len - writers[w].sent);
+                if (n > 0) {
+                    writers[w].sent += (size_t)n;
+                } else if (n < 0 && errno != EAGAIN && errno != EINTR) {
+                    writers[w].sent = writers[w].len; /* curl stopped */
+                }
+                if (writers[w].sent >= writers[w].len) {
+                    close(writers[w].fd);
+                    writers[w].fd = -1;
+                }
+            }
+        }
+        if (fds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+            if (len == cap) {
+                cap *= 2;
+                buf = realloc(buf, cap);
+                if (!buf) {
+                    fprintf(stderr, "out of memory\n");
+                    exit(1);
+                }
+            }
+            ssize_t n = read(out_fd, buf + len, cap - len);
+            if (n > 0) {
+                len += (size_t)n;
+                if (len > NEXA_HTTP_MAX_BODY + 64) {
+                    failed = 1; /* oversize: stop, discard */
+                    break;
+                }
+            } else if (n == 0) {
+                reading = 0;
+            } else if (errno != EAGAIN && errno != EINTR) {
+                failed = 1;
+                break;
+            }
+        }
+    }
+    close(out_fd);
+    for (int w = 0; w < 2; w++) {
+        if (writers[w].fd >= 0) close(writers[w].fd);
+    }
+    if (failed) kill(pid, SIGKILL);
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+    signal(SIGPIPE, old_sigpipe);
+    if (failed || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = len;
+    return buf;
+}
+
+#else /* _WIN32 */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+struct nexa_http_writer {
+    HANDLE pipe;
+    const char *body;
+    size_t len;
+};
+
+static DWORD WINAPI nexa_http_writer_thread(LPVOID arg) {
+    struct nexa_http_writer *w = (struct nexa_http_writer *)arg;
+    size_t sent = 0;
+    while (sent < w->len) {
+        DWORD chunk = (DWORD)((w->len - sent > 65536) ? 65536
+                                                       : w->len - sent);
+        DWORD written = 0;
+        if (!WriteFile(w->pipe, w->body + sent, chunk, &written, NULL)) {
+            break;
+        }
+        sent += written;
+    }
+    CloseHandle(w->pipe);
+    return 0;
+}
+
+/* Windows twin of the POSIX runner. The URL is validated to contain
+ * no quote/backslash/space, and every other argument is a fixed
+ * literal, so the command line needs no further escaping; the POST
+ * body still travels over stdin. Custom headers go through a
+ * delete-on-close temporary config file in the user's temp directory
+ * (kept open while curl runs, removed when the handle closes), never
+ * through argv, so tokens stay out of the process command line. If
+ * the temp file cannot be created the request fails closed instead
+ * of falling back to argv. curl.exe ships with Windows 10+. */
+static char *nexa_http_run_curl(const char *url, const char *body,
+                                const char *config, int has_content_type,
+                                size_t *out_len) {
+    int use_config = config && config[0] != '\0';
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE out_read = NULL, out_write = NULL;
+    HANDLE in_read = NULL, in_write = NULL;
+    HANDLE cfg_handle = INVALID_HANDLE_VALUE;
+    char cfg_path[MAX_PATH];
+    cfg_path[0] = '\0';
+    if (!CreatePipe(&out_read, &out_write, &sa, 0)) return NULL;
+    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+    if (body) {
+        if (!CreatePipe(&in_read, &in_write, &sa, 0)) {
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            return NULL;
+        }
+        SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (use_config) {
+        char temp_dir[MAX_PATH];
+        DWORD dir_len = GetTempPathA(MAX_PATH, temp_dir);
+        if (dir_len == 0 || dir_len >= MAX_PATH ||
+            GetTempFileNameA(temp_dir, "nex", 0, cfg_path) == 0) {
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            if (body) {
+                CloseHandle(in_read);
+                CloseHandle(in_write);
+            }
+            return NULL;
+        }
+        cfg_handle = CreateFileA(
+            cfg_path, GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        int wrote = 0;
+        if (cfg_handle != INVALID_HANDLE_VALUE) {
+            size_t cfg_len = strlen(config);
+            size_t sent = 0;
+            wrote = 1;
+            while (sent < cfg_len) {
+                DWORD chunk = (DWORD)((cfg_len - sent > 65536)
+                                          ? 65536
+                                          : cfg_len - sent);
+                DWORD written = 0;
+                if (!WriteFile(cfg_handle, config + sent, chunk,
+                               &written, NULL) ||
+                    written == 0) {
+                    wrote = 0;
+                    break;
+                }
+                sent += written;
+            }
+            if (wrote) FlushFileBuffers(cfg_handle);
+        }
+        if (!wrote) {
+            if (cfg_handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(cfg_handle);
+            }
+            DeleteFileA(cfg_path);
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            if (body) {
+                CloseHandle(in_read);
+                CloseHandle(in_write);
+            }
+            return NULL;
+        }
+    }
+    char cfg_arg[MAX_PATH + 16];
+    cfg_arg[0] = '\0';
+    if (use_config) {
+        /* Windows file names cannot contain a quote, so quoting the
+         * temp path (which may contain spaces) is sufficient. */
+        snprintf(cfg_arg, sizeof(cfg_arg), "-K \"%s\" ", cfg_path);
+    }
+    char cmdline[8192];
+    int n = snprintf(
+        cmdline, sizeof(cmdline),
+        "curl.exe -q %s--silent --proto =http,https --proto-redir "
+        "=http,https --location --max-redirs 5 --connect-timeout 10 "
+        "--max-time 30 --max-filesize 10485760 --compressed -A NEXA "
+        "-w \"\n__NEXA_HTTP_STATUS__:%%{http_code}\" %s -- \"%s\"",
+        cfg_arg,
+        body ? (has_content_type
+                    ? "--data-binary @-"
+                    : "-H \"Content-Type: application/json\" "
+                      "--data-binary @-")
+             : "",
+        url);
+    if (n < 0 || (size_t)n >= sizeof(cmdline)) {
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        if (body) {
+            CloseHandle(in_read);
+            CloseHandle(in_write);
+        }
+        if (cfg_handle != INVALID_HANDLE_VALUE) CloseHandle(cfg_handle);
+        if (cfg_path[0]) DeleteFileA(cfg_path);
+        return NULL;
+    }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = out_write;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = body ? in_read : GetStdHandle(STD_INPUT_HANDLE);
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                        CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(out_read);
+        CloseHandle(out_write);
+        if (body) {
+            CloseHandle(in_read);
+            CloseHandle(in_write);
+        }
+        if (cfg_handle != INVALID_HANDLE_VALUE) CloseHandle(cfg_handle);
+        if (cfg_path[0]) DeleteFileA(cfg_path);
+        return NULL;
+    }
+    CloseHandle(out_write);
+    if (body) CloseHandle(in_read);
+    struct nexa_http_writer writer;
+    HANDLE thread = NULL;
+    if (body) {
+        writer.pipe = in_write;
+        writer.body = body;
+        writer.len = strlen(body);
+        thread = CreateThread(NULL, 0, nexa_http_writer_thread, &writer,
+                              0, NULL);
+        if (!thread) CloseHandle(in_write);
+    }
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fprintf(stderr, "out of memory\n");
+        exit(1);
+    }
+    int failed = 0;
+    for (;;) {
+        if (len == cap) {
+            cap *= 2;
+            buf = realloc(buf, cap);
+            if (!buf) {
+                fprintf(stderr, "out of memory\n");
+                exit(1);
+            }
+        }
+        DWORD chunk = (DWORD)((cap - len > 65536) ? 65536 : cap - len);
+        DWORD got = 0;
+        if (!ReadFile(out_read, buf + len, chunk, &got, NULL) ||
+            got == 0) {
+            break;
+        }
+        len += got;
+        if (len > NEXA_HTTP_MAX_BODY + 64) {
+            failed = 1;
+            break;
+        }
+    }
+    CloseHandle(out_read);
+    if (failed) TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 35000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (thread) {
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (cfg_handle != INVALID_HANDLE_VALUE) CloseHandle(cfg_handle);
+    if (cfg_path[0]) DeleteFileA(cfg_path);
+    if (failed || exit_code != 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = len;
+    return buf;
+}
+
+#endif /* _WIN32 */
+
+/* `headers` is the borrowed [String] array, or NULL for the plain
+ * variants. Invalid headers fail the request before anything is
+ * sent, as "" with http_status() == 0. */
+static char *nexa_http_request(const char *url, const char *body,
+                               char **headers) {
+    nexa_http_last_status = 0;
+    if (!nexa_http_url_ok(url)) {
+        return nexa_make_string("", 0);
+    }
+    char *config = NULL;
+    int has_content_type = 0;
+    if (headers) {
+        config = nexa_http_build_config(headers, &has_content_type);
+        if (!config) {
+            return nexa_make_string("", 0);
+        }
+    }
+    size_t len = 0;
+    char *raw = nexa_http_run_curl(url, body, config, has_content_type,
+                                   &len);
+    free(config);
+    if (!raw) {
+        return nexa_make_string("", 0);
+    }
+    int64_t status = 0;
+    size_t body_len = 0;
+    if (!nexa_http_parse_result(raw, len, &status, &body_len) ||
+        status == 0) {
+        free(raw);
+        return nexa_make_string("", 0);
+    }
+    nexa_http_last_status = status;
+    char *result = nexa_make_string(raw, body_len);
+    free(raw);
+    return result;
+}
+
+char *__nexa_http_get(const char *url) {
+    return nexa_http_request(url, NULL, NULL);
+}
+
+char *__nexa_http_post(const char *url, const char *body) {
+    return nexa_http_request(url, body, NULL);
+}
+
+char *__nexa_http_get_headers(const char *url, char **headers) {
+    return nexa_http_request(url, NULL, headers);
+}
+
+char *__nexa_http_post_headers(const char *url, const char *body,
+                               char **headers) {
+    return nexa_http_request(url, body, headers);
+}
