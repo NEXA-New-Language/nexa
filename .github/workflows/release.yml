@@ -15,6 +15,10 @@
 # Each build uploads a tarball (or zip for Windows) plus its SHA-256
 # checksum as a workflow artifact; the release job then creates the
 # GitHub Release for the tag and attaches all five.
+#
+# The release job also signs build-provenance and SBOM attestations
+# for the archives (actions/attest, Sigstore). Verify a download with:
+#   gh attestation verify <archive> --repo NEXA-New-Language/nexa
 name: Release
 
 on:
@@ -28,8 +32,10 @@ on:
         required: true
         type: string
 
+# Least privilege: jobs only read the repo by default. The release job
+# widens its own permissions (contents/id-token/attestations) below.
 permissions:
-  contents: write
+  contents: read
 
 env:
   # Tag being released: the pushed tag, or the manual-dispatch input.
@@ -150,12 +156,70 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      # contents: write  -> create the Release and upload assets
+      # id-token: write  -> mint the OIDC token for Sigstore signing
+      # attestations: write -> persist attestations to GitHub's store
+      # artifact-metadata: write -> artifact storage records (attest v4)
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Download all packaged toolchains
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      # Build provenance for every archive. actions/attest is the
+      # current name; attest-build-provenance/attest-sbom are now
+      # deprecated wrappers around it. Provenance must succeed: a
+      # release without it should not ship silently.
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/nexa-*.tar.gz
+            dist/nexa-*.zip
+
+      # SBOM from GitHub's dependency graph (SPDX JSON, async API).
+      # Best-effort: if generation fails, the release still ships with
+      # provenance + checksums, and the warning shows in the run log.
+      - name: Generate SBOM from the dependency graph
+        id: sbom
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          url=$(gh api "repos/${{ github.repository }}/dependency-graph/sbom/generate-report" --jq .sbom_url)
+          uuid="${url##*/}"
+          for i in $(seq 1 30); do
+            code=$(curl -sL -o dist/nexa-sbom.spdx.json -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/dependency-graph/sbom/fetch-report/${uuid}")
+            if [ "$code" = "200" ]; then
+              python3 -c "import json; d=json.load(open('dist/nexa-sbom.spdx.json')); assert d.get('spdxVersion'), 'not SPDX'"
+              echo "SBOM ready"
+              exit 0
+            fi
+            echo "SBOM not ready yet (HTTP ${code}), retry ${i}/30"
+            sleep 5
+          done
+          echo "::warning::SBOM generation timed out; releasing without SBOM"
+          rm -f dist/nexa-sbom.spdx.json
+          exit 1
+
+      - name: Attest SBOM
+        if: steps.sbom.outcome == 'success'
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/nexa-*.tar.gz
+            dist/nexa-*.zip
+          sbom-path: dist/nexa-sbom.spdx.json
 
       - name: Publish the GitHub Release
         uses: softprops/action-gh-release@v2
@@ -168,3 +232,4 @@ jobs:
             dist/nexa-*.tar.gz.sha256
             dist/nexa-*.zip
             dist/nexa-*.zip.sha256
+            dist/nexa-sbom.spdx.json
