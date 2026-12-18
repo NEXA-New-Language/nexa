@@ -35,7 +35,9 @@ fn stdout(name: &str, source: &str) -> String {
 
 #[test]
 fn int_variable_uses_a_register() {
-    let out = asm("var i = 0\ni = i + 1\nprint(i)\n");
+// A local variable (top-level variables are globals and live in
+    // the global state array, shared with actions).
+    let out = asm("action f() {\n    var i = 0\n    i = i + 1\n    return i\n}\nprint(f())\n");
     assert!(
         out.contains("mov r12, 0") || out.contains("add r12, 1"),
         "first int variable should live in r12:\n{}",
@@ -45,7 +47,9 @@ fn int_variable_uses_a_register() {
 
 #[test]
 fn float_variable_uses_a_register() {
-    let out = asm("var x = 0.0\nx = x + 0.5\nprint(x)\n");
+// A local variable (top-level variables are globals and live in
+    // the global state array, shared with actions).
+    let out = asm("action f() {\n    var x = 0.0\n    x = x + 0.5\n    return x\n}\nprint(f())\n");
     assert!(
         out.contains("addsd xmm6,"),
         "first float variable should live in xmm6 and add in place:\n{}",

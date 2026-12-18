@@ -128,10 +128,12 @@ fn asm_uses_macho_conventions() {
     // AArch64 macOS addressing: page-relative loads everywhere.
     assert!(out.contains("@PAGE"), "expected @PAGE addressing, got:\n{}", out);
     assert!(out.contains("@PAGEOFF"), "expected @PAGEOFF addressing, got:\n{}", out);
-    // The integer variable lives in a callee-saved register.
-    assert!(out.contains("x19"), "expected an x19 register use, got:\n{}", out);
-    // A float variable lives in a callee-saved float register.
-    let floats = asm("var x = 0.0\nx = x + 0.5\nprint(x)\n");
+    // A local integer variable lives in a callee-saved register
+    // (top-level variables are globals in the global state array).
+    let locals = asm("action f() {\n    var i = 0\n    i = i + 1\n    return i\n}\nprint(f())\n");
+    assert!(locals.contains("x19"), "expected an x19 register use, got:\n{}", locals);
+    // A local float variable lives in a callee-saved float register.
+    let floats = asm("action f() {\n    var x = 0.0\n    x = x + 0.5\n    return x\n}\nprint(f())\n");
     assert!(floats.contains("d8"), "expected a d8 register use, got:\n{}", floats);
 }
 

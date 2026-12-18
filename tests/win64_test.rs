@@ -82,7 +82,9 @@ fn stdout(name: &str, source: &str) -> Option<String> {
 
 #[test]
 fn int_variable_uses_a_register() {
-    let out = asm("var i = 0\ni = i + 1\nprint(i)\n");
+// A local variable (top-level variables are globals and live in
+    // the global state array, shared with actions).
+    let out = asm("action f() {\n    var i = 0\n    i = i + 1\n    return i\n}\nprint(f())\n");
     assert!(
         out.contains("add r12, 1") || out.contains("mov r12, rax"),
         "expected an r12 register use, got:\n{}",

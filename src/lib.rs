@@ -99,25 +99,67 @@ use syntax::ast::Program;
 use syntax::lexer::Lexer;
 use syntax::parser::Parser;
 
+thread_local! {
+    /// True while running inside `with_compiler_stack`, so nested
+    /// entry points (compile -> parse) do not spawn again.
+    static ON_COMPILER_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run a compilation step on a thread with a large stack.
+///
+/// The parser, analyzer and backends walk the syntax tree
+/// recursively, and a long generated expression (`1 + 1 + ...`
+/// thousands of terms) makes a tree thousands of levels deep. On a
+/// default 8 MiB main-thread stack that overflows and aborts the
+/// compiler; on this stack it compiles. The parser still rejects
+/// trees past a fixed depth with a diagnostic, so the stack needed
+/// is bounded. The reservation is virtual until touched.
+pub(crate) fn with_compiler_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    if ON_COMPILER_STACK.with(|flag| flag.get()) {
+        return work();
+    }
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("nexa-compiler".to_string())
+            .stack_size(256 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                ON_COMPILER_STACK.with(|flag| flag.set(true));
+                work()
+            });
+        let handle = handle.expect("spawn compiler thread");
+        match handle.join() {
+            Ok(value) => value,
+            // A compiler panic stays a panic, with its message.
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
 pub fn parse_source(file_name: &str, source: &str) -> Result<Program, Diagnostic> {
-    let mut lexer = Lexer::new(file_name, source);
-    let tokens = lexer.tokenize()?;
-    let mut parser = Parser::new(file_name, tokens);
-    parser.parse_program()
+    with_compiler_stack(|| {
+        let mut lexer = Lexer::new(file_name, source);
+        let tokens = lexer.tokenize()?;
+        let mut parser = Parser::new(file_name, tokens);
+        parser.parse_program()
+    })
 }
 
 pub fn analyze_source(file_name: &str, source: &str) -> Result<Program, Diagnostic> {
-    let program = parse_source(file_name, source)?;
-    let mut analyzer = SemanticAnalyzer::new(file_name);
-    analyzer.analyze(&program)?;
-    Ok(program)
+    with_compiler_stack(|| {
+        let program = parse_source(file_name, source)?;
+        let mut analyzer = SemanticAnalyzer::new(file_name);
+        analyzer.analyze(&program)?;
+        Ok(program)
+    })
 }
 
 /// Run `nexa lint` over a source file: parse it and return the advisory
 /// warnings. A parse failure is returned as an error; warnings never fail.
 pub fn lint_source(file_name: &str, source: &str) -> Result<Vec<Diagnostic>, Diagnostic> {
-    let program = parse_source(file_name, source)?;
-    Ok(lint::lint_program(file_name, &program))
+    with_compiler_stack(|| {
+        let program = parse_source(file_name, source)?;
+        Ok(lint::lint_program(file_name, &program))
+    })
 }
 
 /// True when the source is a NEXA UI 1.0 application (`app("Name") { ... }`).
@@ -133,6 +175,14 @@ pub fn compile_to_assembly(file_name: &str, source: &str) -> Result<String, Diag
 }
 
 pub fn compile_to_assembly_for_target(
+    file_name: &str,
+    source: &str,
+    target: Target,
+) -> Result<String, Diagnostic> {
+    with_compiler_stack(|| compile_to_assembly_inner(file_name, source, target))
+}
+
+fn compile_to_assembly_inner(
     file_name: &str,
     source: &str,
     target: Target,
@@ -208,6 +258,14 @@ pub fn compile_program_to_assembly_for_target(
     file_name: &str,
     target: Target,
 ) -> Result<String, Diagnostic> {
+    with_compiler_stack(|| compile_program_inner(program, file_name, target))
+}
+
+fn compile_program_inner(
+    program: &Program,
+    file_name: &str,
+    target: Target,
+) -> Result<String, Diagnostic> {
     let mut analyzer = SemanticAnalyzer::new(file_name);
     let analyzed = analyzer.analyze_program(program)?;
     match target {
@@ -245,8 +303,10 @@ pub fn compile_file_to_assembly_for_target(
     ctx: &imports::ImportContext,
     target: Target,
 ) -> Result<String, Diagnostic> {
-    let program = imports::load_program(path, ctx)?;
-    compile_program_to_assembly_for_target(&program, &path.display().to_string(), target)
+    with_compiler_stack(|| {
+        let program = imports::load_program(path, ctx)?;
+        compile_program_to_assembly_for_target(&program, &path.display().to_string(), target)
+    })
 }
 
 /// Load a program from a file (resolving its imports) and compile it to a
@@ -266,19 +326,23 @@ pub fn compile_file_to_binary_for_target(
     ctx: &imports::ImportContext,
     target: Target,
 ) -> Result<(), Diagnostic> {
-    let file_name = path.display().to_string();
-    let program = imports::load_program(path, ctx)?;
-    let ui = ui::is_ui_program(&program);
-    let asm_code = compile_program_to_assembly_for_target(&program, &file_name, target)?;
-    link_asm_for_target(&file_name, &asm_code, output_path, ui, target)
+    with_compiler_stack(|| {
+        let file_name = path.display().to_string();
+        let program = imports::load_program(path, ctx)?;
+        let ui = ui::is_ui_program(&program);
+        let asm_code = compile_program_to_assembly_for_target(&program, &file_name, target)?;
+        link_asm_for_target(&file_name, &asm_code, output_path, ui, target)
+    })
 }
 
 /// Analyze a program loaded from a file (resolving its imports).
 pub fn analyze_file(path: &Path, ctx: &imports::ImportContext) -> Result<Program, Diagnostic> {
-    let program = imports::load_program(path, ctx)?;
-    let mut analyzer = SemanticAnalyzer::new(path.display().to_string());
-    analyzer.analyze(&program)?;
-    Ok(program)
+    with_compiler_stack(|| {
+        let program = imports::load_program(path, ctx)?;
+        let mut analyzer = SemanticAnalyzer::new(path.display().to_string());
+        analyzer.analyze(&program)?;
+        Ok(program)
+    })
 }
 
 /// Check a program loaded from a file (resolving its imports), collecting
@@ -287,13 +351,13 @@ pub fn analyze_file(path: &Path, ctx: &imports::ImportContext) -> Result<Program
 /// program is clean. Only `nexa check` uses this; build and run keep
 /// stopping at the first error.
 pub fn check_file(path: &Path, ctx: &imports::ImportContext) -> Vec<Diagnostic> {
-    match imports::load_program(path, ctx) {
+    with_compiler_stack(|| match imports::load_program(path, ctx) {
         Ok(program) => {
             let mut analyzer = SemanticAnalyzer::new(path.display().to_string());
             analyzer.analyze_program_multi(&program).1
         }
         Err(diag) => vec![diag],
-    }
+    })
 }
 
 /// Lint a program loaded from a file (resolving its imports).
@@ -301,8 +365,10 @@ pub fn lint_file(
     path: &Path,
     ctx: &imports::ImportContext,
 ) -> Result<Vec<Diagnostic>, Diagnostic> {
-    let program = imports::load_program(path, ctx)?;
-    Ok(lint::lint_program(&path.display().to_string(), &program))
+    with_compiler_stack(|| {
+        let program = imports::load_program(path, ctx)?;
+        Ok(lint::lint_program(&path.display().to_string(), &program))
+    })
 }
 
 /// Write generated assembly to a temporary file and link it into a native
