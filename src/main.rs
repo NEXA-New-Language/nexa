@@ -216,7 +216,7 @@ fn main() {
         "update" => CliHandler::handle_update(),
         "clean" => CliHandler::handle_clean(),
         "--version" | "-V" => {
-            println!("nexa 1.6.0 (project system 1.1, native x86_64-linux)");
+            println!("nexa 1.7.0 (project system 1.1, native x86_64-linux)");
             Ok(())
         }
         other => {
