@@ -109,6 +109,7 @@ impl MacosCodeGen {
         main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
         ctx.emit_zero_frame(&mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str("    call ___nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
         // Free the strings main owns (its top-level string locals).
         let main_owned_slots = ctx.owned_slots_in_stmts(&analyzed.program.statements);
@@ -150,13 +151,23 @@ impl MacosCodeGen {
             data.push_str("    .byte 0\n");
         }
 
+
+        // Top-level variables live in the global state array (shared
+        // with actions), zero-initialized like UI state.
+        let state_bytes = analyzed.slot_types.len().max(1) * 8;
+        let bss = format!(
+            ".section __DATA,__bss\n    .globl ___nexa_ui_state\n    .zerofill __DATA, __bss, ___nexa_ui_state, {}, 3\n",
+            state_bytes
+        );
+
         format!(
-            ".intel_syntax noprefix\n{}\n{}\n.section __TEXT,__text\n{}{}{}\n",
+            ".intel_syntax noprefix\n{}\n{}\n.section __TEXT,__text\n{}{}{}{}\n",
             rodata,
             data,
             runtime_asm(),
             functions_code,
-            main_code
+            main_code,
+            bss
         )
     }
 }
@@ -270,6 +281,27 @@ impl<'a> GenCtx<'a> {
         }
     }
 
+    /// Stack-overflow guard at an action's entry: if this frame
+    /// (saved registers + frame + slack for calls made from the
+    /// deepest frame) would cross the stack limit `main` recorded
+    /// at startup, report a runtime error instead of segfaulting
+    /// on a guard page. `__nexa_stack_limit` is 0 when the platform
+    /// could not report the stack bounds; the unsigned comparison
+    /// then never triggers. Only scratch registers are used, so
+    /// argument registers survive.
+    fn emit_stack_check(&mut self, saved_words: usize, out: &mut String) {
+        let needed = self.frame_size + (saved_words + 2) * 8 + 64;
+        let ok = self.label("stack_ok");
+        out.push_str(&format!("    lea rax, [rsp - {}]\n", needed));
+        out.push_str("    cmp rax, [rip + ___nexa_stack_limit]\n");
+        out.push_str(&format!("    jae {}\n", ok));
+        out.push_str("    sub rsp, 8\n");
+        out.push_str("    lea rdi, [rip + .Lerr_stack_overflow]\n");
+        out.push_str("    mov rsi, 36\n");
+        out.push_str("    call ___nexa_runtime_error\n");
+        out.push_str(&format!("{}:\n", ok));
+    }
+
     fn gen_action(
         &mut self,
         name: &Ident,
@@ -292,6 +324,10 @@ impl<'a> GenCtx<'a> {
         let (int_regs_used, float_regs_used) = self.regs_for_slots(&slots);
         self.current_int_regs = int_regs_used.clone();
         self.current_float_regs = float_regs_used.clone();
+        self.emit_stack_check(
+            Self::padded_callee_saved(&int_regs_used).len(),
+            out,
+        );
         let saved = Self::push_callee_saved(&int_regs_used, out);
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
@@ -566,9 +602,10 @@ impl<'a> GenCtx<'a> {
     }
 
     /// Heap-typed frame slots declared in these statements (strings,
-    /// structs and arrays, including nested blocks). UI state slots are
-    /// excluded: they persist across handlers and are released only when
-    /// reassigned, never at exit.
+    /// structs and arrays, including nested blocks). UI `state`
+    /// declarations never appear in these statements, so state is
+    /// never released here; a top-level (global) variable declared in
+    /// `main`'s statements is released at main's exit.
     fn owned_slots_in_stmts(&self, stmts: &[Stmt]) -> Vec<usize> {
         let mut slots = Vec::new();
         for stmt in stmts {
@@ -578,7 +615,7 @@ impl<'a> GenCtx<'a> {
                     if matches!(
                         self.analyzed.slot_types.get(slot),
                         Some(Type::String) | Some(Type::Struct(_)) | Some(Type::Array(_))
-                    ) && !self.is_state_slot(slot)
+                    )
                     {
                         slots.push(slot);
                     }
@@ -3648,6 +3685,9 @@ ___nexa_print_bool:
 .Lerr_index:
     .ascii "index out of bounds\n"
 .Lerr_index_len = . - .Lerr_index
+.Lerr_stack_overflow:
+    .ascii "stack overflow (recursion too deep)\n"
+.Lerr_stack_overflow_len = . - .Lerr_stack_overflow
 .section __TEXT,__text
 "#
 }

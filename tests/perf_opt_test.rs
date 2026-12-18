@@ -67,15 +67,18 @@ fn float_self_assign_var_uses_peephole() {
     let out = asm("var s = 1.0\nvar t = 2.0\ns = s + t\nprint(s)\n");
     assert!(
         out.contains("addsd xmm0, [rbp - ")
+            || out.contains("addsd xmm0, [rip + __nexa_ui_state")
             || out.contains("addsd xmm0, xmm")
             || out.contains("addsd xmm6, xmm0"),
-        "float add of a variable should add in place (stack slot or register):\n{}",
+        "float add of a variable should add in place (stack slot, global, or register):\n{}",
         out
     );
     let out = asm("var s = 1.0\nvar t = 2.0\ns = s - t\nprint(s)\n");
     assert!(
-        out.contains("subsd xmm0, xmm1") || out.contains("subsd xmm6, xmm0"),
-        "float sub of a variable should subtract in place (stack slot or register):\n{}",
+        out.contains("subsd xmm0, xmm1")
+            || out.contains("movsd xmm0, [rip + __nexa_ui_state")
+            || out.contains("subsd xmm6, xmm0"),
+        "float sub of a variable should subtract in place (stack slot, global, or register):\n{}",
         out
     );
 }

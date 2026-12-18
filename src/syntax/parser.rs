@@ -3,10 +3,29 @@ use crate::span::Span;
 use crate::syntax::ast::*;
 use crate::syntax::token::{Token, TokenKind};
 
+/// How deeply expressions and blocks may nest syntactically
+/// (parentheses, unary operators, call arguments, nested blocks and
+/// UI components). The parser is recursive, so without a bound a
+/// generated or pasted program like `((((...))))` overflows the
+/// compiler's own stack and aborts instead of reporting an error.
+/// 512 levels is far beyond hand-written code.
+const MAX_NESTING_DEPTH: usize = 512;
+
+/// How deep the finished syntax tree may be. Left-associative chains
+/// (`1 + 1 + 1 + ...`, `a[0][0][0]...`) are parsed iteratively, so
+/// they do not hit the nesting bound above, but the analyzer and the
+/// backends walk the tree recursively. Compilation runs on a large
+/// stack (see `with_compiler_stack` in lib.rs), which handles this
+/// depth comfortably; beyond it the program is rejected with a
+/// diagnostic instead of aborting the compiler.
+const MAX_TREE_DEPTH: usize = 10_000;
+
 pub struct Parser<'a> {
     file_name: &'a str,
     tokens: Vec<Token>,
     cursor: usize,
+    /// Current syntactic nesting depth (see MAX_NESTING_DEPTH).
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -15,6 +34,7 @@ impl<'a> Parser<'a> {
             file_name,
             tokens,
             cursor: 0,
+            depth: 0,
         }
     }
 
@@ -57,8 +77,17 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
         }
 
-        let end_span = self.previous_span();
+        // An empty program (or only comments/newlines) has no previous
+        // token; its span is just the start. It is a valid program
+        // that does nothing.
+        let end_span = if statements.is_empty() {
+            start_span
+        } else {
+            self.previous_span()
+        };
         let full_span = start_span.to(end_span);
+
+        self.check_tree_depth(&statements)?;
 
         Ok(Program {
             sources: vec![self.file_name.to_string(); statements.len()],
@@ -292,6 +321,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Block, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_block_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, Diagnostic> {
         self.skip_newlines();
         let lbrace = self.expect(&TokenKind::LBrace, "Expected '{' to start block.")?;
         self.skip_newlines();
@@ -486,6 +522,13 @@ impl<'a> Parser<'a> {
     /// `if cond { items } else { items }` / `else if cond { items }`
     /// inside the UI tree (conditional rendering).
     fn parse_ui_if(&mut self) -> Result<UiComponent, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_ui_if_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_ui_if_inner(&mut self) -> Result<UiComponent, Diagnostic> {
         let if_tok = self.advance(); // `if`
         let cond = self.parse_expression(0)?;
         self.skip_newlines();
@@ -542,6 +585,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_ui_component(&mut self) -> Result<UiComponent, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_ui_component_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_ui_component_inner(&mut self) -> Result<UiComponent, Diagnostic> {
         let name_tok = self.advance();
         let name = match &name_tok.kind {
             TokenKind::Ident(n) => n.clone(),
@@ -840,6 +890,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_expression_inner(min_precedence);
+        self.leave();
+        result
+    }
+
+    fn parse_expression_inner(&mut self, min_precedence: u8) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_unary()?;
 
         loop {
@@ -864,6 +921,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_unary_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<Expr, Diagnostic> {
         if self.match_token(&TokenKind::Minus) {
             let op_span = self.previous_span();
             let expr = self.parse_unary()?;
@@ -1102,6 +1166,236 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Enter one level of syntactic nesting, rejecting programs
+    /// nested past MAX_NESTING_DEPTH with a diagnostic instead of
+    /// overflowing the compiler's stack.
+    fn enter(&mut self) -> Result<(), Diagnostic> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            self.depth -= 1;
+            return Err(Diagnostic::error(
+                "Syntax Error",
+                self.file_name,
+                self.current_span(),
+                format!(
+                    "This program is nested too deeply (over {} levels).",
+                    MAX_NESTING_DEPTH
+                ),
+                Some(
+                    "Split the expression or block into smaller pieces,                      for example with intermediate variables."
+                        .into(),
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Reject a syntax tree deeper than MAX_TREE_DEPTH. Iterative
+    /// (explicit stack), because measuring a deep tree recursively
+    /// would overflow on exactly the programs this exists to catch.
+    fn check_tree_depth(&self, statements: &[Stmt]) -> Result<(), Diagnostic> {
+        enum Node<'a> {
+            Stmt(&'a Stmt),
+            Expr(&'a Expr),
+            Block(&'a Block),
+            UiApp(&'a UiApp),
+            UiItem(&'a UiItem),
+            UiComponent(&'a UiComponent),
+        }
+        fn node_span(node: &Node) -> Span {
+            match node {
+                Node::Stmt(stmt) => stmt.span(),
+                Node::Expr(expr) => expr.span(),
+                Node::Block(block) => block.span,
+                Node::UiApp(app) => app.span,
+                Node::UiComponent(comp) => comp.span(),
+                Node::UiItem(item) => match item {
+                    UiItem::Property(prop) => prop.span,
+                    UiItem::Component(comp) => comp.span(),
+                    UiItem::EventHandler(handler) => handler.span,
+                    UiItem::ChangeHandler(handler) => handler.span,
+                },
+            }
+        }
+        let mut stack: Vec<(Node, usize)> =
+            statements.iter().map(|stmt| (Node::Stmt(stmt), 1)).collect();
+        while let Some((node, depth)) = stack.pop() {
+            if depth > MAX_TREE_DEPTH {
+                return Err(Diagnostic::error(
+                    "Syntax Error",
+                    self.file_name,
+                    node_span(&node),
+                    format!(
+                        "This program is nested too deeply (over {} levels).",
+                        MAX_TREE_DEPTH
+                    ),
+                    Some(
+                        "Split the expression into smaller pieces,                          for example with intermediate variables."
+                            .into(),
+                    ),
+                ));
+            }
+            let child = depth + 1;
+            match node {
+                Node::Stmt(stmt) => match stmt {
+                    Stmt::Let { value, .. }
+                    | Stmt::Var { value, .. }
+                    | Stmt::Const { value, .. } => stack.push((Node::Expr(value), child)),
+                    Stmt::Assign { target, value, .. } => {
+                        stack.push((Node::Expr(target), child));
+                        stack.push((Node::Expr(value), child));
+                    }
+                    Stmt::Action { body, .. } => stack.push((Node::Block(body), child)),
+                    Stmt::If {
+                        condition,
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        stack.push((Node::Expr(condition), child));
+                        stack.push((Node::Block(then_branch), child));
+                        if let Some(block) = else_branch {
+                            stack.push((Node::Block(block), child));
+                        }
+                    }
+                    Stmt::While { condition, body, .. } => {
+                        stack.push((Node::Expr(condition), child));
+                        stack.push((Node::Block(body), child));
+                    }
+                    Stmt::Repeat { count, body, .. } => {
+                        stack.push((Node::Expr(count), child));
+                        stack.push((Node::Block(body), child));
+                    }
+                    Stmt::Return { value, .. } => {
+                        if let Some(value) = value {
+                            stack.push((Node::Expr(value), child));
+                        }
+                    }
+                    Stmt::UiApp { app, .. } => stack.push((Node::UiApp(app), child)),
+                    Stmt::Expr(expr) => stack.push((Node::Expr(expr), child)),
+                    Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+                },
+                Node::Expr(expr) => match expr {
+                    Expr::Unary { expr, .. } => stack.push((Node::Expr(expr), child)),
+                    Expr::Binary { left, right, .. } => {
+                        stack.push((Node::Expr(left), child));
+                        stack.push((Node::Expr(right), child));
+                    }
+                    Expr::Call { args, .. } => {
+                        for arg in args {
+                            stack.push((Node::Expr(arg), child));
+                        }
+                    }
+                    Expr::StructLit { fields, .. } => {
+                        for (_, value) in fields {
+                            stack.push((Node::Expr(value), child));
+                        }
+                    }
+                    Expr::Field { base, .. } => stack.push((Node::Expr(base), child)),
+                    Expr::Array { elements, .. } => {
+                        for element in elements {
+                            stack.push((Node::Expr(element), child));
+                        }
+                    }
+                    Expr::Index { base, index, .. } => {
+                        stack.push((Node::Expr(base), child));
+                        stack.push((Node::Expr(index), child));
+                    }
+                    Expr::Literal { .. } | Expr::Variable { .. } => {}
+                },
+                Node::Block(block) => {
+                    for stmt in &block.statements {
+                        stack.push((Node::Stmt(stmt), child));
+                    }
+                }
+                Node::UiApp(app) => {
+                    for state in &app.states {
+                        stack.push((Node::Expr(&state.value), child));
+                    }
+                    if let Some(window) = &app.window {
+                        for item in &window.items {
+                            stack.push((Node::UiItem(item), child));
+                        }
+                    }
+                }
+                Node::UiItem(item) => match item {
+                    UiItem::Property(prop) => {
+                        for arg in &prop.args {
+                            stack.push((Node::Expr(arg), child));
+                        }
+                    }
+                    UiItem::Component(comp) => {
+                        stack.push((Node::UiComponent(comp), child))
+                    }
+                    UiItem::EventHandler(handler) => {
+                        stack.push((Node::Block(&handler.body), child))
+                    }
+                    UiItem::ChangeHandler(handler) => {
+                        stack.push((Node::Block(&handler.body), child))
+                    }
+                },
+                Node::UiComponent(comp) => match comp {
+                    UiComponent::Layout { items, .. } => {
+                        for item in items {
+                            stack.push((Node::UiItem(item), child));
+                        }
+                    }
+                    UiComponent::Text { value, props, .. } => {
+                        stack.push((Node::Expr(value), child));
+                        for prop in props {
+                            for arg in &prop.args {
+                                stack.push((Node::Expr(arg), child));
+                            }
+                        }
+                    }
+                    UiComponent::Button { label, handler, .. } => {
+                        stack.push((Node::Expr(label), child));
+                        if let Some(handler) = handler {
+                            stack.push((Node::Block(&handler.body), child));
+                        }
+                    }
+                    UiComponent::TextField { bound, handler, .. }
+                    | UiComponent::Checkbox { bound, handler, .. } => {
+                        stack.push((Node::Expr(bound), child));
+                        if let Some(handler) = handler {
+                            stack.push((Node::Block(&handler.body), child));
+                        }
+                    }
+                    UiComponent::Image { source, .. } => {
+                        stack.push((Node::Expr(source), child))
+                    }
+                    UiComponent::ForEach { items, template, .. } => {
+                        stack.push((Node::Expr(items), child));
+                        for item in template {
+                            stack.push((Node::UiItem(item), child));
+                        }
+                    }
+                    UiComponent::If {
+                        cond,
+                        then_items,
+                        else_items,
+                        ..
+                    } => {
+                        stack.push((Node::Expr(cond), child));
+                        for item in then_items.iter().chain(else_items.iter()) {
+                            stack.push((Node::UiItem(item), child));
+                        }
+                    }
+                    UiComponent::Tabs { bound, labels, .. } => {
+                        stack.push((Node::Expr(bound), child));
+                        stack.push((Node::Expr(labels), child));
+                    }
+                    UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
+                },
+            }
+        }
+        Ok(())
+    }
+
     fn match_token(&mut self, kind: &TokenKind) -> bool {
         if self.check(kind) {
             self.advance();
@@ -1142,7 +1436,11 @@ impl<'a> Parser<'a> {
     }
 
     fn previous_token(&self) -> Token {
-        self.tokens.get(self.cursor - 1).unwrap().clone()
+        // Before the first advance there is no previous token; the
+        // current one is the only sensible answer (and indexing with
+        // cursor - 1 would underflow).
+        let index = self.cursor.saturating_sub(1);
+        self.tokens.get(index).unwrap().clone()
     }
 
     fn previous_span(&self) -> Span {

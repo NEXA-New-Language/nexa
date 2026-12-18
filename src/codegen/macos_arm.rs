@@ -134,6 +134,7 @@ impl MacosArmCodeGen {
         main_code.push_str(&format!("    sub sp, sp, #{}\n", ctx.frame_size));
         ctx.emit_zero_frame(&mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str("    bl ___nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
         // Free the strings main owns (its top-level string locals).
         let main_owned_slots = ctx.owned_slots_in_stmts(&analyzed.program.statements);
@@ -177,9 +178,18 @@ impl MacosArmCodeGen {
             data.push_str("    .byte 0\n");
         }
 
+
+        // Top-level variables live in the global state array (shared
+        // with actions), zero-initialized like UI state.
+        let state_bytes = analyzed.slot_types.len().max(1) * 8;
+        let bss = format!(
+            ".section __DATA,__bss\n    .globl ___nexa_ui_state\n    .zerofill __DATA, __bss, ___nexa_ui_state, {}, 3\n",
+            state_bytes
+        );
+
         format!(
-            "{}\n{}\n.text\n{}{}{}\n",
-            rodata, data, runtime_asm(), functions_code, main_code
+            "{}\n{}\n.text\n{}{}{}{}\n",
+            rodata, data, runtime_asm(), functions_code, main_code, bss
         )
     }
 
@@ -293,6 +303,7 @@ impl MacosArmCodeGen {
         main_code.push_str(&format!("    sub sp, sp, #{}\n", ctx.frame_size));
         ctx.emit_zero_frame(&mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
+        main_code.push_str("    bl ___nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
         main_code.push_str("    mov w0, #0\n");
         main_code.push_str(&format!("    add sp, sp, #{}\n", ctx.frame_size));
@@ -684,6 +695,31 @@ impl<'a> GenCtx<'a> {
         }
     }
 
+    /// Stack-overflow guard at an action's entry: if this frame
+    /// (saved registers + frame + slack for calls made from the
+    /// deepest frame) would cross the stack limit `main` recorded
+    /// at startup, report a runtime error instead of segfaulting
+    /// on a guard page. `__nexa_stack_limit` is 0 when the platform
+    /// could not report the stack bounds; the unsigned comparison
+    /// then never triggers. Only scratch registers are used, so
+    /// argument registers survive.
+    fn emit_stack_check(&mut self, saved_words: usize, out: &mut String) {
+        let needed = self.frame_size + (saved_words + 2) * 8 + 64;
+        let ok = self.label("stack_ok");
+        emit_mov_imm(out, "x9", needed as i64);
+        out.push_str("    sub x9, sp, x9\n");
+        out.push_str("    adrp x10, ___nexa_stack_limit@PAGE\n");
+        out.push_str("    add x10, x10, ___nexa_stack_limit@PAGEOFF\n");
+        out.push_str("    ldr x10, [x10]\n");
+        out.push_str("    cmp x9, x10\n");
+        out.push_str(&format!("    b.hs {}\n", ok));
+        out.push_str("    adrp x0, .Lerr_stack_overflow@PAGE\n");
+        out.push_str("    add x0, x0, .Lerr_stack_overflow@PAGEOFF\n");
+        out.push_str("    mov x1, #36\n");
+        out.push_str("    bl ___nexa_runtime_error\n");
+        out.push_str(&format!("{}:\n", ok));
+    }
+
     fn gen_action(
         &mut self,
         name: &Ident,
@@ -707,6 +743,7 @@ impl<'a> GenCtx<'a> {
         self.current_int_regs = int_regs_used.clone();
         self.current_float_regs = float_regs_used.clone();
         let saved = Self::saved_count(&int_regs_used, &float_regs_used);
+        self.emit_stack_check(saved, out);
         Self::push_callee_saved(&int_regs_used, &float_regs_used, out);
         out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
         out.push_str(&format!("    sub sp, sp, #{}\n", self.frame_size));
@@ -967,9 +1004,10 @@ impl<'a> GenCtx<'a> {
     }
 
     /// Heap-typed frame slots declared in these statements (strings,
-    /// structs and arrays, including nested blocks). UI state slots are
-    /// excluded: they persist across handlers and are released only when
-    /// reassigned, never at exit.
+    /// structs and arrays, including nested blocks). UI `state`
+    /// declarations never appear in these statements, so state is
+    /// never released here; a top-level (global) variable declared in
+    /// `main`'s statements is released at main's exit.
     fn owned_slots_in_stmts(&self, stmts: &[Stmt]) -> Vec<usize> {
         let mut slots = Vec::new();
         for stmt in stmts {
@@ -979,7 +1017,7 @@ impl<'a> GenCtx<'a> {
                     if matches!(
                         self.analyzed.slot_types.get(slot),
                         Some(Type::String) | Some(Type::Struct(_)) | Some(Type::Array(_))
-                    ) && !self.is_state_slot(slot)
+                    )
                     {
                         slots.push(slot);
                     }
@@ -4750,6 +4788,9 @@ ___nexa_print_bool:
 .Lerr_index:
     .ascii "index out of bounds\n"
 .Lerr_index_len = . - .Lerr_index
+.Lerr_stack_overflow:
+    .ascii "stack overflow (recursion too deep)\n"
+.Lerr_stack_overflow_len = . - .Lerr_stack_overflow
 .section __TEXT,__text
 "#
 }

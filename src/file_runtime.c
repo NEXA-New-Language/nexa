@@ -9,10 +9,60 @@
  * caller owns them. Arguments are borrowed.
  */
 
+#if defined(__linux__)
+#define _GNU_SOURCE
+#include <pthread.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+
+/* Stack-overflow guard for deep recursion. `main` calls
+ * __nexa_init_stack_limit once at startup; every action prologue
+ * then compares the stack pointer (minus its frame) against
+ * __nexa_stack_limit and reports "stack overflow" instead of
+ * segfaulting when recursion runs out of stack. The limit leaves a
+ * margin below for the error path itself (write + exit) and for
+ * libc calls made from the deepest frame. Zero means "unknown":
+ * the prologue comparison is unsigned, so a zero limit never
+ * triggers and behavior falls back to the pre-guard status quo. */
+uintptr_t __nexa_stack_limit = 0;
+
+void __nexa_init_stack_limit(void) {
+    const uintptr_t margin = 128 * 1024;
+    uintptr_t low = 0;
+#if defined(_WIN32)
+    ULONG_PTR stack_low = 0, stack_high = 0;
+    GetCurrentThreadStackLimits(&stack_low, &stack_high);
+    low = (uintptr_t)stack_low;
+#elif defined(__APPLE__)
+    void *top = pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (top && size > 0) {
+        low = (uintptr_t)top - (uintptr_t)size;
+    }
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) == 0) {
+        void *addr = NULL;
+        size_t size = 0;
+        if (pthread_attr_getstack(&attr, &addr, &size) == 0 && addr && size > 0) {
+            low = (uintptr_t)addr;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+    if (low != 0) {
+        __nexa_stack_limit = low + margin;
+    }
+}
 
 static void *nexa_alloc_block(size_t data_size) {
     char *block = malloc(24 + data_size);

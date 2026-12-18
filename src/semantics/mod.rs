@@ -19,9 +19,12 @@ pub struct AnalyzedProgram {
     pub actions: HashMap<String, Vec<ActionSignature>>,
     /// Which overload each call site resolved to (call span -> overload index).
     pub call_targets: HashMap<Span, usize>,
-    /// Slots of `state` variables declared inside an `app` block. The
-    /// native backend stores these in a global state array instead of the
-    /// stack frame, so handlers and the render function can share them.
+    /// Slots stored in the backend's global state array instead of a
+    /// stack frame: `state` variables declared inside an `app` block
+    /// (shared by handlers and the render function) and top-level
+    /// variables (shared by `main` and every action that reads or
+    /// writes them — a frame slot would be a different location in
+    /// each function).
     pub state_slots: HashSet<usize>,
     /// Struct declarations, by name, in declaration order of their fields.
     /// The native backend uses this to lay out struct values and to emit
@@ -2134,6 +2137,14 @@ impl SemanticAnalyzer {
             ));
         }
         let slot = self.new_slot(ty.clone());
+        if self.scopes.len() == 1 {
+            // A top-level variable is a global: actions read and write
+            // it, so it cannot live in main's stack frame (each action
+            // has its own frame, and the same slot offset there is a
+            // different, uninitialized location). The backend stores
+            // global slots in its global state array, like UI `state`.
+            self.state_slots.insert(slot);
+        }
         self.record_binding(name.span, slot);
         self.scopes
             .last_mut()
