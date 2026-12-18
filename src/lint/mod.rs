@@ -263,7 +263,7 @@ impl Linter {
                 self.walk_expr(right);
             }
             Expr::Call { callee, args, .. } => {
-                if callee.name != "print" && callee.name != "assert" && callee.name != "len" && callee.name != "append" && callee.name != "remove_at" && callee.name != "save_text" && callee.name != "load_text" && callee.name != "split" {
+                if callee.name != "print" && callee.name != "assert" && callee.name != "len" && callee.name != "append" && callee.name != "remove_at" && callee.name != "save_text" && callee.name != "load_text" && callee.name != "split" && callee.name != "now" && callee.name != "today" && callee.name != "format_datetime" && callee.name != "json_escape" && callee.name != "json_has" && callee.name != "json_get_string" && callee.name != "json_get_int" && callee.name != "json_get_float" && callee.name != "json_get_bool" && callee.name != "http_get" && callee.name != "http_post" && callee.name != "http_get_headers" && callee.name != "http_post_headers" && callee.name != "http_status" {
                     if let Some(action) = self.actions.get_mut(&callee.name) {
                         action.used = true;
                     }

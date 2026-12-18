@@ -549,3 +549,214 @@ let x = remove_at(a, 0)
     // variable, not mutating the array's contents in place. Tightening
     // that is a language-wide change, out of scope for UI 1.6.
 }
+
+#[test]
+fn empty_array_grows_by_append() {
+    let out = run_native(
+        "empty_append",
+        r#"
+var xs = []
+print(len(xs))
+append(xs, 1)
+append(xs, 2)
+print(xs[0])
+print(xs[1])
+print(len(xs))
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "0\n1\n2\n2\n");
+}
+
+#[test]
+fn empty_array_of_strings_and_floats() {
+    let out = run_native(
+        "empty_types",
+        r#"
+var words = []
+append(words, "a")
+append(words, "b")
+print(words[1])
+var nums = []
+append(nums, 1.5)
+print(nums[0] + 1.5)
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "b\n3.0\n");
+}
+
+#[test]
+fn empty_array_element_type_from_assignment() {
+    let out = run_native(
+        "empty_assign",
+        r#"
+var xs = []
+xs = [1, 2, 3]
+print(xs[2])
+var ys = []
+var zs = [10, 20]
+ys = zs
+print(ys[0])
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "3\n10\n");
+}
+
+#[test]
+fn empty_arrays_infer_independently() {
+    let out = run_native(
+        "empty_two",
+        r#"
+var a = []
+var b = []
+append(a, 1)
+append(b, "x")
+print(a[0])
+print(b[0])
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "1\nx\n");
+}
+
+#[test]
+fn nested_empty_arrays() {
+    let out = run_native(
+        "empty_nested",
+        r#"
+var xss = []
+append(xss, [1])
+append(xss, [])
+print(len(xss))
+print(xss[0][0])
+var yss = [[]]
+append(yss, [2, 3])
+print(yss[1][1])
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "2\n1\n3\n");
+}
+
+#[test]
+fn empty_array_of_structs() {
+    let out = run_native(
+        "empty_structs",
+        r#"
+struct Todo {
+    title: String,
+    done: Bool,
+}
+var todos = []
+append(todos, Todo { title: "x", done: false })
+print(todos[0].title)
+print(todos[0].done)
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "x\nfalse\n");
+}
+
+#[test]
+fn empty_array_returned_beside_typed_return() {
+    let out = run_native(
+        "empty_return",
+        r#"
+action make(n) {
+    if n > 0 {
+        return [1]
+    }
+    return []
+}
+print(len(make(0)))
+print(make(1)[0])
+"#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout(&out), "0\n1\n");
+}
+
+#[test]
+fn rejects_empty_array_with_unpinned_element_type() {
+    // Nothing ever pins the element type: a clear error at the
+    // literal, not a guess.
+    let result = analyze_source(
+        "test.nexa",
+        r#"
+var xs = []
+print(len(xs))
+"#,
+    );
+    let error = result.expect_err("unpinned empty array must be rejected");
+    assert_eq!(error.kind, "Semantic Error");
+    assert!(
+        error.message.contains("Cannot infer the element type"),
+        "message: {}",
+        error.message
+    );
+    rejects(
+        r#"
+var xs = []
+var ys = []
+append(xs, ys)
+"#,
+    );
+}
+
+#[test]
+fn rejects_conflicting_appends_to_empty_array() {
+    rejects(
+        r#"
+var xs = []
+append(xs, 1)
+append(xs, "a")
+"#,
+    );
+    // An array cannot be its own element type.
+    rejects(
+        r#"
+var xs = []
+append(xs, xs)
+"#,
+    );
+    // Arithmetic on a still-unknown element does not let a later
+    // String append slip through.
+    rejects(
+        r#"
+var xs = []
+var y = xs[0] - xs[0]
+append(xs, "a")
+print(y)
+"#,
+    );
+}

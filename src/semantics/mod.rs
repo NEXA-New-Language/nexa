@@ -61,6 +61,47 @@ struct Variable {
     slot: usize,
 }
 
+/// A check that cannot be decided until an inference variable
+/// (`Type::Unknown`, from an empty array literal) is bound. Recorded
+/// during the main pass and verified once every binding is known, so
+/// e.g. `Text(item)` inside a `ForEach` over a still-empty state list
+/// is checked against the element type a later handler appends.
+enum DeferredCheck {
+    /// The type must end up as one of these (Text() scalars, numeric
+    /// operands).
+    OneOf {
+        ty: Type,
+        allowed: Vec<Type>,
+        span: Span,
+        message: String,
+    },
+    /// The type must not end up as an array or void (print(), ==).
+    NotArrayOrVoid {
+        ty: Type,
+        span: Span,
+        array_message: String,
+        void_message: Option<String>,
+    },
+    /// The type must end up as an array or a string (len()).
+    ArrayOrString { ty: Type, span: Span },
+    /// `base.field` where the base type was still unknown: the base
+    /// must end up as a struct with that field, and the field's type
+    /// must unify with the recorded result type.
+    Field {
+        base: Type,
+        field: String,
+        result: Type,
+        span: Span,
+    },
+    /// `base[index]` where the base type was still unknown: the base
+    /// must end up as an array of the recorded result type.
+    Index {
+        base: Type,
+        result: Type,
+        span: Span,
+    },
+}
+
 pub struct SemanticAnalyzer {
     file_name: String,
     scopes: Vec<HashMap<String, Variable>>,
@@ -76,6 +117,18 @@ pub struct SemanticAnalyzer {
     /// inferring action parameters.
     structs: HashMap<String, StructDef>,
     ret_context: RetContext,
+    /// Bindings for inference variables (`Type::Unknown(id)`), created
+    /// for empty array literals and bound by unification during the
+    /// main pass. Applied to every recorded type before the analyzed
+    /// program is returned.
+    substitutions: HashMap<u32, Type>,
+    /// Next inference-variable id.
+    next_unknown: u32,
+    /// Where each inference variable came from (the `[]` literal), for
+    /// the error when nothing ever pins its element type.
+    unknown_origins: Vec<(u32, Span, String)>,
+    /// Checks deferred until inference variables are bound.
+    deferred_checks: Vec<DeferredCheck>,
 }
 
 impl SemanticAnalyzer {
@@ -90,6 +143,10 @@ impl SemanticAnalyzer {
             state_slots: HashSet::new(),
             structs: HashMap::new(),
             ret_context: RetContext::TopLevel,
+            substitutions: HashMap::new(),
+            next_unknown: 0,
+            unknown_origins: Vec::new(),
+            deferred_checks: Vec::new(),
         }
     }
 
@@ -154,6 +211,10 @@ impl SemanticAnalyzer {
         self.action_seen.clear();
         self.state_slots.clear();
         self.structs.clear();
+        self.substitutions.clear();
+        self.next_unknown = 0;
+        self.unknown_origins.clear();
+        self.deferred_checks.clear();
 
         // A UI application is the whole program (spec section 7), apart from
         // action and struct declarations — which is how an imported helper
@@ -196,7 +257,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" {
                     return (
                         None,
                         vec![self.error(
@@ -258,8 +319,51 @@ impl SemanticAnalyzer {
             }
         }
 
+        // Empty-array element types: verify the deferred checks now
+        // that unification has bound what it can, report any literal
+        // whose element type nothing pinned down, and rewrite every
+        // recorded type so no inference variable reaches codegen.
+        // Skipped when the main pass already failed: the bindings may
+        // be incomplete, and the real errors are already recorded.
+        if errors.is_empty() {
+            if let Err(diag) = self.resolve_deferred_checks() {
+                errors.push(diag);
+            }
+        }
+        if errors.is_empty() {
+            for (id, span, file) in &self.unknown_origins {
+                if Self::contains_unknown(&self.apply(&Type::Unknown(*id))) {
+                    errors.push(Diagnostic::error(
+                        "Semantic Error",
+                        file.clone(),
+                        *span,
+                        "Cannot infer the element type of this empty array.",
+                        Some(
+                            "Append a value to it, e.g. append(xs, 1), or assign an array with elements, e.g. xs = [1]."
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+        }
         let mut analyzed = self.analyzed.take().unwrap();
         analyzed.state_slots = self.state_slots.clone();
+        if errors.is_empty() {
+            for ty in analyzed.expr_types.values_mut() {
+                *ty = self.apply(ty);
+            }
+            for ty in analyzed.slot_types.iter_mut() {
+                *ty = self.apply(ty);
+            }
+            for overloads in analyzed.actions.values_mut() {
+                for signature in overloads {
+                    for param in signature.params.iter_mut() {
+                        *param = self.apply(param);
+                    }
+                    signature.ret = self.apply(&signature.ret);
+                }
+            }
+        }
         (Some(analyzed), errors)
     }
 
@@ -632,7 +736,7 @@ impl SemanticAnalyzer {
                                 Some("Use 'var' when the variable needs reassignment.".into()),
                             ));
                         }
-                        if variable.ty != value_type {
+                        if !self.unify(&variable.ty, &value_type) {
                             return Err(self.type_error(name.span, &variable.ty, &value_type));
                         }
                         self.record_binding(name.span, variable.slot);
@@ -642,6 +746,22 @@ impl SemanticAnalyzer {
                         // binding, so the base variable need not be mutable
                         // (like element assignment through a `let` binding).
                         let base_type = self.analyze_expr(base)?;
+                        if matches!(self.apply(&base_type), Type::Unknown(_)) {
+                            // The base is an element of a still-empty
+                            // array; defer the struct/field check until
+                            // its element type is pinned.
+                            let result = self.fresh_derived_unknown();
+                            self.deferred_checks.push(DeferredCheck::Field {
+                                base: base_type,
+                                field: field.name.clone(),
+                                result: result.clone(),
+                                span: *span,
+                            });
+                            if !self.unify(&result, &value_type) {
+                                return Err(self.type_error(field.span, &result, &value_type));
+                            }
+                            return Ok(());
+                        }
                         let fields = self.struct_fields(&base_type).ok_or_else(|| {
                             self.error(
                                 *span,
@@ -667,7 +787,7 @@ impl SemanticAnalyzer {
                                     None,
                                 )
                             })?;
-                        if field_ty != value_type {
+                        if !self.unify(&field_ty, &value_type) {
                             return Err(self.type_error(field.span, &field_ty, &value_type));
                         }
                     }
@@ -679,8 +799,17 @@ impl SemanticAnalyzer {
                         // binding itself is `let` (only rebinding is
                         // immutable), so no mutability check on the base.
                         let base_type = self.analyze_expr(base)?;
-                        let elem_type = match &base_type {
-                            Type::Array(elem) => (**elem).clone(),
+                        let elem_type = match self.apply(&base_type) {
+                            Type::Array(elem) => *elem,
+                            Type::Unknown(_) => {
+                                let result = self.fresh_derived_unknown();
+                                self.deferred_checks.push(DeferredCheck::Index {
+                                    base: base_type.clone(),
+                                    result: result.clone(),
+                                    span: *span,
+                                });
+                                result
+                            }
                             other => {
                                 return Err(self.error(
                                     *span,
@@ -691,7 +820,7 @@ impl SemanticAnalyzer {
                         };
                         let index_type = self.analyze_expr(index)?;
                         self.require_type(&index_type, &Type::Int, index.span())?;
-                        if elem_type != value_type {
+                        if !self.unify(&elem_type, &value_type) {
                             return Err(self.type_error(value.span(), &elem_type, &value_type));
                         }
                     }
@@ -786,6 +915,19 @@ impl SemanticAnalyzer {
                                 None,
                             ));
                         }
+                        if *ret == Type::Void && Self::contains_unknown(&self.apply(&ty)) {
+                            // The return-type inference could not pin
+                            // an element type from this return alone
+                            // (e.g. the action only ever returns []).
+                            return Err(self.error(
+                                expr.span(),
+                                "Cannot infer the element type of this empty array from the return alone.",
+                                Some(
+                                    "Append a value before returning it, or return an array with elements on another path."
+                                        .into(),
+                                ),
+                            ));
+                        }
                         self.require_type(&ty, ret, expr.span())?;
                     }
                 }
@@ -862,7 +1004,8 @@ impl SemanticAnalyzer {
                 | Type::String
                 | Type::Bool
                 | Type::Struct(_)
-                | Type::Array(_) => {}
+                | Type::Array(_)
+                | Type::Unknown(_) => {}
                 _ => {
                     return Err(self.error(
                         state.value.span(),
@@ -982,7 +1125,14 @@ impl SemanticAnalyzer {
             "width" | "height" | "padding" | "margin" | "spacing" | "font_size" => {
                 expect_args(1, prop, self)?;
                 let ty = self.analyze_expr(&prop.args[0])?;
-                if ty != Type::Int && ty != Type::Float {
+                if matches!(self.apply(&ty), Type::Unknown(_)) {
+                    self.deferred_checks.push(DeferredCheck::OneOf {
+                        ty: ty.clone(),
+                        allowed: vec![Type::Int, Type::Float],
+                        span: prop.args[0].span(),
+                        message: format!("Property '{}' expects a numeric value.", prop.name.name),
+                    });
+                } else if ty != Type::Int && ty != Type::Float {
                     return Err(self.error(
                         prop.args[0].span(),
                         format!(
@@ -1043,8 +1193,16 @@ impl SemanticAnalyzer {
             UiComponent::Layout { items, .. } => self.analyze_ui_items(items, false),
             UiComponent::Text { value, props, .. } => {
                 let ty = self.analyze_expr(value)?;
-                match ty {
+                match self.apply(&ty) {
                     Type::Int | Type::Float | Type::String | Type::Bool => {}
+                    Type::Unknown(_) => {
+                        self.deferred_checks.push(DeferredCheck::OneOf {
+                            ty,
+                            allowed: vec![Type::Int, Type::Float, Type::String, Type::Bool],
+                            span: value.span(),
+                            message: "Text() expects Int, Float, String or Bool.".into(),
+                        });
+                    }
                     _ => {
                         return Err(self.error(
                             value.span(),
@@ -1104,8 +1262,17 @@ impl SemanticAnalyzer {
                 ..
             } => {
                 let items_ty = self.analyze_expr(items)?;
-                let elem_ty = match items_ty {
+                let elem_ty = match self.apply(&items_ty) {
                     Type::Array(elem) => *elem,
+                    Type::Unknown(_) => {
+                        let result = self.fresh_derived_unknown();
+                        self.deferred_checks.push(DeferredCheck::Index {
+                            base: items_ty.clone(),
+                            result: result.clone(),
+                            span: items.span(),
+                        });
+                        result
+                    }
                     _ => {
                         return Err(self.error(
                             items.span(),
@@ -1175,7 +1342,7 @@ impl SemanticAnalyzer {
             UiComponent::Tabs { bound, labels, .. } => {
                 self.check_ui_bound(bound, &Type::String, "Tabs")?;
                 let labels_ty = self.analyze_expr(labels)?;
-                if labels_ty != Type::Array(Box::new(Type::String)) {
+                if !self.unify(&labels_ty, &Type::Array(Box::new(Type::String))) {
                     return Err(self.error(
                         labels.span(),
                         format!(
@@ -1226,7 +1393,7 @@ impl SemanticAnalyzer {
                 None,
             ));
         }
-        if &ty != expected {
+        if !self.unify(&ty, expected) {
             return Err(self.type_error(name.span, expected, &ty));
         }
         self.record_binding(name.span, variable.slot);
@@ -1274,7 +1441,14 @@ impl SemanticAnalyzer {
                 let operand = self.analyze_expr(expr)?;
                 match op {
                     UnaryOp::Negate => {
-                        if operand != Type::Int && operand != Type::Float {
+                        if matches!(self.apply(&operand), Type::Unknown(_)) {
+                            self.deferred_checks.push(DeferredCheck::OneOf {
+                                ty: operand.clone(),
+                                allowed: vec![Type::Int, Type::Float],
+                                span: *span,
+                                message: "Unary '-' requires a numeric value.".into(),
+                            });
+                        } else if operand != Type::Int && operand != Type::Float {
                             return Err(self.error(
                                 *span,
                                 "Unary '-' requires a numeric value.",
@@ -1297,13 +1471,33 @@ impl SemanticAnalyzer {
             } => {
                 let left_type = self.analyze_expr(left)?;
                 let right_type = self.analyze_expr(right)?;
+                let lt = self.apply(&left_type);
+                let rt = self.apply(&right_type);
+                let numeric = |t: &Type| matches!(t, Type::Int | Type::Float);
                 match op {
                     BinaryOp::Add => {
-                        if left_type == Type::String && right_type == Type::String {
+                        if lt == Type::String && rt == Type::String {
                             Type::String
-                        } else if left_type == right_type
-                            && (left_type == Type::Int || left_type == Type::Float)
+                        } else if lt == rt && numeric(&lt) {
+                            lt
+                        } else if matches!(lt, Type::Unknown(_))
+                            && (numeric(&rt) || rt == Type::String)
                         {
+                            self.unify(&left_type, &right_type);
+                            rt
+                        } else if matches!(rt, Type::Unknown(_))
+                            && (numeric(&lt) || lt == Type::String)
+                        {
+                            self.unify(&left_type, &right_type);
+                            lt
+                        } else if matches!(lt, Type::Unknown(_)) && matches!(rt, Type::Unknown(_)) {
+                            self.unify(&left_type, &right_type);
+                            self.deferred_checks.push(DeferredCheck::OneOf {
+                                ty: left_type.clone(),
+                                allowed: vec![Type::Int, Type::Float, Type::String],
+                                span: *span,
+                                message: "Addition requires two values of the same numeric type or two strings.".into(),
+                            });
                             left_type
                         } else {
                             return Err(self.error(
@@ -1314,9 +1508,23 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                        if left_type == right_type
-                            && (left_type == Type::Int || left_type == Type::Float)
-                        {
+                        if lt == rt && numeric(&lt) {
+                            lt
+                        } else if matches!(lt, Type::Unknown(_)) && numeric(&rt) {
+                            self.unify(&left_type, &right_type);
+                            rt
+                        } else if matches!(rt, Type::Unknown(_)) && numeric(&lt) {
+                            self.unify(&left_type, &right_type);
+                            lt
+                        } else if matches!(lt, Type::Unknown(_)) && matches!(rt, Type::Unknown(_)) {
+                            self.unify(&left_type, &right_type);
+                            self.deferred_checks.push(DeferredCheck::OneOf {
+                                ty: left_type.clone(),
+                                allowed: vec![Type::Int, Type::Float],
+                                span: *span,
+                                message: "Arithmetic operation requires matching numeric types."
+                                    .into(),
+                            });
                             left_type
                         } else {
                             return Err(self.error(
@@ -1327,16 +1535,29 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Equal | BinaryOp::NotEqual => {
-                        if matches!(left_type, Type::Array(_))
-                            || matches!(right_type, Type::Array(_))
-                        {
+                        if matches!(lt, Type::Array(_)) || matches!(rt, Type::Array(_)) {
                             return Err(self.error(
                                 *span,
                                 "Arrays cannot be compared with == yet.",
                                 Some("Compare their elements instead, e.g. a[0] == b[0].".into()),
                             ));
                         }
-                        if left_type == right_type && left_type != Type::Void {
+                        if lt == rt && lt != Type::Void {
+                            Type::Bool
+                        } else if matches!(lt, Type::Unknown(_)) && matches!(rt, Type::Unknown(_)) {
+                            self.unify(&left_type, &right_type);
+                            self.deferred_checks.push(DeferredCheck::NotArrayOrVoid {
+                                ty: left_type.clone(),
+                                span: *span,
+                                array_message: "Arrays cannot be compared with == yet.".into(),
+                                void_message: Some(
+                                    "Equality comparison requires matching non-void types.".into(),
+                                ),
+                            });
+                            Type::Bool
+                        } else if (matches!(lt, Type::Unknown(_)) || matches!(rt, Type::Unknown(_)))
+                            && self.unify(&left_type, &right_type)
+                        {
                             Type::Bool
                         } else {
                             return Err(self.error(
@@ -1347,9 +1568,22 @@ impl SemanticAnalyzer {
                         }
                     }
                     BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
-                        if left_type == right_type
-                            && (left_type == Type::Int || left_type == Type::Float)
-                        {
+                        if lt == rt && numeric(&lt) {
+                            Type::Bool
+                        } else if matches!(lt, Type::Unknown(_)) && numeric(&rt) {
+                            self.unify(&left_type, &right_type);
+                            Type::Bool
+                        } else if matches!(rt, Type::Unknown(_)) && numeric(&lt) {
+                            self.unify(&left_type, &right_type);
+                            Type::Bool
+                        } else if matches!(lt, Type::Unknown(_)) && matches!(rt, Type::Unknown(_)) {
+                            self.unify(&left_type, &right_type);
+                            self.deferred_checks.push(DeferredCheck::OneOf {
+                                ty: left_type.clone(),
+                                allowed: vec![Type::Int, Type::Float],
+                                span: *span,
+                                message: "Comparison requires matching numeric types.".into(),
+                            });
                             Type::Bool
                         } else {
                             return Err(self.error(
@@ -1390,6 +1624,14 @@ impl SemanticAnalyzer {
                     if argument_type == Type::Void {
                         return Err(self.error(args[0].span(), "Cannot print a void value.", None));
                     }
+                    if matches!(self.apply(&argument_type), Type::Unknown(_)) {
+                        self.deferred_checks.push(DeferredCheck::NotArrayOrVoid {
+                            ty: argument_type.clone(),
+                            span: args[0].span(),
+                            array_message: "Cannot print an array value.".into(),
+                            void_message: Some("Cannot print a void value.".into()),
+                        });
+                    }
                     if matches!(argument_type, Type::Array(_)) {
                         return Err(self.error(
                             args[0].span(),
@@ -1420,8 +1662,17 @@ impl SemanticAnalyzer {
                         ));
                     }
                     let array_type = self.analyze_expr(&args[0])?;
-                    let elem_ty = match array_type {
-                        Type::Array(elem) => (*elem).clone(),
+                    let elem_ty = match self.apply(&array_type) {
+                        Type::Array(elem) => *elem,
+                        Type::Unknown(_) => {
+                            let result = self.fresh_derived_unknown();
+                            self.deferred_checks.push(DeferredCheck::Index {
+                                base: array_type.clone(),
+                                result: result.clone(),
+                                span: args[0].span(),
+                            });
+                            result
+                        }
                         other => {
                             return Err(self.error(
                                 args[0].span(),
@@ -1434,7 +1685,7 @@ impl SemanticAnalyzer {
                         }
                     };
                     let value_type = self.analyze_expr(&args[1])?;
-                    if value_type != elem_ty {
+                    if !self.unify(&elem_ty, &value_type) {
                         return Err(self.error(
                             args[1].span(),
                             format!(
@@ -1457,8 +1708,15 @@ impl SemanticAnalyzer {
                         ));
                     }
                     let argument_type = self.analyze_expr(&args[0])?;
-                    match argument_type {
+                    match self.apply(&argument_type) {
                         Type::Array(_) | Type::String => Type::Int,
+                        Type::Unknown(_) => {
+                            self.deferred_checks.push(DeferredCheck::ArrayOrString {
+                                ty: argument_type.clone(),
+                                span: args[0].span(),
+                            });
+                            Type::Int
+                        }
                         other => {
                             return Err(self.error(
                                 args[0].span(),
@@ -1488,7 +1746,14 @@ impl SemanticAnalyzer {
                         ));
                     }
                     let array_type = self.analyze_expr(&args[0])?;
-                    if !matches!(array_type, Type::Array(_)) {
+                    if matches!(self.apply(&array_type), Type::Unknown(_)) {
+                        let result = self.fresh_derived_unknown();
+                        self.deferred_checks.push(DeferredCheck::Index {
+                            base: array_type.clone(),
+                            result,
+                            span: args[0].span(),
+                        });
+                    } else if !matches!(array_type, Type::Array(_)) {
                         return Err(self.error(
                             args[0].span(),
                             format!(
@@ -1545,6 +1810,109 @@ impl SemanticAnalyzer {
                     let sep_type = self.analyze_expr(&args[1])?;
                     self.require_type(&sep_type, &Type::String, args[1].span())?;
                     Type::Array(Box::new(Type::String))
+                } else if matches!(
+                    callee.name.as_str(),
+                    "now"
+                        | "today"
+                        | "format_datetime"
+                        | "json_escape"
+                        | "json_has"
+                        | "json_get_string"
+                        | "json_get_int"
+                        | "json_get_float"
+                        | "json_get_bool"
+                        | "http_get"
+                        | "http_post"
+                        | "http_get_headers"
+                        | "http_post_headers"
+                        | "http_status"
+                ) {
+                    // datetime / JSON / HTTP builtins
+                    // (src/file_runtime.c). http_get/http_post return
+                    // the response body ("" on transport failure);
+                    // http_status() is the last request's status,
+                    // 0 when it never completed.
+                    // now() is Unix seconds; today()/format_datetime(ts)
+                    // render in local time. JSON extraction reads the
+                    // top-level object only; a missing key or wrong
+                    // type yields ""/0/0.0/false (json_has tells a
+                    // missing key apart from an empty value).
+                    let (params, ret, example): (Vec<Type>, Type, &str) =
+                        match callee.name.as_str() {
+                            "now" => (vec![], Type::Int, "now()"),
+                            "today" => (vec![], Type::String, "today()"),
+                            "format_datetime" => {
+                                (vec![Type::Int], Type::String, "format_datetime(now())")
+                            }
+                            "json_escape" => {
+                                (vec![Type::String], Type::String, "json_escape(name)")
+                            }
+                            "http_get" => (
+                                vec![Type::String],
+                                Type::String,
+                                "http_get(\"https://example.com\")",
+                            ),
+                            "http_post" => (
+                                vec![Type::String, Type::String],
+                                Type::String,
+                                "http_post(url, body)",
+                            ),
+                            "http_get_headers" => (
+                                vec![
+                                    Type::String,
+                                    Type::Array(Box::new(Type::String)),
+                                ],
+                                Type::String,
+                                "http_get_headers(url, headers)",
+                            ),
+                            "http_post_headers" => (
+                                vec![
+                                    Type::String,
+                                    Type::String,
+                                    Type::Array(Box::new(Type::String)),
+                                ],
+                                Type::String,
+                                "http_post_headers(url, body, headers)",
+                            ),
+                            "http_status" => (vec![], Type::Int, "http_status()"),
+                            "json_has" | "json_get_bool" => (
+                                vec![Type::String, Type::String],
+                                Type::Bool,
+                                "json_has(text, \"name\")",
+                            ),
+                            "json_get_string" => (
+                                vec![Type::String, Type::String],
+                                Type::String,
+                                "json_get_string(text, \"name\")",
+                            ),
+                            "json_get_int" => (
+                                vec![Type::String, Type::String],
+                                Type::Int,
+                                "json_get_int(text, \"age\")",
+                            ),
+                            _ => (
+                                vec![Type::String, Type::String],
+                                Type::Float,
+                                "json_get_float(text, \"score\")",
+                            ),
+                        };
+                    if args.len() != params.len() {
+                        return Err(self.error(
+                            *span,
+                            format!(
+                                "{}() requires exactly {} argument{}.",
+                                callee.name,
+                                params.len(),
+                                if params.len() == 1 { "" } else { "s" }
+                            ),
+                            Some(format!("Example: {}", example)),
+                        ));
+                    }
+                    for (arg, ty) in args.iter().zip(params.iter()) {
+                        let arg_type = self.analyze_expr(arg)?;
+                        self.require_type(&arg_type, ty, arg.span())?;
+                    }
+                    ret
                 } else {
                     let overloads = self.actions.get(&callee.name).cloned().ok_or_else(|| {
                         self.error(
@@ -1578,7 +1946,7 @@ impl SemanticAnalyzer {
                     }
                     for (arg, expected) in args.iter().zip(signature.params.iter()) {
                         let actual = self.analyze_expr(arg)?;
-                        if &actual != expected {
+                        if !self.unify(&actual, expected) {
                             return Err(self.type_error(arg.span(), expected, &actual));
                         }
                     }
@@ -1611,7 +1979,7 @@ impl SemanticAnalyzer {
                         ));
                     }
                     let actual = self.analyze_expr(provided[0])?;
-                    if actual != *decl_ty {
+                    if !self.unify(&actual, decl_ty) {
                         return Err(self.type_error(provided[0].span(), decl_ty, &actual));
                     }
                 }
@@ -1631,6 +1999,19 @@ impl SemanticAnalyzer {
             }
             Expr::Field { base, field, span } => {
                 let base_type = self.analyze_expr(base)?;
+                if matches!(self.apply(&base_type), Type::Unknown(_)) {
+                    // Element of a still-empty array: defer the
+                    // struct/field check until the element type is
+                    // pinned (e.g. by a handler's append).
+                    let result = self.fresh_derived_unknown();
+                    self.deferred_checks.push(DeferredCheck::Field {
+                        base: base_type,
+                        field: field.name.clone(),
+                        result: result.clone(),
+                        span: *span,
+                    });
+                    result
+                } else {
                 let fields = self.struct_fields(&base_type).ok_or_else(|| {
                     self.error(
                         *span,
@@ -1656,15 +2037,18 @@ impl SemanticAnalyzer {
                             None,
                         )
                     })?
+                }
             }
             Expr::Array { elements, span } => {
                 if elements.is_empty() {
-                    return Err(self.error(
-                        *span,
-                        "Cannot infer the element type of an empty array literal.",
-                        Some("Write at least one element, e.g. [0].".into()),
-                    ));
-                }
+                    // The element type is an inference variable: the
+                    // first append, an assignment, or another use
+                    // that pins it binds it by unification. If
+                    // nothing ever does, analysis ends with an error
+                    // at this literal.
+                    let elem = self.fresh_unknown(*span);
+                    Type::Array(Box::new(elem))
+                } else {
                 let mut elem_type = None;
                 for element in elements {
                     let ty = self.analyze_expr(element)?;
@@ -1677,27 +2061,39 @@ impl SemanticAnalyzer {
                     }
                     match &elem_type {
                         None => elem_type = Some(ty),
-                        Some(first) if *first == ty => {}
                         Some(first) => {
-                            return Err(self.error(
-                                element.span(),
-                                format!(
-                                    "Array elements must all have the same type: expected {:?}, found {:?}.",
-                                    first, ty
-                                ),
-                                None,
-                            ));
+                            if !self.unify(first, &ty) {
+                                return Err(self.error(
+                                    element.span(),
+                                    format!(
+                                        "Array elements must all have the same type: expected {:?}, found {:?}.",
+                                        self.apply(first),
+                                        self.apply(&ty)
+                                    ),
+                                    None,
+                                ));
+                            }
                         }
                     }
                 }
                 Type::Array(Box::new(elem_type.unwrap()))
+                }
             }
             Expr::Index {
                 base, index, span, ..
             } => {
                 let base_type = self.analyze_expr(base)?;
-                let elem_type = match &base_type {
-                    Type::Array(elem) => (**elem).clone(),
+                let elem_type = match self.apply(&base_type) {
+                    Type::Array(elem) => *elem,
+                    Type::Unknown(_) => {
+                        let result = self.fresh_derived_unknown();
+                        self.deferred_checks.push(DeferredCheck::Index {
+                            base: base_type.clone(),
+                            result: result.clone(),
+                            span: *span,
+                        });
+                        result
+                    }
                     other => {
                         return Err(self.error(
                             *span,
@@ -1764,8 +2160,258 @@ impl SemanticAnalyzer {
             .find_map(|scope| scope.get(name).cloned())
     }
 
-    fn require_type(&self, actual: &Type, expected: &Type, span: Span) -> Result<(), Diagnostic> {
-        if actual != expected {
+    /// A fresh inference variable for an empty array literal at `span`.
+    fn fresh_unknown(&mut self, span: Span) -> Type {
+        let id = self.next_unknown;
+        self.next_unknown += 1;
+        self.unknown_origins
+            .push((id, span, self.file_name.clone()));
+        Type::Unknown(id)
+    }
+
+    /// An inference variable derived from another one (a field or
+    /// element of a still-unknown value). No origin is recorded: if
+    /// nothing binds it, the empty literal it came from is the error
+    /// worth reporting.
+    fn fresh_derived_unknown(&mut self) -> Type {
+        let id = self.next_unknown;
+        self.next_unknown += 1;
+        Type::Unknown(id)
+    }
+
+    /// Substitute bound inference variables throughout a type.
+    fn apply(&self, ty: &Type) -> Type {
+        match ty {
+            Type::Unknown(id) => match self.substitutions.get(id) {
+                Some(bound) => self.apply(bound),
+                None => ty.clone(),
+            },
+            Type::Array(elem) => Type::Array(Box::new(self.apply(elem))),
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|p| self.apply(p)).collect(),
+                ret: Box::new(self.apply(ret)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn contains_unknown(ty: &Type) -> bool {
+        match ty {
+            Type::Unknown(_) => true,
+            Type::Array(elem) => Self::contains_unknown(elem),
+            Type::Function { params, ret } => {
+                params.iter().any(Self::contains_unknown) || Self::contains_unknown(ret)
+            }
+            _ => false,
+        }
+    }
+
+    fn occurs(id: u32, ty: &Type) -> bool {
+        match ty {
+            Type::Unknown(other) => *other == id,
+            Type::Array(elem) => Self::occurs(id, elem),
+            Type::Function { params, ret } => {
+                params.iter().any(|p| Self::occurs(id, p)) || Self::occurs(id, ret)
+            }
+            _ => false,
+        }
+    }
+
+    /// Unify two types, binding inference variables as needed. This is
+    /// how an empty array's element type gets pinned: `append(xs, 1)`
+    /// unifies the element `Unknown` with `Int`, `xs = ["a"]` unifies
+    /// `Array(Unknown)` with `Array(String)`, and so on. Returns false
+    /// on a genuine mismatch (including binding a variable to a type
+    /// containing itself, e.g. `append(xs, xs)`, or to Void).
+    fn unify(&mut self, a: &Type, b: &Type) -> bool {
+        let a = self.apply(a);
+        let b = self.apply(b);
+        match (&a, &b) {
+            (Type::Unknown(id), Type::Unknown(other)) if id == other => true,
+            (Type::Unknown(id), other) | (other, Type::Unknown(id)) => {
+                if *other == Type::Void || Self::occurs(*id, other) {
+                    false
+                } else {
+                    self.substitutions.insert(*id, other.clone());
+                    true
+                }
+            }
+            (Type::Array(x), Type::Array(y)) => self.unify(x, y),
+            (
+                Type::Function {
+                    params: p1,
+                    ret: r1,
+                },
+                Type::Function {
+                    params: p2,
+                    ret: r2,
+                },
+            ) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(x, y)| self.unify(x, y))
+                    && self.unify(r1, r2)
+            }
+            _ => a == b,
+        }
+    }
+
+    /// Verify the deferred checks against the final bindings. Field
+    /// and index checks can bind further variables (the field's type),
+    /// which can settle other checks, so iterate to a fixpoint.
+    fn resolve_deferred_checks(&mut self) -> Result<(), Diagnostic> {
+        let checks = std::mem::take(&mut self.deferred_checks);
+        for check in &checks {
+            match check {
+                DeferredCheck::OneOf {
+                    ty,
+                    allowed,
+                    span,
+                    message,
+                } => {
+                    let resolved = self.apply(ty);
+                    if !Self::contains_unknown(&resolved) && !allowed.contains(&resolved) {
+                        return Err(self.error(*span, message.clone(), None));
+                    }
+                }
+                DeferredCheck::NotArrayOrVoid {
+                    ty,
+                    span,
+                    array_message,
+                    void_message,
+                } => {
+                    let resolved = self.apply(ty);
+                    if matches!(resolved, Type::Array(_)) {
+                        return Err(self.error(*span, array_message.clone(), None));
+                    }
+                    if resolved == Type::Void {
+                        if let Some(message) = void_message {
+                            return Err(self.error(*span, message.clone(), None));
+                        }
+                    }
+                }
+                DeferredCheck::ArrayOrString { ty, span } => {
+                    let resolved = self.apply(ty);
+                    if !Self::contains_unknown(&resolved)
+                        && !matches!(resolved, Type::Array(_) | Type::String)
+                    {
+                        return Err(self.error(
+                            *span,
+                            format!("len() requires an array or a string, found {:?}.", resolved),
+                            None,
+                        ));
+                    }
+                }
+                DeferredCheck::Field {
+                    base,
+                    field,
+                    result,
+                    span,
+                } => {
+                    let resolved = self.apply(base);
+                    if Self::contains_unknown(&resolved) {
+                        continue;
+                    }
+                    let fields = self.struct_fields(&resolved).ok_or_else(|| {
+                        self.error(
+                            *span,
+                            "Field access requires a struct value.",
+                            Some("Use '.' on a struct value, e.g. `point.x`.".into()),
+                        )
+                    })?;
+                    let field_ty = fields
+                        .iter()
+                        .find(|(n, _)| n == field)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| {
+                            self.error(
+                                *span,
+                                format!(
+                                    "Struct '{}' has no field '{}'.",
+                                    match &resolved {
+                                        Type::Struct(n) => n.clone(),
+                                        _ => unreachable!(),
+                                    },
+                                    field
+                                ),
+                                None,
+                            )
+                        })?;
+                    if !self.unify(result, &field_ty) {
+                        return Err(self.type_error(*span, &field_ty, result));
+                    }
+                }
+                DeferredCheck::Index { base, result, span } => {
+                    let resolved = self.apply(base);
+                    if Self::contains_unknown(&resolved) {
+                        continue;
+                    }
+                    match &resolved {
+                        Type::Array(elem) => {
+                            if !self.unify(result, elem) {
+                                return Err(self.type_error(*span, elem, result));
+                            }
+                        }
+                        other => {
+                            return Err(self.error(
+                                *span,
+                                format!("Cannot index a non-array value of type {:?}.", other),
+                                Some("Indexing needs an array, e.g. a[0].".into()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Field/index bindings above may have settled OneOf checks
+        // that were still unknown on the first pass; re-run those.
+        for check in &checks {
+            if let DeferredCheck::OneOf {
+                ty,
+                allowed,
+                span,
+                message,
+            } = check
+            {
+                let resolved = self.apply(ty);
+                if !Self::contains_unknown(&resolved) && !allowed.contains(&resolved) {
+                    return Err(self.error(*span, message.clone(), None));
+                }
+            }
+            if let DeferredCheck::NotArrayOrVoid {
+                ty,
+                span,
+                array_message,
+                ..
+            } = check
+            {
+                let resolved = self.apply(ty);
+                if matches!(resolved, Type::Array(_)) {
+                    return Err(self.error(*span, array_message.clone(), None));
+                }
+            }
+            if let DeferredCheck::ArrayOrString { ty, span } = check {
+                let resolved = self.apply(ty);
+                if !Self::contains_unknown(&resolved)
+                    && !matches!(resolved, Type::Array(_) | Type::String)
+                {
+                    return Err(self.error(
+                        *span,
+                        format!("len() requires an array or a string, found {:?}.", resolved),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_type(
+        &mut self,
+        actual: &Type,
+        expected: &Type,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.unify(actual, expected) {
             return Err(self.type_error(span, expected, actual));
         }
         Ok(())
@@ -1776,7 +2422,8 @@ impl SemanticAnalyzer {
             span,
             format!(
                 "Type mismatch: expected {:?}, found {:?}.",
-                expected, actual
+                self.apply(expected),
+                self.apply(actual)
             ),
             None,
         )
@@ -2410,16 +3057,54 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
+                    // append/remove_at on a parameter pin it as an
+                    // array (of the appended value's type), so an
+                    // action that only appends to its parameter still
+                    // gets an array signature — which is also what
+                    // lets a call with a still-empty array bind that
+                    // array's element type in the main pass.
+                    // Passing a parameter straight to an HTTP
+                    // builtin pins its type (url/body are String,
+                    // headers is [String]), so a wrapper action
+                    // around http_get_headers still gets a signature.
+                    if matches!(
+                        callee.name.as_str(),
+                        "http_get" | "http_post" | "http_get_headers" | "http_post_headers"
+                    ) {
+                        for (i, arg) in args.iter().enumerate() {
+                            let is_headers = (callee.name == "http_get_headers" && i == 1)
+                                || (callee.name == "http_post_headers" && i == 2);
+                            if let Some(id) =
+                                variable_param(arg).and_then(|n| self.param_id(n))
+                            {
+                                let ty = if is_headers {
+                                    Type::Array(Box::new(Type::String))
+                                } else {
+                                    Type::String
+                                };
+                                self.solver.constrain(id, ty, arg.span());
+                            }
+                        }
+                    }
+                    if (callee.name == "append" || callee.name == "remove_at") && args.len() == 2 {
+                        if let Some(id) = variable_param(&args[0]).and_then(|n| self.param_id(n)) {
+                            self.solver.mark_array(id);
+                            if callee.name == "append" {
+                                if let Some(t) = self.simple_type(&args[1]) {
+                                    self.solver.constrain(
+                                        id,
+                                        Type::Array(Box::new(t)),
+                                        args[0].span(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
                 // Record the call site (once) for the unresolved check.
-                if !self
-                    .resolver
-                    .calls
-                    .iter()
-                    .any(|(s, _, _)| s == span)
-                {
+                if !self.resolver.calls.iter().any(|(s, _, _)| s == span) {
                     self.resolver
                         .calls
                         .push((*span, callee.name.clone(), args.len()));
@@ -2804,8 +3489,13 @@ impl<'a> InferCtx<'a> {
                 _ => None,
             },
             Expr::Call { callee, .. } => match callee.name.as_str() {
-                "len" => Some(Type::Int),
-                "load_text" => Some(Type::String),
+                "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+                "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
+                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+                    Some(Type::String)
+                }
+                "json_has" | "json_get_bool" => Some(Type::Bool),
+                "json_get_float" => Some(Type::Float),
                 "split" => Some(Type::Array(Box::new(Type::String))),
                 _ => None,
             },
@@ -2999,8 +3689,13 @@ fn simple_expr_type(
             _ => None,
         },
         Expr::Call { callee, .. } => match callee.name.as_str() {
-            "len" => Some(Type::Int),
-            "load_text" => Some(Type::String),
+            "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+            "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
+                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+                Some(Type::String)
+            }
+            "json_has" | "json_get_bool" => Some(Type::Bool),
+            "json_get_float" => Some(Type::Float),
             "split" => Some(Type::Array(Box::new(Type::String))),
             _ => None,
         },
@@ -3201,11 +3896,26 @@ fn infer_expr_type(
             if callee.name == "print" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" {
                 return Some(Type::Void);
             }
-            if callee.name == "len" {
+            if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" {
                 return Some(Type::Int);
             }
-            if callee.name == "load_text" {
+            if callee.name == "load_text"
+                || callee.name == "today"
+                || callee.name == "format_datetime"
+                || callee.name == "json_escape"
+                || callee.name == "json_get_string"
+                || callee.name == "http_get"
+                || callee.name == "http_post"
+                || callee.name == "http_get_headers"
+                || callee.name == "http_post_headers"
+            {
                 return Some(Type::String);
+            }
+            if callee.name == "json_has" || callee.name == "json_get_bool" {
+                return Some(Type::Bool);
+            }
+            if callee.name == "json_get_float" {
+                return Some(Type::Float);
             }
             if callee.name == "split" {
                 return Some(Type::Array(Box::new(Type::String)));

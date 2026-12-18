@@ -1252,3 +1252,106 @@ app("Todos") {
 "#,
     );
 }
+
+#[test]
+fn empty_state_list_grows_from_handler_append() {
+    // The dynamic-list shape: state starts empty, ForEach renders it
+    // (before the Button in the tree, so the item type is still
+    // unknown when the template is analyzed), and the handler's
+    // append pins the element type.
+    let out = run_headless(
+        "empty_todos",
+        r#"
+struct Todo {
+    title: String,
+    done: Bool,
+}
+
+app("Todos") {
+    state todos = []
+
+    Window {
+        title("Todos")
+        size(400, 300)
+
+        Column {
+            spacing(8)
+            padding(16)
+
+            ForEach(todo, i in todos) {
+                Row {
+                    Text(todo.title)
+                    Text(todo.done)
+                    Button("Toggle " + todo.title) {
+                        on_click {
+                            todo.done = todo.done == false
+                        }
+                    }
+                    Button("Delete " + todo.title) {
+                        on_click {
+                            remove_at(todos, i)
+                        }
+                    }
+                }
+            }
+
+            Button("Add") {
+                on_click {
+                    append(todos, Todo { title: "New task", done: false })
+                }
+            }
+        }
+    }
+}
+"#,
+        "click Add\nclick Toggle New task\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "empty todos exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let snapshots: Vec<&str> = stdout.split("Window Todos size=400x300").collect();
+    assert_eq!(snapshots.len(), 4, "expected 3 snapshots, got:\n{}", stdout);
+    // Initial: empty list, no items.
+    assert!(!snapshots[1].contains("New task"), "initial:\n{}", stdout);
+    // After Add: the appended item renders.
+    assert!(
+        snapshots[2].contains("Text New task"),
+        "after add:\n{}",
+        stdout
+    );
+    assert!(
+        snapshots[2].contains("Text false"),
+        "after add:\n{}",
+        stdout
+    );
+    // After Toggle: done flips.
+    assert!(
+        snapshots[3].contains("Text true"),
+        "after toggle:\n{}",
+        stdout
+    );
+}
+
+#[test]
+fn rejects_empty_state_list_never_appended() {
+    rejects(
+        r#"
+app("Bad") {
+    state items = []
+
+    Window {
+        title("Bad")
+        size(200, 200)
+
+        ForEach(item, i in items) {
+            Text(item)
+        }
+    }
+}
+"#,
+    );
+}

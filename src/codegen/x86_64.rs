@@ -762,6 +762,7 @@ impl<'a> GenCtx<'a> {
             Type::Struct(name) => format!("Struct_{}", name),
             Type::Array(elem) => format!("Array_{}", Self::type_mangle(elem)),
             Type::Function { .. } => "Function".to_string(),
+            Type::Unknown(_) => unreachable!("unresolved inference variable in codegen"),
         }
     }
 
@@ -1033,7 +1034,7 @@ impl<'a> GenCtx<'a> {
         }
         (matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
             && self.expr_type(expr) == Type::String)
-            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text")
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_get_string" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers")
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
@@ -3478,7 +3479,7 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
-                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" {
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
                     // File builtins (src/file_runtime.c, linked into
                     // every program). Arguments are borrowed; owned
                     // temporaries are released after the call.
@@ -3491,23 +3492,29 @@ impl<'a> GenCtx<'a> {
                         temps.push(temp);
                     }
                     self.spill_float_regs(out);
-                    out.push_str(&format!("    mov rdi, [rbp - {}]\n", temps[0]));
+                    if !temps.is_empty() {
+                        out.push_str(&format!("    mov rdi, [rbp - {}]\n", temps[0]));
+                    }
                     if temps.len() > 1 {
                         out.push_str(&format!("    mov rsi, [rbp - {}]\n", temps[1]));
                     }
+                    if temps.len() > 2 {
+                        out.push_str(&format!("    mov rdx, [rbp - {}]\n", temps[2]));
+                    }
                     out.push_str(&format!("    call __nexa_{}\n", callee.name));
                     self.reload_float_regs(out);
-                    let owned: Vec<usize> = args
+                    let owned: Vec<(usize, Type)> = args
                         .iter()
                         .enumerate()
-                        .filter(|(_, a)| self.owned_heap_type(a).is_some())
-                        .map(|(i, _)| temps[i])
+                        .filter_map(|(i, a)| {
+                            self.owned_heap_type(a).map(|ty| (temps[i], ty))
+                        })
                         .collect();
                     if !owned.is_empty() {
                         out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
-                        for temp in owned {
+                        for (temp, ty) in owned {
                             out.push_str(&format!("    mov rdi, [rbp - {}]\n", temp));
-                            self.emit_release_rdi(&Type::String, out);
+                            self.emit_release_rdi(&ty, out);
                         }
                         out.push_str("    mov rax, [rsp]\n    add rsp, 16\n");
                     }
@@ -3516,7 +3523,15 @@ impl<'a> GenCtx<'a> {
                             out.push_str("    xor eax, eax\n");
                             Type::Void
                         }
-                        "load_text" => Type::String,
+                        "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string" | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => Type::String,
+                        "now" | "json_get_int" | "http_status" => Type::Int,
+                        "json_has" | "json_get_bool" => Type::Bool,
+                        "json_get_float" => {
+                            // The runtime returns the double's bits in
+                            // rax; move them to the float register.
+                            out.push_str("    movq xmm0, rax\n");
+                            Type::Float
+                        }
                         _ => Type::Array(Box::new(Type::String)),
                     };
                 }
