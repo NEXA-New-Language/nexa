@@ -1,0 +1,7 @@
+# Code owners for NEXA.
+# Single-maintainer project for now: everything routes to the owner.
+# As contributors join, split out areas (e.g. /src/codegen/, /examples/)
+# to the people who maintain them. Note: CODEOWNERS only requests
+# reviews; it does not block merging unless the branch ruleset also
+# requires code-owner review.
+* @liushengluntailang-ctrl
