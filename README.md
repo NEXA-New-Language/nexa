@@ -3,15 +3,48 @@
 NEXA is a small, statically checked language that compiles directly to native
 executables. The compiler is written in Rust and emits GNU as Intel-syntax
 assembly; there is no interpreter or bytecode VM in the execution path.
-Version 1.1 targets x86-64 Linux, ARM Linux, Windows x86-64, and Intel Mac.
+Current release: **v1.7.0**. Targets: x86-64 Linux, ARM Linux,
+Windows x86-64, Intel Mac, and Apple Silicon Mac.
+
+[Official site](https://nexa-new-language.github.io/) ·
+[Playground](https://nexa-new-language.github.io/playground.html) ·
+[Discussions](https://github.com/NEXA-New-Language/nexa/discussions) ·
+[Roadmap](https://github.com/orgs/NEXA-New-Language/projects/1) ·
+[Good first issues](https://github.com/NEXA-New-Language/nexa/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+
+## What's new in v1.7.0
+
+- **Packages:** git dependencies plus a curated index
+  (`nexa add math`, `nexa search`), lockfile pinning full commit SHAs.
+- **Empty-array inference:** `var xs = []` works; the element type is
+  inferred from the first `append`/assignment/use.
+- **datetime / JSON builtins:** `now()`, `today()`,
+  `format_datetime(ts)`, `json_has`, `json_get_string/int/float/bool`,
+  `json_escape`.
+- **HTTP builtins with headers:** `http_get`, `http_post`,
+  `http_status`, `http_get_headers`, `http_post_headers` (see below).
+- **Critical bug fixes:** globals touched inside actions, empty files,
+  very long expressions, and deep recursion no longer crash silently.
+
+```nexa
+var xs = []
+append(xs, 42)
+print(xs[0])       // 42
+print(today())     // e.g. 2026-12-18 (local timezone)
+
+var api = http_get("https://jsonplaceholder.typicode.com/users/1")
+print(http_status())                  // 200
+print(json_get_string(api, "name"))   // Leanne Graham
+```
 
 ## Requirements
 
 - Rust 1.85 or newer (the dependency graph uses edition 2024).
 - A C toolchain (`cc`, assembler, linker) and libc/libm development files.
-- Linux x86-64 to run the compiler. Generated binaries can also target
-  ARM Linux, Windows x86-64, and Intel Mac (see the target sections below);
-  cross-linking needs the matching toolchain.
+- Linux x86-64 to run the compiler from source. Prebuilt compilers are
+  published for all five targets; generated binaries can target ARM
+  Linux, Windows x86-64, Intel Mac, and Apple Silicon Mac (see the
+  target sections below); cross-linking needs the matching toolchain.
 
 ## Installation
 
@@ -27,8 +60,9 @@ verifies its SHA-256 checksum, and installs `nexa` into `~/.cargo/bin`.
 If no prebuilt binary is available yet, it builds from source
 automatically. `./install.sh --from-source` always builds from source.
 Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
-Intel Mac) are on the Releases page; `install.sh` currently only
-downloads the Linux x86-64 one.
+Intel Mac, Apple Silicon Mac) are on the Releases page; `install.sh`
+currently only downloads the Linux x86-64 one. Pin a version with
+`NEXA_VERSION=1.7.0 ./install.sh`.
 
 **From source:**
 
@@ -46,17 +80,18 @@ Push a version tag and the release workflow builds and publishes the
 prebuilt binary:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.7.0
+git push origin v1.7.0
 ```
 
 `.github/workflows/release.yml` builds the release compiler, runs the
-full test suite, and uploads the prebuilt binaries for all four targets
+full test suite, and uploads the prebuilt binaries for all five targets
 to the GitHub Release for that tag:
 `nexa-<version>-x86_64-linux.tar.gz`,
 `nexa-<version>-aarch64-linux.tar.gz`,
-`nexa-<version>-x86_64-windows.zip`, and
-`nexa-<version>-x86_64-macos.tar.gz` (each plus its `.sha256`).
+`nexa-<version>-x86_64-windows.zip`,
+`nexa-<version>-x86_64-macos.tar.gz`, and
+`nexa-<version>-aarch64-macos.tar.gz` (each plus its `.sha256`).
 
 ## Build the compiler
 
@@ -74,6 +109,7 @@ nexa check
 nexa lint
 nexa build
 nexa build --release
+nexa build --target aarch64-apple-darwin
 nexa run
 nexa test
 nexa add math
@@ -237,9 +273,8 @@ reduction is not ported yet (ARM always calls the `__nexa_div` /
 `__nexa_mod` helpers), and UI programs are supported on AArch64 since
 PR #17 (headless UI tests pass under QEMU).
 
-Select the target through the library API
-(`compile_to_binary_for_target(..., Target::Aarch64)`); the CLI
-`--target` flag is not wired yet. Linking uses the cross-compiler in
+Select the target with `nexa build --target aarch64-unknown-linux-gnu`
+(or the library API). Linking uses the cross-compiler in
 `NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) with
 `--sysroot=$NEXA_AARCH64_SYSROOT` when that variable is set. The
 `tests/aarch64_test.rs` suite builds small programs and runs them under
@@ -256,11 +291,12 @@ and the same string/array/struct heap layouts, so programs behave
 identically on Linux and Windows. The first four float variables live in
 xmm6–xmm9, which are callee-saved on Windows (unlike Linux), so they are
 never spilled around calls. The runtime helpers call the MinGW CRT
-instead of raw syscalls. UI programs are not supported on Windows yet.
+instead of raw syscalls. UI programs target Windows x86-64 too
+(UI 1.6), but real Windows windows are not yet verified — UI is
+headless-verified only so far.
 
-Select the target through the library API
-(`compile_to_binary_for_target(..., Target::Win64)`); the CLI
-`--target` flag is not wired yet. Linking uses the cross-compiler in
+Select the target with `nexa build --target x86_64-pc-windows-gnu`
+(or the library API). Linking uses the cross-compiler in
 `NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). The
 `tests/win64_test.rs` suite builds small programs and runs them under
 Wine when the toolchain is present, and passes vacuously otherwise.
@@ -273,11 +309,11 @@ code generation are identical; what changes is the output format: Mach-O
 sections (`__TEXT,__text`, `__TEXT,__const`, `__DATA,__data`) instead of
 ELF ones, every C symbol prefixed with `_` (`_main`, `_printf`,
 `___nexa_runtime_error`), and the runtime helpers calling the macOS libc
-instead of raw syscalls. UI programs are not supported on macOS yet.
+instead of raw syscalls. UI programs are not supported on Intel Mac
+(UI targets Windows x86-64 and Apple Silicon; see below).
 
-Select the target through the library API
-(`compile_to_binary_for_target(..., Target::Macos)`); the CLI
-`--target` flag is not wired yet. Linking uses the compiler command in
+Select the target with `nexa build --target x86_64-apple-darwin`
+(or the library API). Linking uses the compiler command in
 `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`); Zig
 bundles the macOS SDK, so it can assemble and link Mach-O binaries on
 Linux. The `tests/macos_test.rs` suite pins the Mach-O conventions and
@@ -285,6 +321,17 @@ checks that programs link into a valid Mach-O 64-bit x86_64 executable
 when the toolchain is present, and passes vacuously otherwise. Note that
 a Mach-O binary cannot be *run* on Linux — there is no Mac or macOS
 emulator here — so the tests verify assemble + link, not runtime output.
+
+## macOS (Apple Silicon, arm64)
+
+Apple Silicon Macs are the fifth target (`src/codegen/macos_arm.rs`),
+selected with `nexa build --target aarch64-apple-darwin`. Like Intel
+Mac it links through Zig (`zig cc -target aarch64-macos...`, overridable
+via `NEXA_MACOS_ARM_CC`), because the Apple SDK cannot be redistributed
+for use on Linux. UI 1.6 programs target Apple Silicon as well, but
+real Mac windows are not yet verified — headless only so far. ARM
+Windows is not a native target (x86-64 binaries run via Prism
+translation).
 
 ## Structs
 
@@ -350,9 +397,11 @@ print(sum(scores))  // 149
 An array is a heap value with a length header, so `let b = a` aliases the
 same elements (like a struct): writing through one name is visible
 through the other. Arrays cannot be printed or compared with `==`; print
-or compare their elements instead. Empty literals are rejected (the
-element type cannot be inferred), and so are mixed element types. An
-array parameter's element type is inferred from the call site.
+or compare their elements instead. Mixed element types are rejected.
+Empty literals (`var xs = []`) are accepted: the element type is
+inferred from the first `append`, assignment, or use, and an empty
+array whose type is never determined is a clear error. An array
+parameter's element type is inferred from the call site.
 
 ## Modules (import)
 
@@ -373,17 +422,22 @@ An imported file can also hold a UI program's helper actions: a UI program
 may contain the app and action declarations, but no other top-level
 statements. Errors name the file they live in, including imported files.
 
-## NEXA UI 1.0
+## NEXA UI 1.6
 
 A UI program is a whole program: `app("Name") { ... }` is the only
-top-level item. It declares `state` values and exactly one `Window`
-(spec: *NEXA UI Language Specification 1.0*, section 7). State is mutable,
-its type is inferred from the initializer (Int, Float, String or Bool), and
-the UI re-evaluates whenever state changes. Components are `Window`,
-`Column`, `Row`, `Container`, `Text`, `Button`, `TextField`, `Checkbox`,
-`Spacer`, `Divider` and `Image`; common properties are `width`, `height`,
+top-level item. It declares `state` values and exactly one `Window`.
+State is mutable, its type is inferred from the initializer (including
+arrays — `state todos = []` works), and the UI re-evaluates whenever
+state changes. Components are `Window`, `Column`, `Row`, `Container`,
+`Text`, `Button`, `TextField`, `Checkbox`, `Spacer`, `Divider`,
+`Image`, `Tabs`, and `Scroll`, with `ForEach` list rendering and
+conditional rendering; common properties are `width`, `height`,
 `padding`, `margin`, `spacing`, `background` (a `"#RRGGBB"` string),
 `align` and `visible`, plus `title` and `size(w, h)` on `Window` only.
+UI programs can persist text with `save_text` / `load_text` (paths are
+not sandboxed). UI targets Windows x86-64 and Apple Silicon Mac;
+real windows on both are not yet verified (headless-verified only),
+and Intel Mac UI is excluded.
 Events are `on_click { ... }` on `Button` and `on_change(value) { ... }`
 on `TextField` (String) and `Checkbox` (Bool); handler bodies are normal
 NEXA statements, and `TextField`/`Checkbox` must be bound to a `state`
@@ -421,7 +475,7 @@ app("Counter") {
 ```
 
 UI programs compile to native binaries through the same pipeline (see
-`examples/ui_counter.nexa` and `examples/ui_form.nexa`). The backend is a
+`examples/ui_counter.nexa`, `examples/ui_form.nexa`, and `examples/ui_calculator.nexa`). The backend is a
 native UI runtime (`src/ui/runtime.c`), not HTML/CSS/JS and not a browser:
 
 - **Windowed backend (GTK 3):** when a display is available, the binary
@@ -434,6 +488,46 @@ native UI runtime (`src/ui/runtime.c`), not HTML/CSS/JS and not a browser:
   `toggle <checkbox key>`, `help`, `quit` (EOF also exits). Each event
   re-renders, so state changes are visible in the next snapshot. This is
   the backend the tests use.
+
+## Standard builtins
+
+Beyond `print` / `assert` / `len` / `append` / `split`:
+
+- **Files:** `save_text(path, text)`, `load_text(path)` (missing file
+  reads as `""`; paths are not sandboxed).
+- **datetime:** `now()` (Unix seconds), `today()` and
+  `format_datetime(ts)` in the local timezone. Display only — no
+  parsing or arithmetic yet.
+- **JSON:** `json_has(json, key)`, `json_get_string/int/float/bool`,
+  `json_escape(s)`. Top-level object keys only; a missing or
+  wrong-typed value reads as `""` / `0` / `0.0` / `false` (use
+  `json_has` to distinguish).
+- **HTTP:** `http_get(url)`, `http_post(url, body)`, `http_status()`,
+  and `http_get_headers(url, headers)` /
+  `http_post_headers(url, body, headers)` where headers are
+  `[String]` entries like `"Authorization: Bearer ..."`. Transport is
+  the system `curl` executed directly without a shell: http/https
+  only (including redirects), URL credentials rejected, redirect
+  limit 5, timeouts, a 10 MiB body cap, and certificate verification
+  always on. Tokens never appear in argv. Note that curl forwards
+  custom headers such as `X-Api-Key` on cross-host redirects — put
+  secrets in `Authorization`, which curl strips cross-host. HTTP
+  needs `curl` at runtime (absent means `""` / status 0); there is no
+  PUT/DELETE or response-header access yet.
+
+## Known limits
+
+- Real Windows / Mac execution of new code paths is not yet verified
+  (x86-64 Linux verified; aarch64 via QEMU and Windows via Wine in
+  tests, macOS assemble + link). UI windows on Windows / Apple
+  Silicon are headless-verified only; Intel Mac UI is excluded.
+- HTTP depends on the system `curl`; JSON reads top-level keys only;
+  datetime is display-only.
+- Packages need `git` on your machine, exact versions only, and index
+  trust rests on PR review. `save_text` / `load_text` paths are not
+  sandboxed.
+- No enums/pattern matching, generics, break/continue, or map type yet
+  — see the [roadmap](https://github.com/orgs/NEXA-New-Language/projects/1).
 
 ## Native runtime behavior
 
@@ -524,10 +618,11 @@ source into the program (see Modules (import)).
 - `src/syntax`: lexer, tokens, AST, parser.
 - `src/semantics`: scope/type checking and typed analysis output.
 - `src/codegen`: native assembly backends (x86-64 Linux, AArch64,
-  Windows x86-64, Intel Mac) and runtime helpers.
+  Windows x86-64, Intel Mac, Apple Silicon Mac) and runtime helpers.
 - `src/imports.rs`: the `import` loader.
-- `src/ui`: NEXA UI 1.0 support and the native UI runtime (`runtime.c`).
+- `src/ui`: NEXA UI 1.6 support and the native UI runtime (`runtime.c`).
 - `src/project`: manifest, lockfile, dependency resolution, builder, templates.
 - `src/cli`: project command handlers.
-- `examples`: UI examples (`ui_counter.nexa`, `ui_form.nexa`).
+- `examples`: UI examples (`ui_counter.nexa`, `ui_form.nexa`,
+  `ui_calculator.nexa`).
 - `tests`: syntax, semantics, native codegen, manifest, project, and UI tests.
