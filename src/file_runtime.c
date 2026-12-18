@@ -210,7 +210,8 @@ char *__nexa_today(void) {
     }
     int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
-    return nexa_make_string(buf, n > 0 ? (size_t)n : 0);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return nexa_make_string("", 0);
+    return nexa_make_string(buf, (size_t)n);
 }
 
 char *__nexa_format_datetime(int64_t ts) {
@@ -222,7 +223,8 @@ char *__nexa_format_datetime(int64_t ts) {
     int n = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
                      tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
                      tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
-    return nexa_make_string(buf, n > 0 ? (size_t)n : 0);
+    if (n < 0 || (size_t)n >= sizeof(buf)) return nexa_make_string("", 0);
+    return nexa_make_string(buf, (size_t)n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -685,6 +687,19 @@ static int nexa_http_name_is(const char *name, size_t len,
     return 1;
 }
 
+/* Append a fixed literal to the curl config buffer. Returns 0 when
+ * snprintf reports an error or would truncate (its return value is
+ * the would-be length, so adding it unchecked could push `used`
+ * past the buffer -- CodeQL cpp/overflowing-snprintf). */
+static int nexa_http_config_append(char *config, size_t cap,
+                                   size_t *used, const char *text) {
+    if (*used >= cap) return 0;
+    int n = snprintf(config + *used, cap - *used, "%s", text);
+    if (n < 0 || (size_t)n >= cap - *used) return 0;
+    *used += (size_t)n;
+    return 1;
+}
+
 /* Validate the [String] header array and render it as a curl config
  * fragment (one `header = "Name: value"` line per header, with the
  * value's quotes/backslashes escaped for the config parser). Returns
@@ -754,23 +769,33 @@ static char *nexa_http_build_config(char **headers,
         }
         total += name_len + value_len;
         if (total > NEXA_HTTP_MAX_HEADERS_TOTAL) goto invalid;
-        used += (size_t)snprintf(config + used, cap - used,
-                                 "header = \"");
+        if (!nexa_http_config_append(config, cap, &used,
+                                     "header = \"")) {
+            goto invalid;
+        }
         memcpy(config + used, line, name_len);
         used += name_len;
         if (value_len == 0) {
             /* curl sends an empty header for "Name;" ("Name:" would
              * remove it instead). */
-            used += (size_t)snprintf(config + used, cap - used, ";\"\n");
+            if (!nexa_http_config_append(config, cap, &used,
+                                         ";\"\n")) {
+                goto invalid;
+            }
         } else {
-            used += (size_t)snprintf(config + used, cap - used, ": ");
+            if (!nexa_http_config_append(config, cap, &used, ": ")) {
+                goto invalid;
+            }
             for (size_t i = 0; i < value_len; i++) {
                 if (value[i] == '"' || value[i] == '\\') {
                     config[used++] = '\\';
                 }
                 config[used++] = (char)value[i];
             }
-            used += (size_t)snprintf(config + used, cap - used, "\"\n");
+            if (!nexa_http_config_append(config, cap, &used,
+                                         "\"\n")) {
+                goto invalid;
+            }
         }
     }
     config[used] = '\0';
@@ -1141,7 +1166,21 @@ static char *nexa_http_run_curl(const char *url, const char *body,
     if (use_config) {
         /* Windows file names cannot contain a quote, so quoting the
          * temp path (which may contain spaces) is sufficient. */
-        snprintf(cfg_arg, sizeof(cfg_arg), "-K \"%s\" ", cfg_path);
+        int cn = snprintf(cfg_arg, sizeof(cfg_arg), "-K \"%s\" ",
+                          cfg_path);
+        if (cn < 0 || (size_t)cn >= sizeof(cfg_arg)) {
+            CloseHandle(out_read);
+            CloseHandle(out_write);
+            if (body) {
+                CloseHandle(in_read);
+                CloseHandle(in_write);
+            }
+            if (cfg_handle != INVALID_HANDLE_VALUE) {
+                CloseHandle(cfg_handle);
+            }
+            if (cfg_path[0]) DeleteFileA(cfg_path);
+            return NULL;
+        }
     }
     char cmdline[8192];
     int n = snprintf(
