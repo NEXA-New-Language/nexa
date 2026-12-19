@@ -194,6 +194,26 @@ impl Linter {
             Stmt::StructDecl { .. } => {
                 // A struct declaration introduces no variables.
             }
+            Stmt::EnumDecl { .. } => {
+                // An enum declaration introduces no variables.
+            }
+            Stmt::Match { target, arms, .. } => {
+                self.walk_expr(target);
+                for arm in arms {
+                    self.push_scope();
+                    if let crate::syntax::ast::Pattern::Variant { bindings, .. } = &arm.pattern {
+                        for binding in bindings {
+                            if binding.name != "_" {
+                                self.declare(binding, DeclKind::Variable);
+                            }
+                        }
+                    }
+                    for stmt in &arm.body.statements {
+                        self.walk_stmt(stmt);
+                    }
+                    self.pop_scope();
+                }
+            }
             Stmt::Assign { target, value, .. } => {
                 // The target is a write, not a read — except a field or
                 // index target, whose base (and index) are read.
@@ -275,6 +295,11 @@ impl Linter {
             Expr::StructLit { fields, .. } => {
                 for (_, value) in fields {
                     self.walk_expr(value);
+                }
+            }
+            Expr::EnumLit { args, .. } => {
+                for arg in args {
+                    self.walk_expr(arg);
                 }
             }
             Expr::Field { base, .. } => {

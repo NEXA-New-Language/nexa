@@ -428,6 +428,8 @@ impl<'a> Lexer<'a> {
             "action" => TokenKind::Action,
             "import" => TokenKind::Import,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "match" => TokenKind::Match,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,

@@ -30,12 +30,24 @@ pub struct AnalyzedProgram {
     /// The native backend uses this to lay out struct values and to emit
     /// a release helper per struct type.
     pub structs: HashMap<String, StructDef>,
+    /// Enum declarations, by name, variants in declaration order (the
+    /// tag of a variant is its index). The native backend uses this
+    /// to emit the immortal singleton blocks, the print helper and
+    /// the release helper per enum type.
+    pub enums: HashMap<String, EnumDef>,
 }
 
 /// A struct declaration's resolved fields: (field name, field type).
 #[derive(Debug, Clone)]
 pub struct StructDef {
     pub fields: Vec<(String, Type)>,
+    pub span: Span,
+}
+
+/// An enum declaration's variants, in declaration order.
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub variants: Vec<String>,
     pub span: Span,
 }
 
@@ -119,6 +131,12 @@ pub struct SemanticAnalyzer {
     /// struct literal's type and a field access's type are known while
     /// inferring action parameters.
     structs: HashMap<String, StructDef>,
+    /// Enum declarations, by name. Resolved before inference, like
+    /// structs, so an enum value's type is known while inferring
+    /// action parameters. An enum name can never be a value name
+    /// (declaring a variable with an enum's name is an error), which
+    /// is what makes `Screen.List` unambiguous next to field access.
+    enums: HashMap<String, EnumDef>,
     ret_context: RetContext,
     /// Bindings for inference variables (`Type::Unknown(id)`), created
     /// for empty array literals and bound by unification during the
@@ -145,6 +163,7 @@ impl SemanticAnalyzer {
             analyzed: None,
             state_slots: HashSet::new(),
             structs: HashMap::new(),
+            enums: HashMap::new(),
             ret_context: RetContext::TopLevel,
             substitutions: HashMap::new(),
             next_unknown: 0,
@@ -214,6 +233,7 @@ impl SemanticAnalyzer {
         self.action_seen.clear();
         self.state_slots.clear();
         self.structs.clear();
+        self.enums.clear();
         self.substitutions.clear();
         self.next_unknown = 0;
         self.unknown_origins.clear();
@@ -232,7 +252,7 @@ impl SemanticAnalyzer {
         {
             for (i, stmt) in program.statements.iter().enumerate() {
                 if i != app_index
-                    && !matches!(stmt, Stmt::Action { .. } | Stmt::StructDecl { .. })
+                    && !matches!(stmt, Stmt::Action { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. })
                 {
                     self.set_source_file(program, i);
                     return (
@@ -252,7 +272,7 @@ impl SemanticAnalyzer {
         // inferring action parameters. Field types are resolved after all
         // names are collected, so a struct may refer to one declared
         // later in the program.
-        if let Err(diag) = self.resolve_structs(program) {
+        if let Err(diag) = self.resolve_types(program) {
             return (None, vec![diag]);
         }
 
@@ -307,6 +327,7 @@ impl SemanticAnalyzer {
             call_targets: self.call_targets.clone(),
             state_slots: HashSet::new(),
             structs: self.structs.clone(),
+            enums: self.enums.clone(),
         };
         self.analyzed = Some(analyzed);
 
@@ -379,43 +400,185 @@ impl SemanticAnalyzer {
         }
     }
 
-    /// Collect the top-level struct declarations and resolve their field
-    /// types. Names are collected first, so a struct may refer to one
-    /// declared later; a field type that names no known type is an error.
-    fn resolve_structs(&mut self, program: &Program) -> Result<(), Diagnostic> {
-        let mut decls: Vec<(&Ident, &[StructField], Span)> = Vec::new();
+    /// Collect the top-level struct and enum declarations and resolve
+    /// their field types. Names are collected first, so a declaration
+    /// may refer to one declared later; a type name that names no
+    /// known type is an error.
+    ///
+    /// Structs, enums, the built-in types and the reserved names
+    /// `Option`/`Result` share one type namespace: declaring a type
+    /// whose name is already taken is an error at the later
+    /// declaration, naming what took it.
+    fn resolve_types(&mut self, program: &Program) -> Result<(), Diagnostic> {
+        // (name, kind, file) of every type declared so far, in program
+        // order, for the namespace collision messages.
+        let mut declared: Vec<(String, &'static str, String)> = Vec::new();
+        let mut struct_decls: Vec<(&Ident, &[StructField], Span)> = Vec::new();
+        let mut enum_decls: Vec<(&Ident, &[Ident], &[EnumVariant], Span)> = Vec::new();
         for (i, stmt) in program.statements.iter().enumerate() {
-            if let Stmt::StructDecl {
-                name, fields, span,
-            } = stmt
+            let (name, kind) = match stmt {
+                Stmt::StructDecl { name, .. } => (name, "struct"),
+                Stmt::EnumDecl { name, .. } => (name, "enum"),
+                _ => continue,
+            };
+            self.set_source_file(program, i);
+            if matches!(
+                name.name.as_str(),
+                "Int" | "Float" | "String" | "Bool" | "Void"
+            ) {
+                return Err(self.error(
+                    name.span,
+                    format!("The type name '{}' is reserved.", name.name),
+                    Some(format!("Choose another {} name.", kind)),
+                ));
+            }
+            if matches!(name.name.as_str(), "Option" | "Result") {
+                return Err(self.error(
+                    name.span,
+                    format!(
+                        "The name '{}' is reserved for the built-in {} type.",
+                        name.name, name.name
+                    ),
+                    Some(format!("Choose another {} name.", kind)),
+                ));
+            }
+            if kind == "enum" && is_builtin_action(&name.name) {
+                return Err(self.error(
+                    name.span,
+                    format!(
+                        "Enum '{}' has the same name as the built-in action '{}'.",
+                        name.name, name.name
+                    ),
+                    Some("Choose another enum name.".into()),
+                ));
+            }
+            if let Some((_, prev_kind, prev_file)) =
+                declared.iter().find(|(n, _, _)| n == &name.name)
             {
-                self.set_source_file(program, i);
-                if self.structs.contains_key(&name.name) || decls.iter().any(|(n, _, _)| n.name == name.name) {
+                if *prev_kind == kind {
                     return Err(self.error(
                         name.span,
-                        format!("Struct '{}' is already declared.", name.name),
-                        Some("Choose another struct name.".into()),
+                        format!(
+                            "{} '{}' is already declared (in {}).",
+                            capitalize(kind),
+                            name.name,
+                            prev_file
+                        ),
+                        Some(format!("Choose another {} name.", kind)),
                     ));
                 }
-                let mut seen = Vec::new();
-                for field in fields {
-                    if seen.contains(&field.name.name) {
+                return Err(self.error(
+                    name.span,
+                    format!(
+                        "The {} name '{}' is already used by {} {} (in {}).",
+                        kind,
+                        name.name,
+                        if *prev_kind == "enum" { "an" } else { "a" },
+                        prev_kind,
+                        prev_file
+                    ),
+                    Some(format!("Choose another {} name.", kind)),
+                ));
+            }
+            declared.push((name.name.clone(), kind, self.file_name.clone()));
+            match stmt {
+                Stmt::StructDecl { name, fields, span } => {
+                    let mut seen = Vec::new();
+                    for field in fields {
+                        if seen.contains(&field.name.name) {
+                            return Err(self.error(
+                                field.name.span,
+                                format!(
+                                    "Struct '{}' has two fields named '{}'.",
+                                    name.name, field.name.name
+                                ),
+                                None,
+                            ));
+                        }
+                        seen.push(field.name.name.clone());
+                    }
+                    struct_decls.push((name, fields.as_slice(), *span));
+                }
+                Stmt::EnumDecl {
+                    name,
+                    type_params,
+                    variants,
+                    span,
+                } => {
+                    if !type_params.is_empty() {
                         return Err(self.error(
-                            field.name.span,
+                            type_params[0].span,
                             format!(
-                                "Struct '{}' has two fields named '{}'.",
-                                name.name, field.name.name
+                                "Generic enums are not supported yet ('{}' declares type parameters).",
+                                name.name
                             ),
-                            None,
+                            Some("Declare the enum without type parameters for now.".into()),
                         ));
                     }
-                    seen.push(field.name.name.clone());
+                    if variants.is_empty() {
+                        return Err(self.error(
+                            *span,
+                            format!("Enum '{}' declares no variants.", name.name),
+                            Some("Give the enum at least one variant.".into()),
+                        ));
+                    }
+                    let mut seen = Vec::new();
+                    for variant in variants {
+                        if variant.name.name == "_" {
+                            return Err(self.error(
+                                variant.name.span,
+                                "An enum variant cannot be named '_'.".to_string(),
+                                Some("Choose a variant name; '_' is the match wildcard.".into()),
+                            ));
+                        }
+                        if seen.contains(&variant.name.name) {
+                            return Err(self.error(
+                                variant.name.span,
+                                format!(
+                                    "Enum '{}' has two variants named '{}'.",
+                                    name.name, variant.name.name
+                                ),
+                                None,
+                            ));
+                        }
+                        seen.push(variant.name.name.clone());
+                        match &variant.payload {
+                            Some(types) if types.is_empty() => {
+                                return Err(self.error(
+                                    variant.name.span,
+                                    format!(
+                                        "Variant '{}' of enum '{}' carries no payload; write it without parentheses.",
+                                        variant.name.name, name.name
+                                    ),
+                                    Some(format!(
+                                        "Write `{}` instead of `{}()`.",
+                                        variant.name.name, variant.name.name
+                                    )),
+                                ));
+                            }
+                            Some(_) => {
+                                return Err(self.error(
+                                    variant.name.span,
+                                    format!(
+                                        "Variants with payloads are not supported yet ('{}.{}').",
+                                        name.name, variant.name.name
+                                    ),
+                                    Some(
+                                        "Declare payload-less variants for now; payloads arrive in a later slice."
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                    enum_decls.push((name, type_params.as_slice(), variants.as_slice(), *span));
                 }
-                decls.push((name, fields.as_slice(), *span));
+                _ => unreachable!(),
             }
         }
         // Register the names first so field types may refer forward.
-        for (name, _, span) in &decls {
+        for (name, _, span) in &struct_decls {
             self.structs.insert(
                 name.name.clone(),
                 StructDef {
@@ -424,34 +587,74 @@ impl SemanticAnalyzer {
                 },
             );
         }
-        for (name, fields, _) in &decls {
-            let mut resolved = Vec::new();
-            for field in fields.iter() {
-                let ty = self.resolve_type_name(&field.ty_name)?;
-                resolved.push((field.name.name.clone(), ty));
+        for (name, _, variants, span) in &enum_decls {
+            self.enums.insert(
+                name.name.clone(),
+                EnumDef {
+                    variants: variants.iter().map(|v| v.name.name.clone()).collect(),
+                    span: *span,
+                },
+            );
+        }
+        for (i, stmt) in program.statements.iter().enumerate() {
+            if let Stmt::StructDecl { name, fields, .. } = stmt {
+                self.set_source_file(program, i);
+                let mut resolved = Vec::new();
+                for field in fields.iter() {
+                    let ty = self.resolve_type_expr(&field.ty)?;
+                    resolved.push((field.name.name.clone(), ty));
+                }
+                self.structs.get_mut(&name.name).unwrap().fields = resolved;
             }
-            self.structs.get_mut(&name.name).unwrap().fields = resolved;
         }
         Ok(())
     }
 
-    /// A field type name: `Int`, `Float`, `String`, `Bool`, or a struct
-    /// name declared in this program.
-    fn resolve_type_name(&self, ty_name: &Ident) -> Result<Type, Diagnostic> {
-        match ty_name.name.as_str() {
-            "Int" => Ok(Type::Int),
-            "Float" => Ok(Type::Float),
-            "String" => Ok(Type::String),
-            "Bool" => Ok(Type::Bool),
-            other => {
-                if self.structs.contains_key(other) {
-                    Ok(Type::Struct(other.to_string()))
-                } else {
-                    Err(self.error(
-                        ty_name.span,
-                        format!("Unknown type '{}'.", other),
-                        Some("Use Int, Float, String, Bool, or a declared struct name.".into()),
-                    ))
+    /// A type as written in a declaration: `Int`, `Float`, `String`,
+    /// `Bool`, or a struct/enum name declared in this program. Array
+    /// field types and type arguments are parsed but rejected for
+    /// now: whether a struct may hold an array (which would open
+    /// reference cycles) is a separate decision, and generic types
+    /// arrive with Option/Result.
+    fn resolve_type_expr(&self, ty: &TypeExpr) -> Result<Type, Diagnostic> {
+        match ty {
+            TypeExpr::Array { span, .. } => Err(self.error(
+                *span,
+                "Array field types are not supported yet.".to_string(),
+                Some("Use a named type, e.g. Int, String, or a declared struct or enum.".into()),
+            )),
+            TypeExpr::Named { name, args } => {
+                if !args.is_empty() {
+                    return Err(self.error(
+                        name.span,
+                        format!(
+                            "Type arguments are not supported yet ('{}<...>').",
+                            name.name
+                        ),
+                        Some("Write the type without type arguments for now.".into()),
+                    ));
+                }
+                match name.name.as_str() {
+                    "Int" => Ok(Type::Int),
+                    "Float" => Ok(Type::Float),
+                    "String" => Ok(Type::String),
+                    "Bool" => Ok(Type::Bool),
+                    other => {
+                        if self.structs.contains_key(other) {
+                            Ok(Type::Struct(other.to_string()))
+                        } else if self.enums.contains_key(other) {
+                            Ok(Type::Enum(other.to_string(), Vec::new()))
+                        } else {
+                            Err(self.error(
+                                name.span,
+                                format!("Unknown type '{}'.", other),
+                                Some(
+                                    "Use Int, Float, String, Bool, or a declared struct or enum name."
+                                        .into(),
+                                ),
+                            ))
+                        }
+                    }
                 }
             }
         }
@@ -471,7 +674,7 @@ impl SemanticAnalyzer {
         program: &Program,
     ) -> Result<HashMap<String, Vec<ActionSignature>>, Diagnostic> {
         let mut solver = Inference::default();
-        let top_scope = infer_top_scope(program, &self.structs);
+        let top_scope = infer_top_scope(program, &self.structs, &self.enums);
 
         // Group the definitions by name, in definition order: each one is
         // an overload, and its parameters get their own solver entries.
@@ -518,6 +721,7 @@ impl SemanticAnalyzer {
                         solver: &mut solver,
                         resolver: &mut resolver,
                         structs: &self.structs,
+                        enums: &self.enums,
                     };
                     for statement in &body.statements {
                         ctx.walk_stmt(statement);
@@ -534,6 +738,7 @@ impl SemanticAnalyzer {
                         solver: &mut solver,
                         resolver: &mut resolver,
                         structs: &self.structs,
+                        enums: &self.enums,
                     };
                     ctx.walk_stmt(stmt);
                 }
@@ -632,6 +837,7 @@ impl SemanticAnalyzer {
             &solver,
             &resolver.resolved,
             &self.structs,
+            &self.enums,
         )?;
 
         let mut result: HashMap<String, Vec<ActionSignature>> = HashMap::new();
@@ -708,7 +914,7 @@ impl SemanticAnalyzer {
                 self.declare(name, ty, false, *span)?;
             }
             Stmt::StructDecl { name, span, .. } => {
-                // Resolved by resolve_structs before inference; a struct
+                // Resolved by resolve_types before inference; a struct
                 // declaration nested in a block is not supported.
                 if self.scopes.len() != 1 {
                     return Err(self.error(
@@ -721,7 +927,79 @@ impl SemanticAnalyzer {
                     ));
                 }
             }
+            Stmt::EnumDecl { name, span, .. } => {
+                // Resolved by resolve_types before inference; an enum
+                // declaration nested in a block is not supported.
+                if self.scopes.len() != 1 {
+                    return Err(self.error(
+                        *span,
+                        format!("Enum '{}' must be declared at the top level.", name.name),
+                        None,
+                    ));
+                }
+            }
+            Stmt::Match {
+                target,
+                arms,
+                keyword_span,
+                ..
+            } => {
+                self.analyze_match(target, arms, *keyword_span)?;
+            }
             Stmt::Assign { target, value, .. } => {
+                // `Shape.Point = ...` and `Screen = ...`: an enum
+                // variant (or the enum name itself) is not a place.
+                match target {
+                    Expr::EnumLit {
+                        enum_name, variant, ..
+                    } => {
+                        return Err(self.error(
+                            variant.span,
+                            format!(
+                                "Cannot assign to '{}.{}': an enum value is not a variable.",
+                                enum_name.name, variant.name
+                            ),
+                            Some("Assign to a variable holding the enum value instead.".into()),
+                        ));
+                    }
+                    Expr::Field { base, field, .. } => {
+                        if let Expr::Variable { name } = base.as_ref() {
+                            if self.enums.contains_key(&name.name)
+                                && self.lookup_variable(&name.name).is_none()
+                            {
+                                return Err(self.error(
+                                    field.span,
+                                    format!(
+                                        "Cannot assign to '{}.{}': an enum value is not a variable.",
+                                        name.name, field.name
+                                    ),
+                                    Some(
+                                        "Assign to a variable holding the enum value instead."
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Expr::Variable { name } => {
+                        if self.enums.contains_key(&name.name)
+                            && self.lookup_variable(&name.name).is_none()
+                        {
+                            return Err(self.error(
+                                name.span,
+                                format!(
+                                    "Cannot assign to '{}': it is an enum name, not a variable.",
+                                    name.name
+                                ),
+                                Some(format!(
+                                    "Declare a variable first, e.g. var screen = {}.<variant>.",
+                                    name.name
+                                )),
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
                 let value_type = self.analyze_expr(value)?;
                 match target {
                     Expr::Variable { name } => {
@@ -985,6 +1263,300 @@ impl SemanticAnalyzer {
         Ok(())
     }
 
+    /// `match target { Variant { ... } _ { ... } }`: the target must
+    /// be an enum value, every pattern must name a variant of that
+    /// enum, no arm may be duplicated or unreachable, and the arms
+    /// must cover every variant (or end with `_`). Checks run in
+    /// that order, so a typo'd variant is reported before a missing
+    /// one. Arm bodies are analyzed last, in their own scopes.
+    fn analyze_match(
+        &mut self,
+        target: &Expr,
+        arms: &[MatchArm],
+        keyword_span: Span,
+    ) -> Result<(), Diagnostic> {
+        let target_type = self.analyze_expr(target)?;
+        let resolved = self.apply(&target_type);
+        let (enum_name, variants) = match &resolved {
+            Type::Enum(name, _) => {
+                let variants = self
+                    .enums
+                    .get(name)
+                    .map(|d| d.variants.clone())
+                    .unwrap_or_default();
+                (name.clone(), variants)
+            }
+            Type::Unknown(_) => {
+                return Err(self.error(
+                    target.span(),
+                    "Cannot infer the type of this match target.".to_string(),
+                    Some(
+                        "Match on a value whose enum type is known, e.g. a variable assigned an enum value."
+                            .into(),
+                    ),
+                ));
+            }
+            other => {
+                return Err(self.error(
+                    target.span(),
+                    format!("match requires an enum value, found {:?}.", other),
+                    Some("Use if/else for non-enum conditions.".into()),
+                ));
+            }
+        };
+
+        // Pattern validity: qualifier, variant existence, and the
+        // payload-less shape (no bindings, no empty parentheses).
+        for arm in arms {
+            if let Pattern::Variant {
+                qualifier,
+                name,
+                bindings,
+                has_parens,
+                ..
+            } = &arm.pattern
+            {
+                if let Some(qualifier) = qualifier {
+                    if qualifier.name != enum_name {
+                        return Err(self.error(
+                            qualifier.span,
+                            format!(
+                                "This pattern is qualified with '{}', but the match target is {}.",
+                                qualifier.name, enum_name
+                            ),
+                            Some(format!(
+                                "Write the variant bare, e.g. `{}`, or qualify it with {}.",
+                                name.name, enum_name
+                            )),
+                        ));
+                    }
+                }
+                if !variants.contains(&name.name) {
+                    return Err(self.error(
+                        name.span,
+                        format!("Enum '{}' has no variant '{}'.", enum_name, name.name),
+                        Some(format!(
+                            "Variants of {} are: {}.",
+                            enum_name,
+                            variants.join(", ")
+                        )),
+                    ));
+                }
+                if !bindings.is_empty() {
+                    return Err(self.error(
+                        bindings[0].span,
+                        format!(
+                            "Variant '{}.{}' carries no payload to bind.",
+                            enum_name, name.name
+                        ),
+                        Some(format!("Write the pattern as `{}`.", name.name)),
+                    ));
+                }
+                if *has_parens {
+                    return Err(self.error(
+                        name.span,
+                        format!(
+                            "Variant '{}.{}' carries no payload; write the pattern without parentheses.",
+                            enum_name, name.name
+                        ),
+                        Some(format!("Write `{}` instead of `{}()`.", name.name, name.name)),
+                    ));
+                }
+            }
+        }
+
+        // Duplicates and unreachable arms: a variant twice, an arm
+        // after `_`, or a `_` after every variant is already covered.
+        let mut covered: Vec<String> = Vec::new();
+        let mut seen_wildcard = false;
+        for arm in arms {
+            if seen_wildcard {
+                return Err(self.error(
+                    arm.pattern.span(),
+                    "This match arm is unreachable: the '_' arm before it already matches everything."
+                        .to_string(),
+                    Some("Remove this arm, or move '_' to the end.".into()),
+                ));
+            }
+            match &arm.pattern {
+                Pattern::Wildcard { span } => {
+                    if covered.len() == variants.len() {
+                        return Err(self.error(
+                            *span,
+                            "This '_' arm is unreachable: every variant is already covered."
+                                .to_string(),
+                            Some("Remove the '_' arm.".into()),
+                        ));
+                    }
+                    seen_wildcard = true;
+                }
+                Pattern::Variant { name, .. } => {
+                    if covered.contains(&name.name) {
+                        return Err(self.error(
+                            name.span,
+                            format!("Duplicate match arm for variant '{}'.", name.name),
+                            Some("Remove one of the two arms.".into()),
+                        ));
+                    }
+                    covered.push(name.name.clone());
+                }
+            }
+        }
+
+        // Exhaustiveness.
+        if !seen_wildcard {
+            let missing: Vec<&String> = variants
+                .iter()
+                .filter(|v| !covered.contains(v))
+                .collect();
+            if !missing.is_empty() {
+                return Err(self.error(
+                    keyword_span,
+                    format!(
+                        "match is not exhaustive: missing {}.",
+                        missing
+                            .iter()
+                            .map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Some(
+                        "Add an arm for each missing variant, or a '_' arm at the end.".into(),
+                    ),
+                ));
+            }
+        }
+
+        for arm in arms {
+            self.analyze_block(&arm.body)?;
+        }
+        Ok(())
+    }
+
+    /// An enum value `Screen.List` (or the parenthesized form, which
+    /// the parser reads as EnumLit): the enum and variant must exist,
+    /// and a payload-less variant takes no arguments and no empty
+    /// parentheses. Returns the enum type.
+    fn analyze_enum_value(
+        &mut self,
+        enum_name: &Ident,
+        type_args: &[TypeExpr],
+        variant: &Ident,
+        args: &[Expr],
+        has_parens: bool,
+    ) -> Result<Type, Diagnostic> {
+        if matches!(enum_name.name.as_str(), "Option" | "Result") {
+            return Err(self.error(
+                enum_name.span,
+                format!(
+                    "'{}' is reserved for the built-in {} type, which is not available yet.",
+                    enum_name.name, enum_name.name
+                ),
+                None,
+            ));
+        }
+        let def = self.enums.get(&enum_name.name).cloned().ok_or_else(|| {
+            if self.structs.contains_key(&enum_name.name) {
+                self.error(
+                    enum_name.span,
+                    format!(
+                        "'{}' is a struct, not an enum.",
+                        enum_name.name
+                    ),
+                    Some(format!(
+                        "Create a struct value with `{} {{ ... }}`, or declare an enum.",
+                        enum_name.name
+                    )),
+                )
+            } else if self.lookup_variable(&enum_name.name).is_some() {
+                self.error(
+                    enum_name.span,
+                    format!(
+                        "'{}' is a variable; only an enum name may stand before '.{}()'.",
+                        enum_name.name, variant.name
+                    ),
+                    Some("Fields cannot be called. Store the action in a variable first is not supported; call the action by name.".into()),
+                )
+            } else if self.actions.contains_key(&enum_name.name) {
+                self.error(
+                    enum_name.span,
+                    format!(
+                        "'{}' is an action, not an enum.",
+                        enum_name.name
+                    ),
+                    Some(format!("Call it as {}(...).", enum_name.name)),
+                )
+            } else {
+                self.error(
+                    enum_name.span,
+                    format!("Undefined enum '{}'.", enum_name.name),
+                    Some("Declare the enum with `enum Name { ... }` first.".into()),
+                )
+            }
+        })?;
+        if !type_args.is_empty() {
+            return Err(self.error(
+                enum_name.span,
+                format!(
+                    "Enum '{}' takes no type arguments.",
+                    enum_name.name
+                ),
+                Some(format!(
+                    "Write {}.{} without type arguments.",
+                    enum_name.name, variant.name
+                )),
+            ));
+        }
+        if !def.variants.contains(&variant.name) {
+            return Err(self.error(
+                variant.span,
+                format!(
+                    "Enum '{}' has no variant '{}'.",
+                    enum_name.name, variant.name
+                ),
+                Some(format!(
+                    "Variants of {} are: {}.",
+                    enum_name.name,
+                    def.variants.join(", ")
+                )),
+            ));
+        }
+        if !args.is_empty() {
+            // Still analyze the arguments so errors inside them are
+            // not masked, then reject the shape.
+            for arg in args {
+                self.analyze_expr(arg)?;
+            }
+            return Err(self.error(
+                variant.span,
+                format!(
+                    "Variant '{}.{}' carries no payload, but {} argument(s) were given.",
+                    enum_name.name,
+                    variant.name,
+                    args.len()
+                ),
+                Some(format!(
+                    "Write {}.{} without arguments.",
+                    enum_name.name, variant.name
+                )),
+            ));
+        }
+        if has_parens {
+            return Err(self.error(
+                variant.span,
+                format!(
+                    "Variant '{}.{}' carries no payload; write it without parentheses.",
+                    enum_name.name, variant.name
+                ),
+                Some(format!(
+                    "Write {}.{} instead of {}.{}().",
+                    enum_name.name, variant.name, enum_name.name, variant.name
+                )),
+            ));
+        }
+        Ok(Type::Enum(enum_name.name.clone(), Vec::new()))
+    }
+
     // ------------------------------------------------------------------
     // NEXA UI 1.0 semantic analysis (spec sections 3-7).
     // ------------------------------------------------------------------
@@ -1007,13 +1579,14 @@ impl SemanticAnalyzer {
                 | Type::String
                 | Type::Bool
                 | Type::Struct(_)
+                | Type::Enum(_, _)
                 | Type::Array(_)
                 | Type::Unknown(_) => {}
                 _ => {
                     return Err(self.error(
                         state.value.span(),
                         format!(
-                            "state '{}' must start as Int, Float, String, Bool, a struct or an array, found {:?}.",
+                            "state '{}' must start as Int, Float, String, Bool, a struct, an enum or an array, found {:?}.",
                             state.name.name, ty
                         ),
                         None,
@@ -1197,19 +1770,22 @@ impl SemanticAnalyzer {
             UiComponent::Text { value, props, .. } => {
                 let ty = self.analyze_expr(value)?;
                 match self.apply(&ty) {
-                    Type::Int | Type::Float | Type::String | Type::Bool => {}
+                    Type::Int | Type::Float | Type::String | Type::Bool | Type::Enum(_, _) => {}
                     Type::Unknown(_) => {
                         self.deferred_checks.push(DeferredCheck::OneOf {
                             ty,
                             allowed: vec![Type::Int, Type::Float, Type::String, Type::Bool],
                             span: value.span(),
-                            message: "Text() expects Int, Float, String or Bool.".into(),
+                            message: "Text() expects Int, Float, String, Bool or an enum.".into(),
                         });
                     }
                     _ => {
                         return Err(self.error(
                             value.span(),
-                            format!("Text() expects Int, Float, String or Bool, found {:?}.", ty),
+                            format!(
+                                "Text() expects Int, Float, String, Bool or an enum, found {:?}.",
+                                ty
+                            ),
                             None,
                         ));
                     }
@@ -1421,6 +1997,62 @@ impl SemanticAnalyzer {
         Ok(())
     }
 
+    /// Field access on a value whose base type is known: structs
+    /// only, with the empty-array element case deferred until the
+    /// element type is pinned.
+    fn analyze_field_access(
+        &mut self,
+        base_type: &Type,
+        field: &Ident,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        if matches!(self.apply(base_type), Type::Unknown(_)) {
+            let result = self.fresh_derived_unknown();
+            self.deferred_checks.push(DeferredCheck::Field {
+                base: base_type.clone(),
+                field: field.name.clone(),
+                result: result.clone(),
+                span,
+            });
+            return Ok(result);
+        }
+        if let Type::Enum(name, _) = self.apply(base_type) {
+            return Err(self.error(
+                span,
+                format!(
+                    "Enum '{}' values have no fields ('.{}').",
+                    name, field.name
+                ),
+                Some("Use match to branch on the variant.".into()),
+            ));
+        }
+        let fields = self.struct_fields(base_type).ok_or_else(|| {
+            self.error(
+                span,
+                "Field access requires a struct value.".to_string(),
+                Some("Use '.' on a struct value, e.g. `point.x`.".into()),
+            )
+        })?;
+        fields
+            .iter()
+            .find(|(n, _)| n == &field.name)
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| {
+                self.error(
+                    field.span,
+                    format!(
+                        "Struct '{}' has no field '{}'.",
+                        match base_type {
+                            Type::Struct(n) => n.clone(),
+                            _ => unreachable!(),
+                        },
+                        field.name
+                    ),
+                    None,
+                )
+            })
+    }
+
     fn analyze_expr(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         let ty = match expr {
             Expr::Literal { lit, .. } => match lit {
@@ -1430,6 +2062,26 @@ impl SemanticAnalyzer {
                 Literal::Bool(_) => Type::Bool,
             },
             Expr::Variable { name } => {
+                if self.lookup_variable(&name.name).is_none()
+                    && self.enums.contains_key(&name.name)
+                {
+                    return Err(self.error(
+                        name.span,
+                        format!(
+                            "'{}' is an enum name, not a value.",
+                            name.name
+                        ),
+                        Some(format!(
+                            "Write a variant, e.g. {}.{}.",
+                            name.name,
+                            self.enums[&name.name]
+                                .variants
+                                .first()
+                                .cloned()
+                                .unwrap_or_default()
+                        )),
+                    ));
+                }
                 let variable = self.lookup_variable(&name.name).ok_or_else(|| {
                     self.error(
                         name.span,
@@ -1918,11 +2570,27 @@ impl SemanticAnalyzer {
                     ret
                 } else {
                     let overloads = self.actions.get(&callee.name).cloned().ok_or_else(|| {
-                        self.error(
-                            callee.span,
-                            format!("Undefined action '{}'.", callee.name),
-                            None,
-                        )
+                        if self.enums.contains_key(&callee.name) {
+                            self.error(
+                                callee.span,
+                                format!("'{}' is an enum, not an action.", callee.name),
+                                Some(format!(
+                                    "Write a variant, e.g. {}.{}.",
+                                    callee.name,
+                                    self.enums[&callee.name]
+                                        .variants
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_default()
+                                )),
+                            )
+                        } else {
+                            self.error(
+                                callee.span,
+                                format!("Undefined action '{}'.", callee.name),
+                                None,
+                            )
+                        }
                     })?;
                     let target = self.call_targets.get(span).copied().ok_or_else(|| {
                         self.error(
@@ -1957,6 +2625,21 @@ impl SemanticAnalyzer {
                 }
             }
             Expr::StructLit { name, fields, span } => {
+                if self.enums.contains_key(&name.name) {
+                    return Err(self.error(
+                        name.span,
+                        format!("'{}' is an enum, not a struct.", name.name),
+                        Some(format!(
+                            "Write a variant, e.g. {}.{}.",
+                            name.name,
+                            self.enums[&name.name]
+                                .variants
+                                .first()
+                                .cloned()
+                                .unwrap_or_default()
+                        )),
+                    ));
+                }
                 let def = self.structs.get(&name.name).cloned().ok_or_else(|| {
                     self.error(
                         name.span,
@@ -2000,46 +2683,65 @@ impl SemanticAnalyzer {
                 }
                 Type::Struct(name.name.clone())
             }
+            Expr::EnumLit {
+                enum_name,
+                type_args,
+                variant,
+                args,
+                has_parens,
+                ..
+            } => self.analyze_enum_value(enum_name, type_args, variant, args, *has_parens)?,
             Expr::Field { base, field, span } => {
-                let base_type = self.analyze_expr(base)?;
-                if matches!(self.apply(&base_type), Type::Unknown(_)) {
-                    // Element of a still-empty array: defer the
-                    // struct/field check until the element type is
-                    // pinned (e.g. by a handler's append).
-                    let result = self.fresh_derived_unknown();
-                    self.deferred_checks.push(DeferredCheck::Field {
-                        base: base_type,
-                        field: field.name.clone(),
-                        result: result.clone(),
-                        span: *span,
-                    });
-                    result
+                // `Screen.List`: a bare enum name before the dot is
+                // an enum value, not a field access. An enum name
+                // can never be a variable, so this is unambiguous.
+                if let Expr::Variable { name } = base.as_ref() {
+                    if self.lookup_variable(&name.name).is_none() {
+                        if self.enums.contains_key(&name.name)
+                            || matches!(name.name.as_str(), "Option" | "Result")
+                        {
+                            self.analyze_enum_value(name, &[], field, &[], false)?
+                        } else if self.structs.contains_key(&name.name) {
+                            return Err(self.error(
+                                name.span,
+                                format!(
+                                    "'{}' is a struct, not a value; it has no field '{}' to read.",
+                                    name.name, field.name
+                                ),
+                                Some(format!(
+                                    "Create a value first, e.g. var p = {} {{ ... }}, then read p.{}.",
+                                    name.name, field.name
+                                )),
+                            ));
+                        } else if self.actions.contains_key(&name.name) {
+                            return Err(self.error(
+                                name.span,
+                                format!(
+                                    "'{}' is an action, not a value; it has no field '{}'.",
+                                    name.name, field.name
+                                ),
+                                Some(format!("Call it as {}(...).", name.name)),
+                            ));
+                        } else {
+                            // Undefined variable: let the ordinary
+                            // path report it.
+                            let base_type = self.analyze_expr(base)?;
+                            return Err(self.error(
+                                *span,
+                                format!(
+                                    "Field access requires a struct value, found {:?}.",
+                                    base_type
+                                ),
+                                None,
+                            ));
+                        }
+                    } else {
+                        let base_type = self.analyze_expr(base)?;
+                        self.analyze_field_access(&base_type, field, *span)?
+                    }
                 } else {
-                let fields = self.struct_fields(&base_type).ok_or_else(|| {
-                    self.error(
-                        *span,
-                        "Field access requires a struct value.",
-                        Some("Use '.' on a struct value, e.g. `point.x`.".into()),
-                    )
-                })?;
-                fields
-                    .iter()
-                    .find(|(n, _)| n == &field.name)
-                    .map(|(_, t)| t.clone())
-                    .ok_or_else(|| {
-                        self.error(
-                            field.span,
-                            format!(
-                                "Struct '{}' has no field '{}'.",
-                                match &base_type {
-                                    Type::Struct(n) => n.clone(),
-                                    _ => unreachable!(),
-                                },
-                                field.name
-                            ),
-                            None,
-                        )
-                    })?
+                    let base_type = self.analyze_expr(base)?;
+                    self.analyze_field_access(&base_type, field, *span)?
                 }
             }
             Expr::Array { elements, span } => {
@@ -2125,6 +2827,20 @@ impl SemanticAnalyzer {
         mutable: bool,
         _span: Span,
     ) -> Result<(), Diagnostic> {
+        // An enum name can never be a value name: `Screen.List`
+        // must stay unambiguous next to field access. (A struct
+        // name may still be a variable name; struct values are
+        // written `Point { ... }`, which cannot be confused.)
+        if self.enums.contains_key(&name.name) {
+            return Err(self.error(
+                name.span,
+                format!(
+                    "Cannot declare a variable named '{}': it is an enum name.",
+                    name.name
+                ),
+                Some("Choose another variable name.".into()),
+            ));
+        }
         if self
             .scopes
             .iter()
@@ -2198,6 +2914,10 @@ impl SemanticAnalyzer {
                 None => ty.clone(),
             },
             Type::Array(elem) => Type::Array(Box::new(self.apply(elem))),
+            Type::Enum(name, args) => Type::Enum(
+                name.clone(),
+                args.iter().map(|a| self.apply(a)).collect(),
+            ),
             Type::Function { params, ret } => Type::Function {
                 params: params.iter().map(|p| self.apply(p)).collect(),
                 ret: Box::new(self.apply(ret)),
@@ -2210,6 +2930,7 @@ impl SemanticAnalyzer {
         match ty {
             Type::Unknown(_) => true,
             Type::Array(elem) => Self::contains_unknown(elem),
+            Type::Enum(_, args) => args.iter().any(Self::contains_unknown),
             Type::Function { params, ret } => {
                 params.iter().any(Self::contains_unknown) || Self::contains_unknown(ret)
             }
@@ -2221,6 +2942,7 @@ impl SemanticAnalyzer {
         match ty {
             Type::Unknown(other) => *other == id,
             Type::Array(elem) => Self::occurs(id, elem),
+            Type::Enum(_, args) => args.iter().any(|a| Self::occurs(id, a)),
             Type::Function { params, ret } => {
                 params.iter().any(|p| Self::occurs(id, p)) || Self::occurs(id, ret)
             }
@@ -2248,6 +2970,11 @@ impl SemanticAnalyzer {
                 }
             }
             (Type::Array(x), Type::Array(y)) => self.unify(x, y),
+            (Type::Enum(n1, a1), Type::Enum(n2, a2)) => {
+                n1 == n2
+                    && a1.len() == a2.len()
+                    && a1.iter().zip(a2.iter()).all(|(x, y)| self.unify(x, y))
+            }
             (
                 Type::Function {
                     params: p1,
@@ -2728,6 +3455,9 @@ struct InferCtx<'a> {
     /// Struct declarations, for resolving a struct literal's type and a
     /// field access's type while inferring parameters.
     structs: &'a HashMap<String, StructDef>,
+    /// Enum declarations, for resolving an enum value's type
+    /// (`Screen.List`) while inferring parameters.
+    enums: &'a HashMap<String, EnumDef>,
 }
 
 impl<'a> InferCtx<'a> {
@@ -2745,7 +3475,43 @@ impl<'a> InferCtx<'a> {
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+            Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {}
+            Stmt::Match { target, arms, .. } => {
+                self.walk_expr(target);
+                // A parameter matched directly, whose patterns name
+                // variants of exactly one enum, is that enum: the
+                // variant set pins the type even with no call site
+                // evidence. Ambiguous variant sets pin nothing; the
+                // main pass then reports the unpinned target.
+                if let Some(id) = variable_param(target).and_then(|n| self.param_id(n)) {
+                    let mut candidates: Vec<&String> = Vec::new();
+                    for (name, def) in self.enums.iter() {
+                        let fits = arms.iter().all(|arm| match &arm.pattern {
+                            Pattern::Wildcard { .. } => true,
+                            Pattern::Variant {
+                                qualifier, name: variant, ..
+                            } => {
+                                qualifier
+                                    .as_ref()
+                                    .map_or(true, |q| &q.name == name)
+                                    && def.variants.contains(&variant.name)
+                            }
+                        });
+                        if fits {
+                            candidates.push(name);
+                        }
+                    }
+                    if candidates.len() == 1 {
+                        let ty = Type::Enum(candidates[0].clone(), Vec::new());
+                        self.solver.constrain(id, ty, target.span());
+                    }
+                }
+                for arm in arms {
+                    for s in &arm.body.statements {
+                        self.walk_stmt(s);
+                    }
+                }
+            }
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
@@ -3248,8 +4014,21 @@ impl<'a> InferCtx<'a> {
                     self.walk_expr(value);
                 }
             }
+            Expr::EnumLit { args, .. } => {
+                for arg in args {
+                    self.walk_expr(arg);
+                }
+            }
             Expr::Field { base, .. } => {
-                self.walk_expr(base);
+                // `Screen.List` is an enum value, not a read of a
+                // variable named Screen.
+                let is_enum_value = matches!(base.as_ref(), Expr::Variable { name }
+                    if self.enums.contains_key(&name.name)
+                        && self.param_id(&name.name).is_none()
+                        && !self.scope.contains_key(&name.name));
+                if !is_enum_value {
+                    self.walk_expr(base);
+                }
             }
             Expr::Index { base, index, .. } => {
                 // `a[i]`: the base is an array, the index is an Int.
@@ -3471,7 +4250,18 @@ impl<'a> InferCtx<'a> {
                 }
             }
             Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
+            Expr::EnumLit { enum_name, .. } => {
+                Some(Type::Enum(enum_name.name.clone(), Vec::new()))
+            }
             Expr::Field { base, field, .. } => {
+                if let Expr::Variable { name } = base.as_ref() {
+                    if self.enums.contains_key(&name.name)
+                        && self.param_id(&name.name).is_none()
+                        && !self.scope.contains_key(&name.name)
+                    {
+                        return Some(Type::Enum(name.name.clone(), Vec::new()));
+                    }
+                }
                 let base_ty = self.simple_type(base)?;
                 match base_ty {
                     Type::Struct(ref n) => self.structs.get(n).and_then(|d| {
@@ -3520,14 +4310,15 @@ impl<'a> InferCtx<'a> {
 fn infer_top_scope(
     program: &Program,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> HashMap<String, Type> {
     let mut scope = HashMap::new();
     // Simple action return types (`return todos` where the local is an
     // array literal), so `state todos = load_todos()` seeds the scope
     // and call sites passing `todos` pin array element types.
-    let action_returns = simple_action_returns(program, structs);
+    let action_returns = simple_action_returns(program, structs, enums);
     let value_type = |value: &Expr, scope: &HashMap<String, Type>| {
-        simple_expr_type(value, scope, structs).or_else(|| match value {
+        simple_expr_type(value, scope, structs, enums).or_else(|| match value {
             Expr::Call { callee, .. } => action_returns.get(&callee.name).cloned(),
             _ => None,
         })
@@ -3561,6 +4352,7 @@ fn infer_top_scope(
 fn simple_action_returns(
     program: &Program,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> HashMap<String, Type> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for stmt in &program.statements {
@@ -3583,6 +4375,7 @@ fn simple_action_returns(
             stmts: &[Stmt],
             scope: &mut HashMap<String, Type>,
             structs: &HashMap<String, StructDef>,
+            enums: &HashMap<String, EnumDef>,
             found: &mut Option<Type>,
             ok: &mut bool,
         ) {
@@ -3591,12 +4384,12 @@ fn simple_action_returns(
                     Stmt::Let { name, value, .. }
                     | Stmt::Var { name, value, .. }
                     | Stmt::Const { name, value, .. } => {
-                        if let Some(t) = simple_expr_type(value, scope, structs) {
+                        if let Some(t) = simple_expr_type(value, scope, structs, enums) {
                             scope.insert(name.name.clone(), t);
                         }
                     }
                     Stmt::Return { value: Some(expr), .. } => {
-                        match simple_expr_type(expr, scope, structs) {
+                        match simple_expr_type(expr, scope, structs, enums) {
                             Some(t) => match found {
                                 None => *found = Some(t),
                                 Some(prev) if *prev == t => {}
@@ -3610,19 +4403,24 @@ fn simple_action_returns(
                         else_branch,
                         ..
                     } => {
-                        scan(&then_branch.statements, scope, structs, found, ok);
+                        scan(&then_branch.statements, scope, structs, enums, found, ok);
                         if let Some(else_branch) = else_branch {
-                            scan(&else_branch.statements, scope, structs, found, ok);
+                            scan(&else_branch.statements, scope, structs, enums, found, ok);
                         }
                     }
                     Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
-                        scan(&body.statements, scope, structs, found, ok);
+                        scan(&body.statements, scope, structs, enums, found, ok);
+                    }
+                    Stmt::Match { arms, .. } => {
+                        for arm in arms {
+                            scan(&arm.body.statements, scope, structs, enums, found, ok);
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        scan(&body.statements, &mut scope, structs, &mut found, &mut ok);
+        scan(&body.statements, &mut scope, structs, enums, &mut found, &mut ok);
         if ok {
             if let Some(t) = found {
                 returns.insert(name.name.clone(), t);
@@ -3640,6 +4438,7 @@ fn simple_expr_type(
     expr: &Expr,
     scope: &HashMap<String, Type>,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> Option<Type> {
     match expr {
         Expr::Literal { lit, .. } => Some(match lit {
@@ -3649,15 +4448,15 @@ fn simple_expr_type(
             Literal::Bool(_) => Type::Bool,
         }),
         Expr::Variable { name } => scope.get(&name.name).cloned(),
-        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope, structs).map(|t| match op {
+        Expr::Unary { op, expr, .. } => simple_expr_type(expr, scope, structs, enums).map(|t| match op {
             UnaryOp::Not => Type::Bool,
             UnaryOp::Negate => t,
         }),
         Expr::Binary {
             left, op, right, ..
         } => {
-            let l = simple_expr_type(left, scope, structs)?;
-            let r = simple_expr_type(right, scope, structs)?;
+            let l = simple_expr_type(left, scope, structs, enums)?;
+            let r = simple_expr_type(right, scope, structs, enums)?;
             if l != r {
                 return None;
             }
@@ -3671,8 +4470,14 @@ fn simple_expr_type(
             }
         }
         Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
+        Expr::EnumLit { enum_name, .. } => Some(Type::Enum(enum_name.name.clone(), Vec::new())),
         Expr::Field { base, field, .. } => {
-            let base_ty = simple_expr_type(base, scope, structs)?;
+            if let Expr::Variable { name } = base.as_ref() {
+                if enums.contains_key(&name.name) && !scope.contains_key(&name.name) {
+                    return Some(Type::Enum(name.name.clone(), Vec::new()));
+                }
+            }
+            let base_ty = simple_expr_type(base, scope, structs, enums)?;
             match base_ty {
                 Type::Struct(ref n) => structs.get(n).and_then(|d| {
                     d.fields
@@ -3686,7 +4491,7 @@ fn simple_expr_type(
         Expr::Array { elements, .. } => {
             let mut elem_type = None;
             for element in elements {
-                let ty = simple_expr_type(element, scope, structs)?;
+                let ty = simple_expr_type(element, scope, structs, enums)?;
                 match &elem_type {
                     None => elem_type = Some(ty),
                     Some(first) if *first == ty => {}
@@ -3695,7 +4500,7 @@ fn simple_expr_type(
             }
             elem_type.map(|t| Type::Array(Box::new(t)))
         }
-        Expr::Index { base, .. } => match simple_expr_type(base, scope, structs)? {
+        Expr::Index { base, .. } => match simple_expr_type(base, scope, structs, enums)? {
             Type::Array(elem) => Some(*elem),
             _ => None,
         },
@@ -3746,6 +4551,43 @@ fn variable_param(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// The built-in action names, which no user action (or enum) may take.
+fn is_builtin_action(name: &str) -> bool {
+    matches!(
+        name,
+        "print"
+            | "assert"
+            | "len"
+            | "append"
+            | "remove_at"
+            | "save_text"
+            | "load_text"
+            | "split"
+            | "now"
+            | "today"
+            | "format_datetime"
+            | "json_escape"
+            | "json_has"
+            | "json_get_string"
+            | "json_get_int"
+            | "json_get_float"
+            | "json_get_bool"
+            | "http_get"
+            | "http_post"
+            | "http_get_headers"
+            | "http_post_headers"
+            | "http_status"
+    )
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 fn is_rrggbb(value: &str) -> bool {
     value.len() == 7
         && value.starts_with('#')
@@ -3771,6 +4613,7 @@ fn infer_return_types(
     solver: &Inference,
     resolved: &HashMap<Span, usize>,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> Result<HashMap<(String, usize), Type>, Diagnostic> {
     let mut ret: HashMap<(String, usize), Option<Type>> = overload_decls
         .iter()
@@ -3781,7 +4624,7 @@ fn infer_return_types(
         let mut changed = false;
         // Top-level variables are visible inside actions, so rebuild their
         // types from the current knowledge each pass.
-        let top_scope = infer_top_scope_for_returns(program, solver, &ret, resolved, structs);
+        let top_scope = infer_top_scope_for_returns(program, solver, &ret, resolved, structs, enums);
         for (name, oi, params, stmt) in overload_decls {
             if let Stmt::Action { body, .. } = stmt {
                 let mut ctx = RetInferCtx {
@@ -3792,6 +4635,7 @@ fn infer_return_types(
                     ret: &mut ret,
                     resolved,
                     structs,
+                    enums,
                     top_scope: &top_scope,
                     scope: HashMap::new(),
                     changed: false,
@@ -3819,6 +4663,7 @@ fn infer_top_scope_for_returns(
     ret: &HashMap<(String, usize), Option<Type>>,
     resolved: &HashMap<Span, usize>,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> HashMap<String, Type> {
     let mut scope = HashMap::new();
     for stmt in &program.statements {
@@ -3829,7 +4674,7 @@ fn infer_top_scope_for_returns(
             _ => continue,
         };
         if let Some(ty) = infer_expr_type(
-            value, "__top", 0, &[], solver, &scope, &scope, ret, resolved, structs,
+            value, "__top", 0, &[], solver, &scope, &scope, ret, resolved, structs, enums,
         ) {
             scope.insert(name.name.clone(), ty);
         }
@@ -3853,6 +4698,7 @@ fn infer_expr_type(
     ret: &HashMap<(String, usize), Option<Type>>,
     resolved: &HashMap<Span, usize>,
     structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
 ) -> Option<Type> {
     match expr {
         Expr::Literal { lit, .. } => Some(match lit {
@@ -3873,17 +4719,17 @@ fn infer_expr_type(
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => Some(Type::Bool),
             UnaryOp::Negate => infer_expr_type(
-                expr, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+                expr, action, overload, params, solver, scope, top_scope, ret, resolved, structs, enums,
             ),
         },
         Expr::Binary {
             left, op, right, ..
         } => {
             let l = infer_expr_type(
-                left, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+                left, action, overload, params, solver, scope, top_scope, ret, resolved, structs, enums,
             )?;
             let r = infer_expr_type(
-                right, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+                right, action, overload, params, solver, scope, top_scope, ret, resolved, structs, enums,
             )?;
             match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
@@ -3942,9 +4788,25 @@ fn infer_expr_type(
                 None
             }
         }
+        Expr::EnumLit { enum_name, .. } => {
+            if enums.contains_key(&enum_name.name) {
+                Some(Type::Enum(enum_name.name.clone(), Vec::new()))
+            } else {
+                None
+            }
+        }
         Expr::Field { base, field, .. } => {
+            if let Expr::Variable { name } = base.as_ref() {
+                if enums.contains_key(&name.name)
+                    && !params.iter().any(|p| p.name == name.name)
+                    && !scope.contains_key(&name.name)
+                    && !top_scope.contains_key(&name.name)
+                {
+                    return Some(Type::Enum(name.name.clone(), Vec::new()));
+                }
+            }
             let base_ty = infer_expr_type(
-                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs, enums,
             )?;
             match &base_ty {
                 Type::Struct(name) => structs.get(name).and_then(|def| {
@@ -3961,7 +4823,7 @@ fn infer_expr_type(
             for element in elements {
                 let ty = infer_expr_type(
                     element, action, overload, params, solver, scope, top_scope, ret, resolved,
-                    structs,
+                    structs, enums,
                 )?;
                 match &elem_type {
                     None => elem_type = Some(ty),
@@ -3973,7 +4835,7 @@ fn infer_expr_type(
         }
         Expr::Index { base, .. } => {
             let base_ty = infer_expr_type(
-                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs,
+                base, action, overload, params, solver, scope, top_scope, ret, resolved, structs, enums,
             )?;
             match base_ty {
                 Type::Array(elem) => Some(*elem),
@@ -3991,6 +4853,7 @@ struct RetInferCtx<'a> {
     ret: &'a mut HashMap<(String, usize), Option<Type>>,
     resolved: &'a HashMap<Span, usize>,
     structs: &'a HashMap<String, StructDef>,
+    enums: &'a HashMap<String, EnumDef>,
     top_scope: &'a HashMap<String, Type>,
     scope: HashMap<String, Type>,
     changed: bool,
@@ -4042,9 +4905,16 @@ impl<'a> RetInferCtx<'a> {
                     self.walk_stmt(s)?;
                 }
             }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    for s in &arm.body.statements {
+                        self.walk_stmt(s)?;
+                    }
+                }
+            }
             Stmt::Action { .. } => {}
             Stmt::UiApp { .. } => {}
-            Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+            Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {}
             Stmt::Expr(_) => {}
         }
         Ok(())
@@ -4062,6 +4932,7 @@ impl<'a> RetInferCtx<'a> {
             self.ret,
             self.resolved,
             self.structs,
+            self.enums,
         )
     }
 
@@ -4104,6 +4975,11 @@ fn block_definitely_returns(block: &Block) -> bool {
 fn stmt_definitely_returns(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Return { .. } => true,
+        // A match guarantees a return when every arm does (the
+        // analyzer separately requires the arms to be exhaustive).
+        Stmt::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| block_definitely_returns(&arm.body))
+        }
         Stmt::If {
             then_branch,
             else_branch,

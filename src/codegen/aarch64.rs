@@ -119,6 +119,7 @@ impl AArch64CodeGen {
         ctx.emit_array_append_helpers(&mut functions_code);
         ctx.emit_struct_print_helpers(&mut functions_code);
         ctx.emit_struct_eq_helpers(&mut functions_code);
+        ctx.emit_enum_helpers(&mut functions_code);
 
         let main_saved = GenCtx::saved_count(&main_int_regs, &main_float_regs);
         let mut main_code = String::new();
@@ -174,7 +175,7 @@ impl AArch64CodeGen {
             emit_bytes(&mut data, content.as_bytes());
             data.push_str("    .byte 0\n");
         }
-
+        GenCtx::emit_enum_data(analyzed, &mut data);
 
         // Top-level variables live in the global state array (shared
         // with actions), zero-initialized like UI state.
@@ -267,6 +268,7 @@ impl AArch64CodeGen {
         ctx.emit_array_append_helpers(&mut functions_code);
         ctx.emit_struct_print_helpers(&mut functions_code);
         ctx.emit_struct_eq_helpers(&mut functions_code);
+        ctx.emit_enum_helpers(&mut functions_code);
         let mut render_code = String::new();
         ctx.gen_ui_render(app, &handler_indices, &foreach_indices, None, &mut render_code);
 
@@ -345,6 +347,7 @@ impl AArch64CodeGen {
             emit_bytes(&mut data, content.as_bytes());
             data.push_str("    .byte 0\n");
         }
+        GenCtx::emit_enum_data(analyzed, &mut data);
 
         let state_bytes = analyzed.slot_types.len().max(1) * 8;
         let bss = format!(
@@ -756,7 +759,7 @@ impl<'a> GenCtx<'a> {
         let mut owned_slots = Vec::new();
         for (param, ty) in params.iter().zip(sig.params.iter()) {
             let slot = self.binding(param.span);
-            if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+            if ty.is_heap() {
                 owned_slots.push(slot);
             }
             let off = self.offset(slot);
@@ -875,6 +878,14 @@ impl<'a> GenCtx<'a> {
             Type::Bool => "Bool".to_string(),
             Type::Void => "Void".to_string(),
             Type::Struct(name) => format!("Struct_{}", name),
+            Type::Enum(name, args) => {
+                let mut m = format!("Enum_{}_{}", name, args.len());
+                for arg in args {
+                    m.push('_');
+                    m.push_str(&Self::type_mangle(arg));
+                }
+                m
+            }
             Type::Array(elem) => format!("Array_{}", Self::type_mangle(elem)),
             Type::Function { .. } => "Function".to_string(),
             Type::Unknown(_) => unreachable!("unresolved inference variable in codegen"),
@@ -889,6 +900,14 @@ impl<'a> GenCtx<'a> {
         match ty {
             Type::String => Some("__nexa_release".to_string()),
             Type::Struct(name) => Some(format!("__nexa_release_{}", name)),
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_release_enum_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                Some(label)
+            }
             Type::Array(elem) => Some(format!(
                 "__nexa_release_array_{}",
                 Self::type_mangle(elem)
@@ -912,7 +931,7 @@ impl<'a> GenCtx<'a> {
     /// array literal) is already owned, and a literal is immortal, so
     /// neither is retained. `x0` still holds the pointer after `store_slot`.
     fn retain_heap_copy(&self, value: &Expr, ty: &Type, out: &mut String) {
-        if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_))
+        if ty.is_heap()
             && self.owned_heap_type(value).is_none()
         {
             out.push_str("    bl __nexa_retain\n");
@@ -926,7 +945,7 @@ impl<'a> GenCtx<'a> {
     /// entry, and the global state array starts zeroed, so the first store
     /// releases a null pointer (a no-op).
     fn store_replacing(&self, value: &Expr, ty: &Type, slot: usize, out: &mut String) {
-        if !matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+        if !ty.is_heap() {
             self.store_slot(out, ty, slot);
             return;
         }
@@ -973,7 +992,7 @@ impl<'a> GenCtx<'a> {
             || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
             || matches!(expr, Expr::Call { callee, .. }
                 if self.analyzed.actions.contains_key(&callee.name)
-                    && matches!(self.expr_type(expr), Type::String | Type::Struct(_) | Type::Array(_)))
+                    && self.expr_type(expr).is_heap())
         {
             // A user action returning a heap value transfers one owned
             // reference to the caller (the callee retains the value it
@@ -982,7 +1001,7 @@ impl<'a> GenCtx<'a> {
         } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
             if self.owned_heap_type(base).is_some() {
                 let ty = self.expr_type(expr);
-                if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                if ty.is_heap() {
                     return Some(ty);
                 }
             }
@@ -1018,10 +1037,11 @@ impl<'a> GenCtx<'a> {
             match stmt {
                 Stmt::Let { name, .. } | Stmt::Var { name, .. } | Stmt::Const { name, .. } => {
                     let slot = self.binding(name.span);
-                    if matches!(
-                        self.analyzed.slot_types.get(slot),
-                        Some(Type::String) | Some(Type::Struct(_)) | Some(Type::Array(_))
-                    )
+                    if self
+                        .analyzed
+                        .slot_types
+                        .get(slot)
+                        .is_some_and(|ty| ty.is_heap())
                     {
                         slots.push(slot);
                     }
@@ -1038,6 +1058,11 @@ impl<'a> GenCtx<'a> {
                 }
                 Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
                     slots.extend(self.owned_slots_in_stmts(&body.statements));
+                }
+                Stmt::Match { arms, .. } => {
+                    for arm in arms {
+                        slots.extend(self.owned_slots_in_stmts(&arm.body.statements));
+                    }
                 }
                 _ => {}
             }
@@ -1394,7 +1419,13 @@ impl<'a> GenCtx<'a> {
                             8 * i, nested
                         ));
                     }
-                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct"),
+                    Type::Enum(enum_name, _) => {
+                        out.push_str(&format!(
+                            "    ldr x0, [x19, #{}]\n    bl __nexa_print_enum_{}\n",
+                            8 * i, enum_name
+                        ));
+                    }
+                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
                 }
             }
             let close = self.intern_string("}");
@@ -1463,12 +1494,121 @@ impl<'a> GenCtx<'a> {
                             8 * i, 8 * i, nested, name
                         ));
                     }
-                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct"),
+                    Type::Enum(_, _) => {
+                        // Enum equality is by tag (payload comparison
+                        // joins in slice 2), never by pointer.
+                        out.push_str(&format!(
+                            "    ldr x9, [x19, #{}]\n    ldr x9, [x9]\n    ldr x10, [x20, #{}]\n    ldr x10, [x10]\n    cmp x9, x10\n    b.ne .Leq_{}_false\n",
+                            8 * i, 8 * i, name
+                        ));
+                    }
+                    _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
                 }
             }
             out.push_str(&format!(
                 "    mov x0, #1\n    b .Leq_{}_done\n.Leq_{}_false:\n    mov x0, #0\n.Leq_{}_done:\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n",
                 name, name, name
+            ));
+        }
+    }
+
+    /// The singleton label for one payload-less variant. The block is
+    /// `[refcount = 0][tag]` in `.data`; the value points at the tag
+    /// (label + 8), so the refcount sits at [ptr - 8] like every other
+    /// heap value, and 0 makes it immortal.
+    fn enum_singleton_label(enum_name: &str, variant: &str) -> String {
+        format!("__nexa_enum_{}_{}", enum_name, variant)
+    }
+
+    /// Emit the `.data` singletons for every payload-less variant.
+    fn emit_enum_data(analyzed: &AnalyzedProgram, data: &mut String) {
+        let mut names: Vec<&String> = analyzed.enums.keys().collect();
+        names.sort();
+        for name in names {
+            let def = &analyzed.enums[name];
+            for (tag, variant) in def.variants.iter().enumerate() {
+                data.push_str("    .balign 8\n");
+                data.push_str(&format!(
+                    "{}:\n    .quad 0\n    .quad {}\n",
+                    Self::enum_singleton_label(name, variant),
+                    tag
+                ));
+            }
+        }
+    }
+
+    /// If `expr` is an enum value written directly (`Screen.List` or
+    /// the parenthesized/typed form), its (enum, variant) names. A
+    /// bare enum name can never be a variable, so the field-access
+    /// shape is unambiguous.
+    fn enum_value_of(&self, expr: &Expr) -> Option<(String, String)> {
+        match expr {
+            Expr::EnumLit {
+                enum_name, variant, ..
+            } => Some((enum_name.name.clone(), variant.name.clone())),
+            Expr::Field { base, field, .. } => match base.as_ref() {
+                Expr::Variable { name } if self.analyzed.enums.contains_key(&name.name) => {
+                    Some((name.name.clone(), field.name.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Emit one release helper and one print helper per enum type.
+    /// `__nexa_release_enum_<Name>_0` follows the `__nexa_release`
+    /// shape: null and immortal (refcount 0, the singletons) are
+    /// no-ops, the count decrements, and the block frees at 0 via a
+    /// tail call. (Payload release joins in slice 2.)
+    /// `__nexa_print_enum_<Name>` prints `Screen.List` with no
+    /// trailing newline; a null pointer prints `null`. The pointer
+    /// lives in x19 across the printf calls; every stack adjustment
+    /// is a multiple of 16, so SP stays 16-byte aligned at every call.
+    fn emit_enum_helpers(&mut self, out: &mut String) {
+        let mut names: Vec<&String> = self.analyzed.enums.keys().collect();
+        names.sort();
+        for name in names {
+            let def = self.analyzed.enums[name].clone();
+            out.push_str(&format!(
+                ".globl __nexa_release_enum_{0}_0\n__nexa_release_enum_{0}_0:\n",
+                name
+            ));
+            out.push_str(&format!("    cbz x0, .Lrelenum_{}_done\n", name));
+            out.push_str("    ldr x9, [x0, #-8]\n");
+            out.push_str(&format!("    cbz x9, .Lrelenum_{}_done\n", name));
+            out.push_str("    sub x9, x9, #1\n");
+            out.push_str("    str x9, [x0, #-8]\n");
+            out.push_str(&format!("    cbnz x9, .Lrelenum_{}_done\n", name));
+            out.push_str("    sub x0, x0, #8\n    b free\n");
+            out.push_str(&format!(".Lrelenum_{}_done:\n    ret\n", name));
+
+            out.push_str(&format!(
+                ".globl __nexa_print_enum_{0}\n__nexa_print_enum_{0}:\n",
+                name
+            ));
+            out.push_str(&format!("    cbz x0, .Lprintenum_{}_null\n", name));
+            out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+            out.push_str("    str x19, [sp, #-16]!\n    mov x19, x0\n");
+            for (tag, variant) in def.variants.iter().enumerate() {
+                let text = self.intern_string(&format!("{}.{}", name, variant));
+                out.push_str(&format!(
+                    "    ldr x9, [x19]\n    cmp x9, #{}\n    b.ne .Lprintenum_{}_v{}\n",
+                    tag, name, tag
+                ));
+                out.push_str(&format!(
+                    "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n    b .Lprintenum_{}_done\n",
+                    text, text, name
+                ));
+                out.push_str(&format!(".Lprintenum_{}_v{}:\n", name, tag));
+            }
+            out.push_str(&format!(
+                ".Lprintenum_{}_done:\n    ldr x19, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n",
+                name
+            ));
+            out.push_str(&format!(
+                ".Lprintenum_{}_null:\n    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, .LC_struct_null\n    add x1, x1, #:lo12:.LC_struct_null\n    b printf\n",
+                name
             ));
         }
     }
@@ -1572,8 +1712,17 @@ impl<'a> GenCtx<'a> {
                     self.slots_in_expr(count, &mut slots);
                     slots.extend(self.slots_in_stmts(&body.statements));
                 }
+                Stmt::Match { target, arms, .. } => {
+                    self.slots_in_expr(target, &mut slots);
+                    for arm in arms {
+                        slots.extend(self.slots_in_stmts(&arm.body.statements));
+                    }
+                }
                 Stmt::Action { .. } | Stmt::UiApp { .. } => {}
-                Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::Return { value: None, .. } => {}
+                Stmt::Import { .. }
+                | Stmt::StructDecl { .. }
+                | Stmt::EnumDecl { .. }
+                | Stmt::Return { value: None, .. } => {}
             }
         }
         slots
@@ -1601,7 +1750,17 @@ impl<'a> GenCtx<'a> {
                     self.slots_in_expr(value, out);
                 }
             }
-            Expr::Field { base, .. } => self.slots_in_expr(base, out),
+            Expr::EnumLit { args, .. } => {
+                for arg in args {
+                    self.slots_in_expr(arg, out);
+                }
+            }
+            Expr::Field { base, .. } => {
+                // `Screen.List` reads no variable.
+                if self.enum_value_of(expr).is_none() {
+                    self.slots_in_expr(base, out);
+                }
+            }
             Expr::Array { elements, .. } => {
                 for element in elements {
                     self.slots_in_expr(element, out);
@@ -1648,7 +1807,7 @@ impl<'a> GenCtx<'a> {
             if let Some(reg) = self.slot_reg(*slot) {
                 if matches!(
                     self.analyzed.slot_types.get(*slot),
-                    Some(Type::Struct(_)) | Some(Type::Array(_))
+                    Some(Type::Struct(_)) | Some(Type::Array(_)) | Some(Type::Enum(_, _))
                 ) {
                     out.push_str(&format!("    mov {}, #0\n", reg));
                 }
@@ -1693,7 +1852,7 @@ impl<'a> GenCtx<'a> {
         out.push_str("    ldr x10, [x9, #-24]\n");
         out.push_str("    cmp x0, x10\n");
         out.push_str(&format!("    b.hs {}\n", bounds));
-        if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+        if value_ty.is_heap() {
             // A borrowed heap value gains a second owner in the array:
             // retain it first, so the release of the old element below
             // cannot free the value being stored (`a[i] = a[i]`). The
@@ -1887,13 +2046,13 @@ impl<'a> GenCtx<'a> {
         out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
         let value_ty = self.gen_expr(value, depth + 1, out);
         debug_assert_eq!(value_ty, field_ty);
-        if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_))
+        if value_ty.is_heap()
             && self.owned_heap_type(value).is_none()
         {
             out.push_str("    str x0, [sp, #-16]!\n    bl __nexa_retain\n    ldr x0, [sp], #16\n");
         }
         out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(temp as i64)));
-        if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+        if field_ty.is_heap() {
             // Save the new value (in x0) across the release of the old
             // field value.
             out.push_str("    str x0, [sp, #-16]!\n");
@@ -2123,6 +2282,22 @@ impl<'a> GenCtx<'a> {
             Type::Float => out.push_str("    bl nexa_ui_print_float\n"),
             Type::String => out.push_str("    bl nexa_ui_print_str\n"),
             Type::Bool => out.push_str("    bl nexa_ui_print_bool\n"),
+            Type::Enum(name, _) => {
+                // Print `Screen.List` through the UI string helper,
+                // branching on the tag. x0 holds the pointer until a
+                // variant matches and replaces it with the text.
+                let def = self.analyzed.enums[&name].clone();
+                let done = self.label("ui_enum_done");
+                for (tag, variant) in def.variants.iter().enumerate() {
+                    let next = self.label("ui_enum_next");
+                    let text = self.intern_string(&format!("{}.{}", name, variant));
+                    out.push_str(&format!(
+                        "    ldr x9, [x0]\n    cmp x9, #{}\n    b.ne {}\n    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_print_str\n    b {}\n{}:\n",
+                        tag, next, text, text, done, next
+                    ));
+                }
+                out.push_str(&format!("{}:\n", done));
+            }
             _ => out.push_str("    bl nexa_ui_print_int\n"),
         }
     }
@@ -2172,7 +2347,7 @@ impl<'a> GenCtx<'a> {
             // The runtime passes the event value in x0 (string pointer or
             // 0/1 for a checkbox).
             let slot = self.binding(param.span);
-            if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+            if ty.is_heap() {
                 owned_slots.push(slot);
             }
             if let Some(reg) = self.slot_reg(slot) {
@@ -2878,10 +3053,75 @@ impl<'a> GenCtx<'a> {
                 // The module loader removes top-level imports, and the
                 // analyzer rejects any that survive; unreachable here.
             }
-            Stmt::StructDecl { .. } => {
-                // Struct declarations are resolved by the analyzer; they
-                // emit no code (their release helpers are emitted once per
-                // program).
+            Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {
+                // Struct/enum declarations are resolved by the analyzer;
+                // they emit no code (their helpers and, for enums, the
+                // variant singletons are emitted once per program).
+            }
+            Stmt::Match { target, arms, .. } => {
+                // Evaluate the target once, extract its tag, and
+                // branch to the matching arm. An owned target (an
+                // action's return value) is released once the tag is
+                // read, before any arm runs. The analyzer proved the
+                // arms exhaustive, so falling through the chain can
+                // only reach the wildcard arm (or nothing).
+                let target_ty = self.gen_expr(target, depth, out);
+                if let Some(owned_ty) = self.owned_heap_type(target) {
+                    debug_assert_eq!(target_ty, owned_ty);
+                    out.push_str("    sub sp, sp, #16\n    str x0, [sp]\n");
+                    out.push_str("    ldr x0, [x0]\n    str x0, [sp, #8]\n");
+                    out.push_str("    ldr x0, [sp]\n");
+                    self.emit_release_x0(&owned_ty, out);
+                    out.push_str("    ldr x0, [sp, #8]\n    add sp, sp, #16\n");
+                } else {
+                    out.push_str("    ldr x0, [x0]\n");
+                }
+                let enum_name = match &target_ty {
+                    Type::Enum(name, _) => name.clone(),
+                    _ => unreachable!("match target is an enum (semantics)"),
+                };
+                let end = self.label("match_end");
+                let mut arm_labels: Vec<Option<String>> = Vec::new();
+                for arm in arms {
+                    match &arm.pattern {
+                        Pattern::Variant { name: variant, .. } => {
+                            let tag = self.analyzed.enums[&enum_name]
+                                .variants
+                                .iter()
+                                .position(|v| v == &variant.name)
+                                .expect("the analyzer checked the variant exists");
+                            let lbl = self.label("match_arm");
+                            out.push_str(&format!(
+                                "    cmp x0, #{}\n    b.eq {}\n",
+                                tag, lbl
+                            ));
+                            arm_labels.push(Some(lbl));
+                        }
+                        Pattern::Wildcard { .. } => {
+                            arm_labels.push(Some(self.label("match_arm")));
+                        }
+                    }
+                }
+                // Falling through the chain reaches the wildcard arm
+                // (always last) when there is one; without one the
+                // arms are exhaustive and this branch is unreachable.
+                let fallthrough = arms
+                    .iter()
+                    .zip(arm_labels.iter())
+                    .find(|(arm, _)| matches!(arm.pattern, Pattern::Wildcard { .. }))
+                    .and_then(|(_, lbl)| lbl.clone())
+                    .unwrap_or_else(|| end.clone());
+                out.push_str(&format!("    b {}\n", fallthrough));
+                for (arm, lbl) in arms.iter().zip(arm_labels.iter()) {
+                    if let Some(lbl) = lbl {
+                        out.push_str(&format!("{}:\n", lbl));
+                    }
+                    for s in &arm.body.statements {
+                        self.gen_stmt(s, depth, out);
+                    }
+                    out.push_str(&format!("    b {}\n", end));
+                }
+                out.push_str(&format!("{}:\n", end));
             }
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
@@ -3008,7 +3248,7 @@ impl<'a> GenCtx<'a> {
                     // retain it here: the caller owns the returned
                     // reference. A fresh heap value is transferred as-is.
                     let ty = self.expr_type(expr);
-                    if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_))
+                    if ty.is_heap()
                         && self.owned_heap_type(expr).is_none()
                     {
                         out.push_str("    bl __nexa_retain\n");
@@ -3232,6 +3472,41 @@ impl<'a> GenCtx<'a> {
                     return result_ty;
                 }
 
+                if matches!(left_ty, Type::Enum(_, _)) {
+                    // Enum equality is by tag (payload comparison
+                    // joins in slice 2), never by pointer: two values
+                    // of the same variant compare equal however they
+                    // were produced. Left is in x0 (its temp slot),
+                    // right in x1; owned operands are released after.
+                    let left_owns = self.owned_heap_type(left).is_some();
+                    let right_owns = self.owned_heap_type(right).is_some();
+                    out.push_str(
+                        "    ldr x0, [x0]\n    ldr x1, [x1]\n    cmp x0, x1\n    cset x0, eq\n",
+                    );
+                    if left_owns || right_owns {
+                        out.push_str("    str x0, [sp, #-16]!\n");
+                        if left_owns {
+                            out.push_str(&format!(
+                                "    ldr x0, [x29, #{}]\n",
+                                -(temp as i64)
+                            ));
+                            self.emit_release_x0(&left_ty, out);
+                        }
+                        if right_owns {
+                            out.push_str(&format!(
+                                "    ldr x0, [x29, #{}]\n",
+                                -(right_temp as i64)
+                            ));
+                            self.emit_release_x0(&left_ty, out);
+                        }
+                        out.push_str("    ldr x0, [sp], #16\n");
+                    }
+                    if *op == BinaryOp::NotEqual {
+                        out.push_str("    eor x0, x0, #1\n");
+                    }
+                    return result_ty;
+                }
+
                 if left_ty == Type::Float {
                     match op {
                         BinaryOp::Add => out.push_str("    fadd d0, d0, d1\n"),
@@ -3345,6 +3620,22 @@ impl<'a> GenCtx<'a> {
                                 ));
                             }
                         }
+                        Type::Enum(name, _) => {
+                            // Like a struct: the helper prints with no
+                            // trailing newline and the call site adds
+                            // it; an owned temporary is released after.
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                out.push_str(&format!(
+                                    "    sub sp, sp, #16\n    str x0, [sp]\n    bl __nexa_print_enum_{}\n    mov w0, #10\n    bl putchar\n    ldr x0, [sp]\n    add sp, sp, #16\n    bl __nexa_release_enum_{}_0\n",
+                                    name, name
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "    bl __nexa_print_enum_{}\n    mov w0, #10\n    bl putchar\n",
+                                    name
+                                ));
+                            }
+                        }
                         _ => out.push_str("    bl __nexa_print_int\n"),
                     }
                     out.push_str("    mov x0, #0\n");
@@ -3419,7 +3710,7 @@ impl<'a> GenCtx<'a> {
                     let arr_temp = self.temp_offset(depth);
                     store_temp(out, &arr_ty, arr_temp);
                     let value_ty = self.gen_expr(&args[1], depth + 1, out);
-                    if matches!(value_ty, Type::String | Type::Struct(_) | Type::Array(_))
+                    if value_ty.is_heap()
                         && self.owned_heap_type(&args[1]).is_none()
                     {
                         out.push_str("    bl __nexa_retain\n");
@@ -3589,7 +3880,7 @@ impl<'a> GenCtx<'a> {
                 // literal) is transferred to the callee, which releases
                 // it at exit.
                 for (i, (arg, ty)) in args.iter().zip(sig.params.iter()).enumerate() {
-                    if matches!(ty, Type::String | Type::Struct(_) | Type::Array(_))
+                    if ty.is_heap()
                         && self.owned_heap_type(arg).is_none()
                     {
                         let temp = self.temp_offset(depth + i);
@@ -3665,7 +3956,7 @@ impl<'a> GenCtx<'a> {
                 out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
                 for (i, (_, value)) in fields.iter().enumerate() {
                     let field_ty = self.gen_expr(value, depth + 1, out);
-                    if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_))
+                    if field_ty.is_heap()
                         && self.owned_heap_type(value).is_none()
                     {
                         out.push_str(
@@ -3682,7 +3973,27 @@ impl<'a> GenCtx<'a> {
                 }
                 out.push_str(&format!("    ldr x0, [x29, #{}]\n    add x0, x0, #8\n", -(temp as i64)));
             }
+            Expr::EnumLit { .. } => {
+                // A payload-less variant is its immortal singleton;
+                // the value points at the tag (label + 8).
+                let (enum_name, variant) = self
+                    .enum_value_of(expr)
+                    .expect("EnumLit is an enum value");
+                let label = Self::enum_singleton_label(&enum_name, &variant);
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    add x0, x0, #8\n",
+                    label, label
+                ));
+            }
             Expr::Field { base, field, .. } => {
+                if let Some((enum_name, variant)) = self.enum_value_of(expr) {
+                    let label = Self::enum_singleton_label(&enum_name, &variant);
+                    out.push_str(&format!(
+                        "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    add x0, x0, #8\n",
+                        label, label
+                    ));
+                    return result_ty;
+                }
                 let base_ty = self.gen_expr(base, depth, out);
                 let (field_index, field_ty) = self.field_info(&base_ty, &field.name);
                 let off = 8 * field_index;
@@ -3702,7 +4013,7 @@ impl<'a> GenCtx<'a> {
                     } else {
                         out.push_str(&format!("    ldr x0, [x9, #{}]\n", off));
                         out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
-                        if matches!(field_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                        if field_ty.is_heap() {
                             // A heap field whose only owner is the base
                             // is retained first, so the base release
                             // cannot free the value being loaded. The
@@ -3762,7 +4073,7 @@ impl<'a> GenCtx<'a> {
                         // saved across the retain call (a 16-byte push,
                         // so the stack stays aligned; __nexa_retain is a
                         // leaf that makes no calls).
-                        if matches!(elem_ty, Type::String | Type::Struct(_) | Type::Array(_))
+                        if elem_ty.is_heap()
                             && self.owned_heap_type(&elements[i]).is_none()
                         {
                             out.push_str("    str x0, [sp, #-16]!\n");
@@ -3819,7 +4130,7 @@ impl<'a> GenCtx<'a> {
                         out.push_str(&format!("    ldr d0, [x29, #{}]\n", -(index_temp as i64)));
                     } else {
                         out.push_str(&format!("    str x0, [x29, #{}]\n", -(index_temp as i64)));
-                        if matches!(elem_ty, Type::String | Type::Struct(_) | Type::Array(_)) {
+                        if elem_ty.is_heap() {
                             // A heap element whose only owner is the base
                             // is retained first, so the base release
                             // cannot free the value being loaded. The
@@ -3925,7 +4236,16 @@ fn max_expr_depth_program(program: &Program) -> usize {
 
 fn max_stmt_depth(stmt: &Stmt) -> usize {
     match stmt {
-        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => 0,
+        Stmt::Match { target, arms, .. } => {
+            let mut m = max_expr_depth(target);
+            for arm in arms {
+                for s in &arm.body.statements {
+                    m = m.max(max_stmt_depth(s));
+                }
+            }
+            m
+        }
         Stmt::Let { value, .. }
         | Stmt::Var { value, .. }
         | Stmt::Const { value, .. }
@@ -4147,6 +4467,11 @@ fn max_expr_depth(expr: &Expr) -> usize {
             // field value across the base's release.
             1 + max_expr_depth(base)
         }
+        Expr::EnumLit { args, .. } => args
+            .iter()
+            .map(max_expr_depth)
+            .max()
+            .unwrap_or(0),
     }
 }
 
@@ -4160,7 +4485,16 @@ fn max_call_stack_args(program: &Program) -> usize {
 
 fn max_call_stmt(stmt: &Stmt) -> usize {
     match stmt {
-        Stmt::Import { .. } | Stmt::StructDecl { .. } => 0,
+        Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => 0,
+        Stmt::Match { target, arms, .. } => {
+            let mut m = max_call_expr(target);
+            for arm in arms {
+                for s in &arm.body.statements {
+                    m = m.max(max_call_stmt(s));
+                }
+            }
+            m
+        }
         Stmt::Let { value, .. }
         | Stmt::Var { value, .. }
         | Stmt::Const { value, .. }

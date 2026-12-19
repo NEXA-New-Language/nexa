@@ -19,6 +19,13 @@ pub enum Type {
     /// element-aware `__nexa_release_array_<Elem>` helper frees it (and
     /// its heap elements) at 0.
     Array(Box<Type>),
+    /// A named enum type (`enum Screen { List, Stats }`), with its type
+    /// arguments (empty for a non-generic enum; generic enums arrive
+    /// with Option/Result). The value is a pointer to a heap block
+    /// `[refcount][tag][payload...]`; a payload-less variant is an
+    /// immortal singleton block (refcount 0), like a string literal, so
+    /// a payload-less enum allocates nothing.
+    Enum(String, Vec<Type>),
     Function {
         params: Vec<Type>,
         ret: Box<Type>,
@@ -35,9 +42,23 @@ pub enum Type {
     Unknown(u32),
 }
 
-// Hand-written so diagnostics keep the derived format for real types
-// (`Int`, `Array(Int)`, `Struct("Point")`) while an inference variable
-// reads as `unknown` instead of leaking its internal id.
+impl Type {
+    /// Whether values of this type are heap pointers managed by
+    /// reference counting (the refcount lives at ptr-8, 0 = immortal):
+    /// strings, structs, arrays and enums. Everything else is a plain
+    /// word. All ownership decisions (retain on copy, release at scope
+    /// exit) key off this one predicate.
+    pub fn is_heap(&self) -> bool {
+        matches!(
+            self,
+            Type::String | Type::Struct(_) | Type::Array(_) | Type::Enum(_, _)
+        )
+    }
+}
+
+// Hand-written so diagnostics read as the programmer wrote them
+// (`Int`, `Array(Int)`, `Point`, `Option<Int>`) while an inference
+// variable reads as `unknown` instead of leaking its internal id.
 impl fmt::Debug for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -46,8 +67,22 @@ impl fmt::Debug for Type {
             Type::String => write!(f, "String"),
             Type::Bool => write!(f, "Bool"),
             Type::Void => write!(f, "Void"),
-            Type::Struct(name) => write!(f, "Struct({:?})", name),
+            Type::Struct(name) => write!(f, "{}", name),
             Type::Array(elem) => write!(f, "Array({:?})", elem),
+            Type::Enum(name, args) => {
+                if args.is_empty() {
+                    write!(f, "{}", name)
+                } else {
+                    write!(f, "{}<", name)?;
+                    for (i, arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            write!(f, ", ")?;
+                        }
+                        write!(f, "{:?}", arg)?;
+                    }
+                    write!(f, ">")
+                }
+            }
             Type::Function { params, ret } => {
                 write!(f, "Function {{ params: {:?}, ret: {:?} }}", params, ret)
             }

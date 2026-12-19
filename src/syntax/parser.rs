@@ -26,6 +26,11 @@ pub struct Parser<'a> {
     cursor: usize,
     /// Current syntactic nesting depth (see MAX_NESTING_DEPTH).
     depth: usize,
+    /// While parsing a `match` target, an empty `{}` after an
+    /// identifier is the match's arm block, not an empty struct
+    /// literal: `match s {}` must reach the exhaustiveness check
+    /// instead of being read as matching against `s {}`.
+    suppress_empty_struct_lit: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -35,6 +40,7 @@ impl<'a> Parser<'a> {
             tokens,
             cursor: 0,
             depth: 0,
+            suppress_empty_struct_lit: false,
         }
     }
 
@@ -53,6 +59,8 @@ impl<'a> Parser<'a> {
                     | Stmt::Repeat { .. }
                     | Stmt::Action { .. }
                     | Stmt::StructDecl { .. }
+                    | Stmt::EnumDecl { .. }
+                    | Stmt::Match { .. }
                     | Stmt::UiApp { .. }
             );
             statements.push(stmt);
@@ -104,6 +112,8 @@ impl<'a> Parser<'a> {
             TokenKind::Const => self.parse_var_decl(DeclKind::Const),
             TokenKind::Action => self.parse_action_decl(),
             TokenKind::Struct => self.parse_struct_decl(),
+            TokenKind::Enum => self.parse_enum_decl(),
+            TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Import => self.parse_import_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
@@ -116,7 +126,12 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expression(0)?;
                 if self.check(&TokenKind::Assign) {
                     match &expr {
-                        Expr::Variable { .. } | Expr::Field { .. } | Expr::Index { .. } => {}
+                        Expr::Variable { .. }
+                        | Expr::Field { .. }
+                        | Expr::Index { .. }
+                        // `Shape.Point = ...` parses so the analyzer
+                        // can reject it with a dedicated message.
+                        | Expr::EnumLit { .. } => {}
                         _ => {
                             return Err(Diagnostic::error(
                                 "Syntax Error",
@@ -195,10 +210,10 @@ impl<'a> Parser<'a> {
             }
             let field_name = self.expect_identifier("field name")?;
             self.expect(&TokenKind::Colon, "Expected ':' after field name.")?;
-            let ty_name = self.expect_identifier("field type")?;
+            let ty = self.parse_type_expr()?;
             fields.push(StructField {
                 name: field_name,
-                ty_name,
+                ty,
             });
             // A comma after a field is accepted; a newline also separates.
             self.match_token(&TokenKind::Comma);
@@ -211,6 +226,224 @@ impl<'a> Parser<'a> {
             span,
         })
     }
+    /// A type in a declaration: a name (`Int`, `Screen`), an array
+    /// type (`[Int]`), or a name with type arguments (`Option<Int>`).
+    /// Type arguments are comma-separated; no trailing comma and no
+    /// newlines inside, like call arguments.
+    fn parse_type_expr(&mut self) -> Result<TypeExpr, Diagnostic> {
+        self.enter()?;
+        let result = self.parse_type_expr_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_type_expr_inner(&mut self) -> Result<TypeExpr, Diagnostic> {
+        if self.check(&TokenKind::LBracket) {
+            let lbracket = self.advance();
+            let elem = self.parse_type_expr()?;
+            let rbracket = self.expect(&TokenKind::RBracket, "Expected ']' after array element type.")?;
+            return Ok(TypeExpr::Array {
+                elem: Box::new(elem),
+                span: lbracket.span.to(rbracket.span),
+            });
+        }
+        let name = self.expect_identifier("type name")?;
+        let mut args = Vec::new();
+        if self.match_token(&TokenKind::Less) {
+            loop {
+                args.push(self.parse_type_expr()?);
+                if self.match_token(&TokenKind::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&TokenKind::Greater, "Expected '>' after type arguments.")?;
+        }
+        Ok(TypeExpr::Named { name, args })
+    }
+
+    /// `enum Screen { List, Stats }` — variants are separated by
+    /// newlines or commas (a trailing comma is allowed), like struct
+    /// fields, except that two variants on one line need the comma:
+    /// `Circle Float` (a forgotten parenthesis) must not read as two
+    /// variants. A variant may carry a payload type list
+    /// (`Circle(Float)`); whether payloads are supported is the
+    /// analyzer's call. Type parameters (`enum Option<T>`) likewise
+    /// parse now and are judged by the analyzer.
+    fn parse_enum_decl(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.advance().span;
+        let name = self.expect_identifier("enum name")?;
+        let mut type_params = Vec::new();
+        if self.match_token(&TokenKind::Less) {
+            loop {
+                type_params.push(self.expect_identifier("type parameter name")?);
+                if self.match_token(&TokenKind::Comma) {
+                    continue;
+                }
+                break;
+            }
+            self.expect(&TokenKind::Greater, "Expected '>' after type parameters.")?;
+        }
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "Expected '{' after enum name.")?;
+        let mut variants = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let variant_name = self.expect_identifier("variant name")?;
+            let payload = if self.match_token(&TokenKind::LParen) {
+                let mut types = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        types.push(self.parse_type_expr()?);
+                        if self.match_token(&TokenKind::Comma) {
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "Expected ')' after variant payload types.")?;
+                Some(types)
+            } else {
+                None
+            };
+            variants.push(EnumVariant {
+                name: variant_name,
+                payload,
+            });
+            // Variants are separated by a comma or a newline; two
+            // variants on one line without a comma is an error, so a
+            // forgotten payload parenthesis cannot slip through.
+            if self.match_token(&TokenKind::Comma) {
+                continue;
+            }
+            if self.check(&TokenKind::Newline) || self.check(&TokenKind::RBrace) {
+                continue;
+            }
+            return Err(Diagnostic::error(
+                "Syntax Error",
+                self.file_name,
+                self.current_span(),
+                "Expected a comma or newline between enum variants.",
+                Some("Separate variants with a newline or a comma, e.g. `List, Stats`.".into()),
+            ));
+        }
+        let rbrace = self.expect(&TokenKind::RBrace, "Expected '}' to end the enum.")?;
+        let span = start_span.to(rbrace.span);
+        Ok(Stmt::EnumDecl {
+            name,
+            type_params,
+            variants,
+            span,
+        })
+    }
+
+    /// `match screen { List { ... } Stats { ... } _ { ... } }` — the
+    /// target is an ordinary expression (evaluated once), each arm is
+    /// a pattern and a block, and arms need no separator because the
+    /// block's `}` ends them. A comma after an arm is an error with
+    /// its own message.
+    fn parse_match_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let keyword = self.advance();
+        let keyword_span = keyword.span;
+        // An empty `{}` right after the target identifier opens the
+        // arm block; it is not an empty struct literal.
+        let saved = self.suppress_empty_struct_lit;
+        self.suppress_empty_struct_lit = true;
+        let target = self.parse_expression(0);
+        self.suppress_empty_struct_lit = saved;
+        let target = target?;
+        self.skip_newlines();
+        self.expect(&TokenKind::LBrace, "Expected '{' after match target.")?;
+        let mut arms = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.check(&TokenKind::RBrace) {
+                break;
+            }
+            let pattern = self.parse_pattern()?;
+            let pattern_span = pattern.span();
+            let body = self.parse_block()?;
+            let span = pattern_span.to(body.span);
+            arms.push(MatchArm {
+                pattern,
+                body,
+                span,
+            });
+            if self.check(&TokenKind::Comma) {
+                return Err(Diagnostic::error(
+                    "Syntax Error",
+                    self.file_name,
+                    self.current_span(),
+                    "Match arms are not separated by commas.",
+                    Some("Remove the comma; the arm's block already ends the arm.".into()),
+                ));
+            }
+        }
+        let rbrace = self.expect(&TokenKind::RBrace, "Expected '}' to end the match.")?;
+        let span = keyword_span.to(rbrace.span);
+        Ok(Stmt::Match {
+            target,
+            arms,
+            keyword_span,
+            span,
+        })
+    }
+
+    /// A match pattern: `_`, a bare variant (`List`, `Circle(r)`), or
+    /// a qualified variant (`Shape.Circle(r)`). Bindings are names or
+    /// `_`, comma-separated with no trailing comma.
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let first = self.expect_identifier("match pattern")?;
+        if first.name == "_" {
+            if self.check(&TokenKind::LParen) {
+                return Err(Diagnostic::error(
+                    "Syntax Error",
+                    self.file_name,
+                    self.current_span(),
+                    "The wildcard pattern '_' takes no bindings.",
+                    Some("Write the variant name to bind its payload, or '_' alone to match anything.".into()),
+                ));
+            }
+            return Ok(Pattern::Wildcard { span: first.span });
+        }
+        let (qualifier, name) = if self.match_token(&TokenKind::Dot) {
+            let variant = self.expect_identifier("variant name")?;
+            (Some(first), variant)
+        } else {
+            (None, first)
+        };
+        let mut bindings = Vec::new();
+        let mut has_parens = false;
+        let mut span = match &qualifier {
+            Some(q) => q.span.to(name.span),
+            None => name.span,
+        };
+        if self.match_token(&TokenKind::LParen) {
+            has_parens = true;
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    bindings.push(self.expect_identifier("binding name")?);
+                    if self.match_token(&TokenKind::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let rparen = self.expect(&TokenKind::RParen, "Expected ')' after pattern bindings.")?;
+            span = span.to(rparen.span);
+        }
+        Ok(Pattern::Variant {
+            qualifier,
+            name,
+            bindings,
+            has_parens,
+            span,
+        })
+    }
+
     fn parse_action_decl(&mut self) -> Result<Stmt, Diagnostic> {
         let start_span = self.advance().span;
         let name = self.expect_identifier("function name")?;
@@ -343,6 +576,8 @@ impl<'a> Parser<'a> {
                     | Stmt::Repeat { .. }
                     | Stmt::Action { .. }
                     | Stmt::StructDecl { .. }
+                    | Stmt::EnumDecl { .. }
+                    | Stmt::Match { .. }
                     | Stmt::UiApp { .. }
             );
             statements.push(stmt);
@@ -960,6 +1195,48 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_primary()?;
         loop {
             if self.check(&TokenKind::Dot) {
+                // `Shape.Circle(2.0)`: a bare name, a dot, a variant
+                // name and call parentheses read as an enum value.
+                // The same shape on a variable (`p.x(1)`) also reads
+                // this way; the analyzer rejects it there, because
+                // only an enum name may stand before the dot.
+                if let Expr::Variable { name } = &expr {
+                    let saved = self.cursor;
+                    self.advance(); // '.'
+                    if let TokenKind::Ident(variant_name) = self.peek_kind().clone() {
+                        let variant_tok = self.advance();
+                        if self.match_token(&TokenKind::LParen) {
+                            let mut args = Vec::new();
+                            if !self.check(&TokenKind::RParen) {
+                                loop {
+                                    args.push(self.parse_expression(0)?);
+                                    if self.match_token(&TokenKind::Comma) {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
+                            let rparen = self.expect(
+                                &TokenKind::RParen,
+                                "Expected ')' after enum value arguments.",
+                            )?;
+                            let span = name.span.to(rparen.span);
+                            expr = Expr::EnumLit {
+                                enum_name: name.clone(),
+                                type_args: Vec::new(),
+                                variant: Ident {
+                                    name: variant_name,
+                                    span: variant_tok.span,
+                                },
+                                args,
+                                has_parens: true,
+                                span,
+                            };
+                            continue;
+                        }
+                    }
+                    self.cursor = saved;
+                }
                 self.advance();
                 let field = self.expect_identifier("field name")?;
                 let span = expr.span().to(field.span);
@@ -1010,6 +1287,17 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 };
 
+                // `Option<Int>.None`: explicit type arguments on an
+                // enum value. The shape is tried speculatively and
+                // rewound on failure, so `a < b` stays a comparison.
+                if self.check(&TokenKind::Less) {
+                    let saved = self.cursor;
+                    if let Some(lit) = self.try_parse_typed_enum_lit(&ident) {
+                        return Ok(lit);
+                    }
+                    self.cursor = saved;
+                }
+
                 if self.match_token(&TokenKind::LParen) {
                     let mut args = Vec::new();
                     if !self.check(&TokenKind::RParen) {
@@ -1042,7 +1330,8 @@ impl<'a> Parser<'a> {
                     let saved = self.cursor;
                     self.advance();
                     self.skip_newlines();
-                    let is_literal = self.check(&TokenKind::RBrace)
+                    let is_literal = (self.check(&TokenKind::RBrace)
+                        && !self.suppress_empty_struct_lit)
                         || (matches!(self.peek_kind(), TokenKind::Ident(_))
                             && self.peek_next_kind() == Some(&TokenKind::Colon));
                     if !is_literal {
@@ -1112,6 +1401,65 @@ impl<'a> Parser<'a> {
                 Some("Check your expression syntax.".into()),
             )),
         }
+    }
+
+    /// Try to read `<Type, ...>.Variant` or `<Type, ...>.Variant(args)`
+    /// after an identifier, as an enum value with explicit type
+    /// arguments. Returns None (leaving the caller to rewind) when the
+    /// shape does not match, so comparisons are unaffected.
+    fn try_parse_typed_enum_lit(&mut self, ident: &Ident) -> Option<Expr> {
+        if !self.match_token(&TokenKind::Less) {
+            return None;
+        }
+        let mut type_args = Vec::new();
+        loop {
+            type_args.push(self.parse_type_expr().ok()?);
+            if self.match_token(&TokenKind::Comma) {
+                continue;
+            }
+            break;
+        }
+        if !self.match_token(&TokenKind::Greater) {
+            return None;
+        }
+        if !self.match_token(&TokenKind::Dot) {
+            return None;
+        }
+        let variant = match self.peek_kind().clone() {
+            TokenKind::Ident(name) => {
+                let tok = self.advance();
+                Ident {
+                    name,
+                    span: tok.span,
+                }
+            }
+            _ => return None,
+        };
+        let mut args = Vec::new();
+        let mut has_parens = false;
+        let mut span = ident.span.to(variant.span);
+        if self.match_token(&TokenKind::LParen) {
+            has_parens = true;
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    args.push(self.parse_expression(0).ok()?);
+                    if self.match_token(&TokenKind::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let rparen = self.expect(&TokenKind::RParen, "Expected ')' after enum value arguments.").ok()?;
+            span = ident.span.to(rparen.span);
+        }
+        Some(Expr::EnumLit {
+            enum_name: ident.clone(),
+            type_args,
+            variant,
+            args,
+            has_parens,
+            span,
+        })
     }
 
     fn peek_binary_op(&self) -> Option<(BinaryOp, u8)> {
@@ -1277,7 +1625,13 @@ impl<'a> Parser<'a> {
                     }
                     Stmt::UiApp { app, .. } => stack.push((Node::UiApp(app), child)),
                     Stmt::Expr(expr) => stack.push((Node::Expr(expr), child)),
-                    Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+                    Stmt::Match { target, arms, .. } => {
+                        stack.push((Node::Expr(target), child));
+                        for arm in arms {
+                            stack.push((Node::Block(&arm.body), child));
+                        }
+                    }
+                    Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {}
                 },
                 Node::Expr(expr) => match expr {
                     Expr::Unary { expr, .. } => stack.push((Node::Expr(expr), child)),
@@ -1304,6 +1658,11 @@ impl<'a> Parser<'a> {
                     Expr::Index { base, index, .. } => {
                         stack.push((Node::Expr(base), child));
                         stack.push((Node::Expr(index), child));
+                    }
+                    Expr::EnumLit { args, .. } => {
+                        for arg in args {
+                            stack.push((Node::Expr(arg), child));
+                        }
                     }
                     Expr::Literal { .. } | Expr::Variable { .. } => {}
                 },

@@ -886,3 +886,22 @@ fn ui_form_headless_under_wine() {
     assert!(snapshots[3].contains("Checkbox true"), "after toggle:\n{}", stdout);
     assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
 }
+
+#[test]
+fn enum_singletons_helpers_and_match_under_wine() {
+    let source = "enum Screen {\n    List\n    Detail\n}\nvar screen = Screen.Detail\nprint(screen)\nprint(screen == Screen.Detail)\nmatch screen {\n    List { print(\"list\") }\n    Detail { print(\"detail\") }\n}\nmatch screen {\n    List { print(\"list\") }\n    _ { print(\"other\") }\n}\n";
+    let out = asm(source);
+    for want in [
+        "__nexa_enum_Screen_List:",
+        "__nexa_enum_Screen_Detail:",
+        "__nexa_print_enum_Screen:",
+        "__nexa_release_enum_Screen_0:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    let Some(out) = stdout("win_enum", source) else {
+        eprintln!("no Wine/MinGW toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Screen.Detail\ntrue\ndetail\nother\n");
+}
