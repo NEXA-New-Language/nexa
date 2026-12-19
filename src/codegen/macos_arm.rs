@@ -1768,9 +1768,20 @@ impl<'a> GenCtx<'a> {
             self.gen_expr(other, 0, out);
             // x0 = the string to append. The slot address goes in x0's
             // place: move the append string to x1, load the slot address.
+            // A fresh appendend temporary is stashed and released after
+            // the append (the helper copies from it).
+            let owned = self.owned_heap_type(other).is_some();
+            if owned {
+                out.push_str("    sub sp, sp, #16\n    str x0, [sp]\n");
+            }
             out.push_str("    mov x1, x0\n");
             self.load_slot_address(slot, out);
             out.push_str("    bl ___nexa_str_append\n");
+            if owned {
+                out.push_str("    ldr x0, [sp]\n");
+                self.emit_release_x0(&Type::String, out);
+                out.push_str("    add sp, sp, #16\n");
+            }
             return true;
         }
         if self.is_state_slot(slot) {
@@ -3350,7 +3361,20 @@ impl<'a> GenCtx<'a> {
                     let arg_ty = self.gen_expr(&args[0], depth, out);
                     match arg_ty {
                         Type::String => {
-                            out.push_str("    bl _strlen\n");
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                // A fresh string temporary: measure it,
+                                // then release it (pointer and length are
+                                // stashed in 16 bytes of stack so the
+                                // stack stays aligned for the calls).
+                                out.push_str("    sub sp, sp, #16\n    str x0, [sp]\n");
+                                out.push_str("    bl _strlen\n");
+                                out.push_str("    str x0, [sp, #8]\n");
+                                out.push_str("    ldr x0, [sp]\n");
+                                self.emit_release_x0(&arg_ty, out);
+                                out.push_str("    ldr x0, [sp, #8]\n    add sp, sp, #16\n");
+                            } else {
+                                out.push_str("    bl _strlen\n");
+                            }
                         }
                         _ => {
                             if self.owned_heap_type(&args[0]).is_some() {

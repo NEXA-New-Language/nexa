@@ -2567,9 +2567,22 @@ impl<'a> GenCtx<'a> {
             }
             self.gen_expr(other, 0, out);
             self.spill_float_regs(out);
-            out.push_str(&format!(
-                "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
-            ));
+            if self.owned_heap_type(other).is_some() {
+                // The appendend is a fresh temporary the helper copies
+                // from: release it after the append (stashed above the
+                // 32-byte shadow space).
+                out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
+                out.push_str(&format!(
+                    "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
+                ));
+                out.push_str("    mov rcx, [rsp + 32]\n");
+                self.emit_release_rcx(&Type::String, out);
+                out.push_str("    add rsp, 48\n");
+            } else {
+                out.push_str(&format!(
+                    "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
+                ));
+            }
             self.reload_float_regs(out);
             return true;
         }
@@ -3556,7 +3569,19 @@ impl<'a> GenCtx<'a> {
                     match arg_ty {
                         Type::String => {
                             self.spill_float_regs(out);
-                            out.push_str("    mov rcx, rax\n    call strlen\n");
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                // A fresh string temporary: measure it,
+                                // then release it (pointer and length are
+                                // stashed above the 32-byte shadow space).
+                                out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
+                                out.push_str("    mov rcx, rax\n    call strlen\n");
+                                out.push_str("    mov [rsp + 40], rax\n");
+                                out.push_str("    mov rcx, [rsp + 32]\n");
+                                self.emit_release_rcx(&arg_ty, out);
+                                out.push_str("    mov rax, [rsp + 40]\n    add rsp, 48\n");
+                            } else {
+                                out.push_str("    mov rcx, rax\n    call strlen\n");
+                            }
                             self.reload_float_regs(out);
                         }
                         _ => {
