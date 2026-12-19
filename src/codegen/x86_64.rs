@@ -1089,7 +1089,13 @@ impl<'a> GenCtx<'a> {
             Some(Type::Struct(name.name.clone()))
         } else if matches!(expr, Expr::Array { .. })
             || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
+            || matches!(expr, Expr::Call { callee, .. }
+                if self.analyzed.actions.contains_key(&callee.name)
+                    && matches!(self.expr_type(expr), Type::String | Type::Struct(_) | Type::Array(_)))
         {
+            // A user action returning a heap value transfers one owned
+            // reference to the caller (the callee retains the value it
+            // returns before its exit releases run).
             Some(self.expr_type(expr))
         } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
             if self.owned_heap_type(base).is_some() {
@@ -1703,9 +1709,21 @@ impl<'a> GenCtx<'a> {
             }
             self.gen_expr(other, 0, out);
             self.spill_float_regs(out);
-            out.push_str(&format!(
-                "    mov rsi, rax\n    lea rdi, {loc}\n    call __nexa_str_append\n"
-            ));
+            if self.owned_heap_type(other).is_some() {
+                // The appendend is a fresh temporary the helper copies
+                // from: release it after the append.
+                out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
+                out.push_str(&format!(
+                    "    mov rsi, rax\n    lea rdi, {loc}\n    call __nexa_str_append\n"
+                ));
+                out.push_str("    mov rdi, [rsp]\n");
+                self.emit_release_rdi(&Type::String, out);
+                out.push_str("    add rsp, 16\n");
+            } else {
+                out.push_str(&format!(
+                    "    mov rsi, rax\n    lea rdi, {loc}\n    call __nexa_str_append\n"
+                ));
+            }
             self.reload_float_regs(out);
             return true;
         }
@@ -3391,7 +3409,20 @@ impl<'a> GenCtx<'a> {
                     match arg_ty {
                         Type::String => {
                             self.spill_float_regs(out);
-                            out.push_str("    mov rdi, rax\n    call strlen\n");
+                            if self.owned_heap_type(&args[0]).is_some() {
+                                // A fresh string temporary: measure it,
+                                // then release it (pointer and length are
+                                // stashed in 16 bytes of stack so the
+                                // stack stays aligned for the calls).
+                                out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
+                                out.push_str("    mov rdi, rax\n    call strlen\n");
+                                out.push_str("    mov [rsp + 8], rax\n");
+                                out.push_str("    mov rdi, [rsp]\n");
+                                self.emit_release_rdi(&arg_ty, out);
+                                out.push_str("    mov rax, [rsp + 8]\n    add rsp, 16\n");
+                            } else {
+                                out.push_str("    mov rdi, rax\n    call strlen\n");
+                            }
                             self.reload_float_regs(out);
                         }
                         _ => {

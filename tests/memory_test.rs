@@ -476,3 +476,140 @@ fn rejects_append_misuse() {
     );
 }
 
+
+#[test]
+fn action_return_heap_loop_allocations_stay_bounded() {
+    // Regression: a heap value returned from a user action transfers one
+    // owned reference to the caller. `owned_heap_type` used to miss
+    // action calls, so every receipt retained an extra reference and
+    // leaked it (2M calls grew RSS past 100 MB). The action needs
+    // several statements so it is not inlined away.
+    let bin = build(
+        "action_return_leak_loop",
+        "action make() {\n    var xs = [1, 2, 3, 4, 5, 6, 7, 8]\n    append(xs, 9)\n    return xs\n}\nvar total = 0\nvar i = 0\nwhile i < 1000000 {\n    var ys = make()\n    total = total + ys[0]\n    i = i + 1\n}\nprint(total)\n",
+    );
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn action-return leak-loop binary");
+    let peak = peak_rss_kb(&mut child);
+    let output = child.wait_with_output().expect("wait for binary");
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "1000000\n");
+    assert!(
+        peak < 20 * 1024,
+        "peak RSS was {} KiB for 1M action-returned arrays; memory is leaking",
+        peak
+    );
+}
+
+#[test]
+fn action_return_string_and_struct_owned() {
+    // String and struct returns are owned by the caller too: binding,
+    // aliasing, reassigning and forwarding must neither leak (checked
+    // by the RSS test above for arrays) nor double-free.
+    let out = run_native(
+        "action_return_string",
+        "action greet(name) {\n    var s = \"hello \"\n    s = s + name\n    return s\n}\nvar a = greet(\"nexa\")\nlet b = a\na = greet(\"world\")\nprint(a)\nprint(b)\nprint(greet(\"direct\"))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "hello world\nhello nexa\nhello direct\n");
+
+    let out = run_native(
+        "action_return_struct",
+        "struct Point {\n    x: Int\n    y: Int\n}\naction origin() {\n    var p = Point { x: 3, y: 4 }\n    p.x = p.x + 1\n    return p\n}\nvar a = origin()\nlet b = a\na = origin()\nprint(a.x)\nprint(b.x)\nprint(origin().y)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "4\n4\n4\n");
+}
+
+#[test]
+fn action_return_forwarded_and_consumed() {
+    // Returning another action's heap result, passing it as an argument,
+    // storing it in a container, and using it as an index/len base all
+    // transfer the single owned reference exactly once.
+    let out = run_native(
+        "action_return_forward",
+        "action make() {\n    var xs = [10, 20, 30]\n    append(xs, 40)\n    return xs\n}\naction wrap() {\n    var ys = make()\n    return ys\n}\naction show(n) {\n    print(n)\n    print(n + 1)\n}\nvar a = wrap()\nshow(a[1])\nshow(make()[1])\nprint(a[3])\nprint(make()[2])\nprint(len(make()))\nvar box = [make()]\nprint(box[0][0])\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "20\n21\n20\n21\n40\n30\n4\n10\n");
+}
+
+#[test]
+fn len_of_fresh_string_temp_releases_it() {
+    // `len(<fresh string>)` must release the temporary after measuring
+    // it, like the array branch already did.
+    let out = run_native(
+        "len_fresh_string",
+        "print(len(\"hello\" + \" world\"))\nvar s = \"abc\"\nprint(len(s + \"defg\"))\nprint(len(s))\nprint(s)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "11\n7\n3\nabc\n");
+
+    let bin = build(
+        "len_string_leak_loop",
+        "var chunk = \"0123456789\"\nvar total = 0\nvar i = 0\nwhile i < 1000000 {\n    total = total + len(\"chunk-\" + chunk)\n    i = i + 1\n}\nprint(total)\n",
+    );
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn len-string leak-loop binary");
+    let peak = peak_rss_kb(&mut child);
+    let output = child.wait_with_output().expect("wait for binary");
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "16000000\n");
+    assert!(
+        peak < 20 * 1024,
+        "peak RSS was {} KiB for 1M len() string temporaries; memory is leaking",
+        peak
+    );
+}
+
+#[test]
+fn self_append_fresh_temp_releases_it() {
+    // `s = s + <fresh string>`: the append helper copies from the
+    // appendend, so an owned temporary must be released afterwards.
+    let out = run_native(
+        "self_append_fresh",
+        "var s = \"x\"\nvar t = \"z\"\nvar i = 0\nwhile i < 5 {\n    s = s + (\"y\" + t)\n    i = i + 1\n}\nprint(s)\nprint(len(s))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "xyzyzyzyzyz\n11\n");
+
+    // Aliased appendend (borrowed) must not be released: the helper
+    // falls back to a fresh string and both aliases stay valid.
+    let out = run_native(
+        "self_append_alias",
+        "var s = \"ab\"\nlet t = s\ns = s + t\nprint(s)\nprint(t)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "abab\nab\n");
+
+    let bin = build(
+        "self_append_leak_loop",
+        "var chunk = \"0123456789\"\nvar total = 0\nvar i = 0\nwhile i < 1000000 {\n    var s = \"x\"\n    s = s + (\"chunk-\" + chunk)\n    total = total + len(s)\n    i = i + 1\n}\nprint(total)\n",
+    );
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn self-append leak-loop binary");
+    let peak = peak_rss_kb(&mut child);
+    let output = child.wait_with_output().expect("wait for binary");
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "17000000\n");
+    assert!(
+        peak < 20 * 1024,
+        "peak RSS was {} KiB for 1M self-append temporaries; memory is leaking",
+        peak
+    );
+}
