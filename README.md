@@ -236,7 +236,7 @@ print(fib(10))        // 55
 
 ## Memory freeing
 
-Strings are reference counted. Every string carries a 24-byte header
+Strings, structs, and arrays are reference counted. Every string carries a 24-byte header
 (len, capacity, reference count) before its data; a count of 0 means
 the string is immortal (a literal). A fresh string starts at 1. Copying
 a string variable, or passing one as an action argument, retains it;
@@ -541,9 +541,10 @@ and emits runtime helpers for:
 - Floating-point remainder via `fmod`.
 - Printing integers, floats, strings, and booleans.
 
-Heap strings and structs are reference counted and freed when their count
-reaches 0 (see Memory freeing); arrays are not reference counted yet and
-are reclaimed by the operating system when the process exits.
+Heap strings, structs, and arrays are reference counted and freed when
+their count reaches 0 (see Memory freeing). Array release is
+element-aware: releasing an array also releases its string, struct, and
+nested-array elements.
 
 The backend also applies a small set of safe optimizations at code
 generation time:
