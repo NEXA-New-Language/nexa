@@ -52,6 +52,7 @@ fn expr_has_call(expr: &Expr) -> bool {
         Expr::Binary { left, right, .. } => expr_has_call(left) || expr_has_call(right),
         Expr::Call { .. } => true,
         Expr::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_has_call(e)),
+        Expr::EnumLit { args, .. } => args.iter().any(expr_has_call),
         Expr::Field { base, .. } => expr_has_call(base),
         Expr::Array { elements, .. } => elements.iter().any(expr_has_call),
         Expr::Index { base, index, .. } => expr_has_call(base) || expr_has_call(index),
@@ -81,6 +82,9 @@ fn collect_param_refs(expr: &Expr, params: &[String], refs: &mut Vec<usize>) -> 
         Expr::StructLit { fields, .. } => fields
             .iter()
             .all(|(_, e)| collect_param_refs(e, params, refs)),
+        Expr::EnumLit { args, .. } => args
+            .iter()
+            .all(|e| collect_param_refs(e, params, refs)),
         Expr::Field { base, .. } => collect_param_refs(base, params, refs),
         Expr::Array { elements, .. } => elements
             .iter()
@@ -162,6 +166,24 @@ fn substitute(expr: &Expr, params: &[String], args: &[Expr]) -> Expr {
                 .collect(),
             span: *span,
         },
+        Expr::EnumLit {
+            enum_name,
+            type_args,
+            variant,
+            args: lit_args,
+            has_parens,
+            span,
+        } => Expr::EnumLit {
+            enum_name: enum_name.clone(),
+            type_args: type_args.clone(),
+            variant: variant.clone(),
+            args: lit_args
+                .iter()
+                .map(|e| substitute(e, params, args))
+                .collect(),
+            has_parens: *has_parens,
+            span: *span,
+        },
         Expr::Field { base, field, span } => Expr::Field {
             base: Box::new(substitute(base, params, args)),
             field: field.clone(),
@@ -232,6 +254,11 @@ impl<'a> Inliner<'a> {
                     self.inline_expr(e);
                 }
             }
+            Expr::EnumLit { args, .. } => {
+                for e in args.iter_mut() {
+                    self.inline_expr(e);
+                }
+            }
             Expr::Field { base, .. } => self.inline_expr(base),
             Expr::Array { elements, .. } => {
                 for e in elements.iter_mut() {
@@ -270,7 +297,13 @@ impl<'a> Inliner<'a> {
 
     fn inline_stmt(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::Import { .. } | Stmt::StructDecl { .. } => {}
+            Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {}
+            Stmt::Match { target, arms, .. } => {
+                self.inline_expr(target);
+                for arm in arms.iter_mut() {
+                    self.inline_block(&mut arm.body);
+                }
+            }
             Stmt::Let { value, .. } | Stmt::Var { value, .. } | Stmt::Const { value, .. } => {
                 self.inline_expr(value);
             }

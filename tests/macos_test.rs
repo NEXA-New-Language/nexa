@@ -1051,3 +1051,17 @@ fn rejects_append_misuse_links() {
         "var a = [1, 2]\nlet x = append(a, 3)\nprint(x)\n",
     );
 }
+
+#[test]
+fn enum_singletons_and_helpers_emitted() {
+    // Assembly shape only: no macOS machine here to link or run it.
+    let out = asm("enum Screen {\n    List\n    Detail\n}\nvar screen = Screen.Detail\nprint(screen)\nprint(screen == Screen.Detail)\nmatch screen {\n    List { print(\"list\") }\n    _ { print(\"other\") }\n}\n");
+    for want in [
+        "___nexa_enum_Screen_List:",
+        "___nexa_enum_Screen_Detail:",
+        "___nexa_print_enum_Screen:",
+        "___nexa_release_enum_Screen_0:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+}

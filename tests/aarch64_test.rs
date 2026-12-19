@@ -865,3 +865,22 @@ fn rejects_append_misuse_under_qemu() {
     rejects_append_arm("var a = [1, 2]\nappend(a)\n");
     rejects_append_arm("var a = [1, 2]\nlet x = append(a, 3)\nprint(x)\n");
 }
+
+#[test]
+fn enum_singletons_helpers_and_match_under_qemu() {
+    let source = "enum Screen {\n    List\n    Detail\n}\nvar screen = Screen.Detail\nprint(screen)\nprint(screen == Screen.Detail)\nmatch screen {\n    List { print(\"list\") }\n    Detail { print(\"detail\") }\n}\nmatch screen {\n    List { print(\"list\") }\n    _ { print(\"other\") }\n}\n";
+    let out = asm(source);
+    for want in [
+        "__nexa_enum_Screen_List:",
+        "__nexa_enum_Screen_Detail:",
+        "__nexa_print_enum_Screen:",
+        "__nexa_release_enum_Screen_0:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    let Some(out) = stdout("arm_enum", source) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Screen.Detail\ntrue\ndetail\nother\n");
+}

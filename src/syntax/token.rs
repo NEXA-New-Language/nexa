@@ -15,6 +15,8 @@ pub enum TokenKind {
     Action,
     Import,
     Struct,
+    Enum,
+    Match,
     If,
     Else,
     While,

@@ -96,6 +96,19 @@ pub enum Expr {
         index: Box<Expr>,
         span: Span,
     },
+    /// An enum value: `Screen.List`, `Shape.Circle(2.0)`, or with
+    /// explicit type arguments `Option<Int>.None`. `has_parens`
+    /// distinguishes `Point` from `Point()`: the empty-parentheses
+    /// form parses but is a semantic error (write it without
+    /// parentheses), so the parser records which form was written.
+    EnumLit {
+        enum_name: Ident,
+        type_args: Vec<TypeExpr>,
+        variant: Ident,
+        args: Vec<Expr>,
+        has_parens: bool,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -110,6 +123,7 @@ impl Expr {
             Expr::Field { span, .. } => *span,
             Expr::Array { span, .. } => *span,
             Expr::Index { span, .. } => *span,
+            Expr::EnumLit { span, .. } => *span,
         }
     }
 }
@@ -130,13 +144,83 @@ pub enum ImportTarget {
     Package(String),
 }
 
+/// A type as written in a declaration: a name (`Int`, `Point`,
+/// `Screen`), an array type (`[Int]`), or a name with type arguments
+/// (`Option<Int>`). Resolved by the analyzer. Type expressions appear
+/// only in declarations (struct fields, enum variant payloads, and
+/// explicit type arguments on an enum value).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    Named {
+        name: Ident,
+        args: Vec<TypeExpr>,
+    },
+    Array {
+        elem: Box<TypeExpr>,
+        span: Span,
+    },
+}
+
+impl TypeExpr {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeExpr::Named { name, .. } => name.span,
+            TypeExpr::Array { span, .. } => *span,
+        }
+    }
+}
+
 /// One field of a struct declaration: `x: Int`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructField {
     pub name: Ident,
-    /// The field type as written (`Int`, `Float`, `String`, `Bool`, or a
-    /// struct name); resolved by the analyzer.
-    pub ty_name: Ident,
+    /// The field type as written; resolved by the analyzer.
+    pub ty: TypeExpr,
+}
+
+/// One variant of an enum declaration: `List`, or with a payload
+/// `Circle(Float)`. `payload` is None when no parentheses were
+/// written; `Some(vec![])` is the `Point()` form, which parses but
+/// is a semantic error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: Ident,
+    pub payload: Option<Vec<TypeExpr>>,
+}
+
+/// One arm of a `match`: a pattern and its block body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+/// A `match` pattern: a variant (`List`, `Shape.Circle(r)`,
+/// qualified or bare) or the wildcard `_`. `has_parens` records the
+/// `Point()` form, a semantic error like in construction. Bindings
+/// are names, or `_` for a discarded payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Variant {
+        qualifier: Option<Ident>,
+        name: Ident,
+        bindings: Vec<Ident>,
+        has_parens: bool,
+        span: Span,
+    },
+    Wildcard {
+        span: Span,
+    },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Variant { span, .. } => *span,
+            Pattern::Wildcard { span } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,6 +236,25 @@ pub enum Stmt {
     StructDecl {
         name: Ident,
         fields: Vec<StructField>,
+        span: Span,
+    },
+    /// An enum declaration: `enum Screen { List, Stats }`, or with
+    /// type parameters `enum Option<T> { Some(T), None }` (generic
+    /// enums are a later slice; the syntax is parsed now so the
+    /// analyzer can reject it with a clear message).
+    EnumDecl {
+        name: Ident,
+        type_params: Vec<Ident>,
+        variants: Vec<EnumVariant>,
+        span: Span,
+    },
+    /// A `match` statement: `match screen { List { ... } _ { ... } }`.
+    /// `keyword_span` is the `match` keyword, where exhaustiveness
+    /// errors point.
+    Match {
+        target: Expr,
+        arms: Vec<MatchArm>,
+        keyword_span: Span,
         span: Span,
     },
     Let {
@@ -219,6 +322,8 @@ impl Stmt {
         match self {
             Stmt::Import { span, .. } => *span,
             Stmt::StructDecl { span, .. } => *span,
+            Stmt::EnumDecl { span, .. } => *span,
+            Stmt::Match { span, .. } => *span,
             Stmt::Let { span, .. } => *span,
             Stmt::Var { span, .. } => *span,
             Stmt::Const { span, .. } => *span,

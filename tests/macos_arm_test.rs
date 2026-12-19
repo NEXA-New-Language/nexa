@@ -1290,3 +1290,17 @@ fn ui_counter_links() {
     // a Mach-O binary is produced at all.
     assert_macho(&bin);
 }
+
+#[test]
+fn enum_singletons_and_helpers_emitted() {
+    // Assembly shape only: no macOS machine here to link or run it.
+    let out = asm("enum Screen {\n    List\n    Detail\n}\nvar screen = Screen.Detail\nprint(screen)\nprint(screen == Screen.Detail)\nmatch screen {\n    List { print(\"list\") }\n    _ { print(\"other\") }\n}\n");
+    for want in [
+        "___nexa_enum_Screen_List:",
+        "___nexa_enum_Screen_Detail:",
+        "___nexa_print_enum_Screen:",
+        "___nexa_release_enum_Screen_0:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+}
