@@ -973,7 +973,13 @@ impl<'a> GenCtx<'a> {
             Some(Type::Struct(name.name.clone()))
         } else if matches!(expr, Expr::Array { .. })
             || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
+            || matches!(expr, Expr::Call { callee, .. }
+                if self.analyzed.actions.contains_key(&callee.name)
+                    && matches!(self.expr_type(expr), Type::String | Type::Struct(_) | Type::Array(_)))
         {
+            // A user action returning a heap value transfers one owned
+            // reference to the caller (the callee retains the value it
+            // returns before its exit releases run).
             Some(self.expr_type(expr))
         } else if let Expr::Field { base, .. } | Expr::Index { base, .. } = expr {
             if self.owned_heap_type(base).is_some() {

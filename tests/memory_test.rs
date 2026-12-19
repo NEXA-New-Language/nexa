@@ -476,3 +476,65 @@ fn rejects_append_misuse() {
     );
 }
 
+
+#[test]
+fn action_return_heap_loop_allocations_stay_bounded() {
+    // Regression: a heap value returned from a user action transfers one
+    // owned reference to the caller. `owned_heap_type` used to miss
+    // action calls, so every receipt retained an extra reference and
+    // leaked it (2M calls grew RSS past 100 MB). The action needs
+    // several statements so it is not inlined away.
+    let bin = build(
+        "action_return_leak_loop",
+        "action make() {\n    var xs = [1, 2, 3, 4, 5, 6, 7, 8]\n    append(xs, 9)\n    return xs\n}\nvar total = 0\nvar i = 0\nwhile i < 1000000 {\n    var ys = make()\n    total = total + ys[0]\n    i = i + 1\n}\nprint(total)\n",
+    );
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn action-return leak-loop binary");
+    let peak = peak_rss_kb(&mut child);
+    let output = child.wait_with_output().expect("wait for binary");
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "1000000\n");
+    assert!(
+        peak < 20 * 1024,
+        "peak RSS was {} KiB for 1M action-returned arrays; memory is leaking",
+        peak
+    );
+}
+
+#[test]
+fn action_return_string_and_struct_owned() {
+    // String and struct returns are owned by the caller too: binding,
+    // aliasing, reassigning and forwarding must neither leak (checked
+    // by the RSS test above for arrays) nor double-free.
+    let out = run_native(
+        "action_return_string",
+        "action greet(name) {\n    var s = \"hello \"\n    s = s + name\n    return s\n}\nvar a = greet(\"nexa\")\nlet b = a\na = greet(\"world\")\nprint(a)\nprint(b)\nprint(greet(\"direct\"))\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "hello world\nhello nexa\nhello direct\n");
+
+    let out = run_native(
+        "action_return_struct",
+        "struct Point {\n    x: Int\n    y: Int\n}\naction origin() {\n    var p = Point { x: 3, y: 4 }\n    p.x = p.x + 1\n    return p\n}\nvar a = origin()\nlet b = a\na = origin()\nprint(a.x)\nprint(b.x)\nprint(origin().y)\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "4\n4\n4\n");
+}
+
+#[test]
+fn action_return_forwarded_and_consumed() {
+    // Returning another action's heap result, passing it as an argument,
+    // storing it in a container, and using it as an index/len base all
+    // transfer the single owned reference exactly once.
+    let out = run_native(
+        "action_return_forward",
+        "action make() {\n    var xs = [10, 20, 30]\n    append(xs, 40)\n    return xs\n}\naction wrap() {\n    var ys = make()\n    return ys\n}\naction show(n) {\n    print(n)\n    print(n + 1)\n}\nvar a = wrap()\nshow(a[1])\nshow(make()[1])\nprint(a[3])\nprint(make()[2])\nprint(len(make()))\nvar box = [make()]\nprint(box[0][0])\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "20\n21\n20\n21\n40\n30\n4\n10\n");
+}
