@@ -494,6 +494,16 @@ native UI runtime (`src/ui/runtime.c`), not HTML/CSS/JS and not a browser:
 
 Beyond `print` / `assert` / `len` / `append` / `split`:
 
+- **Strings and conversions:** `substring(s, start, length)` and
+  `char_at(s, i)` (a 1-byte `String`; there is no Char type) index
+  bytes, like `len(s)`, and clamp instead of trapping — out of range
+  reads as `""`, a length past the end is truncated, and negative
+  indices do not count from the end. `to_string(x)` renders an
+  `Int` / `Float` / `Bool` exactly as `print` does.
+  `parse_int(s)` / `parse_float(s)` accept surrounding whitespace
+  and a sign and require the whole text to be one number; anything
+  else reads as `0` / `0.0` (there is no `Option` yet), and an `Int`
+  overflow clamps to the `Int` range.
 - **Files:** `save_text(path, text)`, `load_text(path)` (missing file
   reads as `""`; paths are not sandboxed).
 - **datetime:** `now()` (Unix seconds), `today()` and

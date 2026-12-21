@@ -280,7 +280,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" || name.name == "substring" || name.name == "char_at" || name.name == "to_string" || name.name == "parse_int" || name.name == "parse_float" {
                     return (
                         None,
                         vec![self.error(
@@ -2053,6 +2053,115 @@ impl SemanticAnalyzer {
             })
     }
 
+    /// Foundation builtins: substring/char_at/to_string/parse_int/
+    /// parse_float. Kept out of `analyze_expr` on purpose: that
+    /// function recurses once per syntax-tree level, so locals added
+    /// there grow every frame of a deep expression and overflow the
+    /// compiler stack on a few-thousand-term chain (the
+    /// five_thousand_term_expression regression test).
+    #[inline(never)]
+    fn analyze_foundation_builtin(
+        &mut self,
+        callee: &Ident,
+        args: &[Expr],
+        span: &Span,
+    ) -> Result<Type, Diagnostic> {
+        // Foundation builtins (src/file_runtime.c).
+        // substring(s, start, length) and char_at(s, i) work
+        // in bytes, like len(s): indices count bytes, so a
+        // multibyte character is several positions and a
+        // slice can split it. Both clamp instead of
+        // trapping: an out-of-range start/index or a
+        // non-positive length reads as "" (absence is a
+        // value, like load_text/json_get_*), and a length
+        // running past the end is truncated. Negative
+        // indices do not count from the end.
+        // to_string(x) renders Int/Float/Bool exactly as
+        // print does (Float keeps its ".0").
+        // parse_int/parse_float accept surrounding
+        // whitespace and a sign, and require the whole
+        // remaining text to be one number: anything else
+        // (empty, trailing garbage, "inf"/"nan") reads as
+        // 0 / 0.0, again like json_get_*. An Int overflow
+        // clamps to the Int range. There is no Option yet
+        // to report failure with; that arrives with enum
+        // slice 2.
+        let (params, ret, example): (Vec<Type>, Type, &str) =
+            match callee.name.as_str() {
+                "substring" => (
+                    vec![Type::String, Type::Int, Type::Int],
+                    Type::String,
+                    "substring(text, 0, 3)",
+                ),
+                "char_at" => (
+                    vec![Type::String, Type::Int],
+                    Type::String,
+                    "char_at(text, 0)",
+                ),
+                "parse_int" => {
+                    (vec![Type::String], Type::Int, "parse_int(text)")
+                }
+                "parse_float" => {
+                    (vec![Type::String], Type::Float, "parse_float(text)")
+                }
+                // to_string: checked separately below.
+                _ => (vec![], Type::String, "to_string(42)"),
+            };
+        Ok(
+            if callee.name == "to_string" {
+                if args.len() != 1 {
+                    return Err(self.error(
+                        *span,
+                        "to_string() requires exactly one argument.",
+                        Some("Example: to_string(42)".into()),
+                    ));
+                }
+                let argument_type = self.analyze_expr(&args[0])?;
+                match self.apply(&argument_type) {
+                    Type::Int | Type::Float | Type::Bool => {}
+                    Type::Unknown(_) => {
+                        self.deferred_checks.push(DeferredCheck::OneOf {
+                            ty: argument_type.clone(),
+                            allowed: vec![Type::Int, Type::Float, Type::Bool],
+                            span: args[0].span(),
+                            message: "to_string() requires an Int, Float or Bool."
+                                .into(),
+                        });
+                    }
+                    other => {
+                        return Err(self.error(
+                            args[0].span(),
+                            format!(
+                                "to_string() requires an Int, Float or Bool, found {:?}.",
+                                other
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                Type::String
+            } else {
+                if args.len() != params.len() {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "{}() requires exactly {} argument{}.",
+                            callee.name,
+                            params.len(),
+                            if params.len() == 1 { "" } else { "s" }
+                        ),
+                        Some(format!("Example: {}", example)),
+                    ));
+                }
+                for (arg, ty) in args.iter().zip(params.iter()) {
+                    let arg_type = self.analyze_expr(arg)?;
+                    self.require_type(&arg_type, ty, arg.span())?;
+                }
+                ret
+            },
+        )
+    }
+
     fn analyze_expr(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         let ty = match expr {
             Expr::Literal { lit, .. } => match lit {
@@ -2465,6 +2574,11 @@ impl SemanticAnalyzer {
                     let sep_type = self.analyze_expr(&args[1])?;
                     self.require_type(&sep_type, &Type::String, args[1].span())?;
                     Type::Array(Box::new(Type::String))
+                } else if matches!(
+                    callee.name.as_str(),
+                    "substring" | "char_at" | "to_string" | "parse_int" | "parse_float"
+                ) {
+                    self.analyze_foundation_builtin(callee, args, span)?
                 } else if matches!(
                     callee.name.as_str(),
                     "now"
@@ -3844,7 +3958,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
                     // append/remove_at on a parameter pin it as an
                     // array (of the appended value's type), so an
                     // action that only appends to its parameter still
@@ -3871,6 +3985,27 @@ impl<'a> InferCtx<'a> {
                                     Type::String
                                 };
                                 self.solver.constrain(id, ty, arg.span());
+                            }
+                        }
+                    }
+                    // The fixed-signature foundation builtins pin a
+                    // parameter passed straight to them (substring's
+                    // text is a String, its start/length are Ints, and
+                    // so on), so a wrapper action still gets a
+                    // signature. to_string accepts Int/Float/Bool, so
+                    // it pins nothing.
+                    let foundation_params: &[Type] = match callee.name.as_str() {
+                        "substring" => &[Type::String, Type::Int, Type::Int],
+                        "char_at" => &[Type::String, Type::Int],
+                        "parse_int" | "parse_float" => &[Type::String],
+                        _ => &[],
+                    };
+                    for (i, ty) in foundation_params.iter().enumerate() {
+                        if let Some(arg) = args.get(i) {
+                            if let Some(id) =
+                                variable_param(arg).and_then(|n| self.param_id(n))
+                            {
+                                self.solver.constrain(id, ty.clone(), arg.span());
                             }
                         }
                     }
@@ -4300,13 +4435,14 @@ impl<'a> InferCtx<'a> {
                 _ => None,
             },
             Expr::Call { callee, .. } => match callee.name.as_str() {
-                "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+                "len" | "now" | "json_get_int" | "http_status" | "parse_int" => Some(Type::Int),
                 "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
-                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers"
+                | "substring" | "char_at" | "to_string" => {
                     Some(Type::String)
                 }
                 "json_has" | "json_get_bool" => Some(Type::Bool),
-                "json_get_float" => Some(Type::Float),
+                "json_get_float" | "parse_float" => Some(Type::Float),
                 "split" => Some(Type::Array(Box::new(Type::String))),
                 _ => None,
             },
@@ -4515,13 +4651,14 @@ fn simple_expr_type(
             _ => None,
         },
         Expr::Call { callee, .. } => match callee.name.as_str() {
-            "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+            "len" | "now" | "json_get_int" | "http_status" | "parse_int" => Some(Type::Int),
             "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
-                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+            | "http_get" | "http_post" | "http_get_headers" | "http_post_headers"
+            | "substring" | "char_at" | "to_string" => {
                 Some(Type::String)
             }
             "json_has" | "json_get_bool" => Some(Type::Bool),
-            "json_get_float" => Some(Type::Float),
+            "json_get_float" | "parse_float" => Some(Type::Float),
             "split" => Some(Type::Array(Box::new(Type::String))),
             _ => None,
         },
@@ -4587,6 +4724,11 @@ fn is_builtin_action(name: &str) -> bool {
             | "http_get_headers"
             | "http_post_headers"
             | "http_status"
+            | "substring"
+            | "char_at"
+            | "to_string"
+            | "parse_int"
+            | "parse_float"
     )
 }
 
@@ -4775,7 +4917,7 @@ fn infer_expr_type(
             if callee.name == "print" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" {
                 return Some(Type::Void);
             }
-            if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" {
+            if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" || callee.name == "parse_int" {
                 return Some(Type::Int);
             }
             if callee.name == "load_text"
@@ -4787,13 +4929,16 @@ fn infer_expr_type(
                 || callee.name == "http_post"
                 || callee.name == "http_get_headers"
                 || callee.name == "http_post_headers"
+                || callee.name == "substring"
+                || callee.name == "char_at"
+                || callee.name == "to_string"
             {
                 return Some(Type::String);
             }
             if callee.name == "json_has" || callee.name == "json_get_bool" {
                 return Some(Type::Bool);
             }
-            if callee.name == "json_get_float" {
+            if callee.name == "json_get_float" || callee.name == "parse_float" {
                 return Some(Type::Float);
             }
             if callee.name == "split" {
