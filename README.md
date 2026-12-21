@@ -407,8 +407,36 @@ and handle the array itself. Enum values are reference counted like
 structs, including heap payloads; releasing a deep recursive chain
 runs in constant stack. A reference cycle (a value that reaches
 itself through struct fields) is never freed — it leaks, but does not
-crash. Generic enums and the built-in `Option`/`Result` types are not
-available yet.
+crash.
+
+Enums can be generic, and `Option<T>` / `Result<T, E>` are built in
+as ordinary generic enums (`Some`/`None`, `Ok`/`Err`):
+
+```nexa
+action load(ok) {
+    if ok {
+        return Result.Ok("data")
+    }
+    return Result.Err("missing")
+}
+
+match load(true) {
+    Ok(text) { print(text) }
+    Err(msg) { print(msg) }
+}
+print(Option.Some(1))        // Option.Some(1)
+var maybe = Option.Some(1)
+maybe = Option.None          // the context pins Option<Int>
+print(Option<Int>.None)      // explicit type arguments also work
+```
+
+Type arguments are inferred from payload values and context: an
+action returning `Result.Ok(text)` on one path and `Result.Err(msg)`
+on another returns `Result<String, String>`. A value whose type
+argument nothing pins down (`let x = Option.None` on its own) is an
+error asking for context or explicit type arguments. Your own
+generic enums work the same way (`enum Box<T> { Full(T), Empty }`,
+up to 4 type parameters).
 
 ## Arrays
 
@@ -586,11 +614,15 @@ Beyond `print` / `assert` / `len` / `append` / `split`:
 - Packages need `git` on your machine, exact versions only, and index
   trust rests on PR review. `save_text` / `load_text` paths are not
   sandboxed.
-- No generics or map type yet
+- No map type yet
   — see the [roadmap](https://github.com/orgs/NEXA-New-Language/projects/1).
 - Reference cycles through struct/enum fields leak (never freed, no
   crash). Printing or comparing a very deep recursive value can hit
   the stack limit and report a runtime error instead of completing.
+- Generic enums are monomorphized: at most 256 distinct
+  instantiations per program and type nesting 64 deep. A generic
+  enum defined in terms of a larger instantiation of itself
+  (`enum Bad<T> { Wrap(Bad<Option<T>>) }`) is rejected.
 
 ## Native runtime behavior
 
