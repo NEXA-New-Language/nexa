@@ -1091,7 +1091,7 @@ impl<'a> GenCtx<'a> {
         }
         (matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
             && self.expr_type(expr) == Type::String)
-            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_get_string" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers")
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_get_string" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string")
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
@@ -3830,17 +3830,19 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
-                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
                     // File builtins (src/file_runtime.c, linked into
                     // every program). Arguments are borrowed; owned
                     // temporaries are released after the call.
                     // load_text/split return a fresh owned heap value.
                     let mut temps = Vec::new();
+                    let mut arg_tys = Vec::new();
                     for (i, arg) in args.iter().enumerate() {
                         let ty = self.gen_expr(arg, depth + i, out);
                         let temp = self.temp_offset(depth + i);
                         store_temp(out, &ty, temp);
                         temps.push(temp);
+                        arg_tys.push(ty);
                     }
                     self.spill_float_regs(out);
                     if !temps.is_empty() {
@@ -3852,7 +3854,20 @@ impl<'a> GenCtx<'a> {
                     if temps.len() > 2 {
                         out.push_str(&format!("    mov rdx, [rbp - {}]\n", temps[2]));
                     }
-                    out.push_str(&format!("    call __nexa_{}\n", callee.name));
+                    // to_string dispatches on its argument type to a
+                    // per-type runtime helper; a Float argument's bits
+                    // ride in the integer register like every builtin
+                    // argument (see __nexa_to_string_float).
+                    let symbol = if callee.name == "to_string" {
+                        match arg_tys[0] {
+                            Type::Float => "__nexa_to_string_float".to_string(),
+                            Type::Bool => "__nexa_to_string_bool".to_string(),
+                            _ => "__nexa_to_string_int".to_string(),
+                        }
+                    } else {
+                        format!("__nexa_{}", callee.name)
+                    };
+                    out.push_str(&format!("    call {}\n", symbol));
                     self.reload_float_regs(out);
                     let owned: Vec<(usize, Type)> = args
                         .iter()
@@ -3874,10 +3889,10 @@ impl<'a> GenCtx<'a> {
                             out.push_str("    xor eax, eax\n");
                             Type::Void
                         }
-                        "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string" | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => Type::String,
-                        "now" | "json_get_int" | "http_status" => Type::Int,
+                        "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string" | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" | "substring" | "char_at" | "to_string" => Type::String,
+                        "now" | "json_get_int" | "http_status" | "parse_int" => Type::Int,
                         "json_has" | "json_get_bool" => Type::Bool,
-                        "json_get_float" => {
+                        "json_get_float" | "parse_float" => {
                             // The runtime returns the double's bits in
                             // rax; move them to the float register.
                             out.push_str("    movq xmm0, rax\n");
