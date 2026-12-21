@@ -613,3 +613,32 @@ fn self_append_fresh_temp_releases_it() {
         peak
     );
 }
+
+#[test]
+fn enum_payload_loop_allocations_stay_bounded() {
+    // One million payload-carrying enum values with heap payloads,
+    // each discarded by reassignment and by match binding. With
+    // reference counting the peak RSS stays bounded; leaking the
+    // enum blocks or their string payloads would grow it by tens
+    // of MB.
+    let bin = build(
+        "enum_payload_leak_loop",
+        "enum Shape {\n    Point\n    Label(String)\n}\nvar shape = Shape.Point\nvar total = 0\nvar i = 0\nwhile i < 1000000 {\n    shape = Shape.Label(\"chunk-\" + \"0123456789\")\n    match shape {\n        Label(text) { total = total + len(text) }\n        Point { total = total + 100 }\n    }\n    i = i + 1\n}\nprint(total)\n",
+    );
+    let mut child = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn enum payload leak-loop binary");
+    let peak = peak_rss_kb(&mut child);
+    let output = child.wait_with_output().expect("wait for binary");
+    let _ = fs::remove_dir_all(bin.parent().unwrap());
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "16000000\n");
+    assert!(
+        peak < 20 * 1024,
+        "peak RSS was {} KiB for 1M enum payload values; memory is leaking",
+        peak
+    );
+}

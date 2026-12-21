@@ -370,6 +370,44 @@ site) and UI state. A struct cannot be printed or compared with `==`;
 print or compare its fields instead. Every declared field must be
 given exactly once in a literal.
 
+## Enums
+
+An enum is a closed set of variants. A variant may carry payload
+values; construction is always qualified, and `match` takes a value
+apart. Match arms must cover every variant (or end with a `_`
+wildcard arm), and payload bindings are immutable.
+
+```nexa
+enum Shape {
+    Point
+    Circle(Float)
+    Rect(Float, Float)
+    Label(String)
+}
+
+var shape = Shape.Circle(2.0)
+print(shape)                  // Shape.Circle(2.0)
+print(shape == Shape.Circle(2.0))  // true
+match shape {
+    Point { print("point") }
+    Circle(r) { print(r) }
+    Rect(w, h) { print(w + h) }
+    Label(text) { print(text) }
+}
+```
+
+Payload types are `Int`, `Float`, `String`, `Bool`, a struct, another
+enum, or an array (`Items([Int])`). Enums can be recursive, so a
+linked list is `enum List { Cons(Int, List), Nil }`. Equality compares
+the variant and then the payloads. An enum that carries an array
+(somewhere inside) cannot be printed or compared with `==`; match it
+and handle the array itself. Enum values are reference counted like
+structs, including heap payloads; releasing a deep recursive chain
+runs in constant stack. A reference cycle (a value that reaches
+itself through struct fields) is never freed — it leaks, but does not
+crash. Generic enums and the built-in `Option`/`Result` types are not
+available yet.
+
 ## Arrays
 
 An array literal holds elements of one type, and elements are read and
@@ -527,8 +565,12 @@ Beyond `print` / `assert` / `len` / `append` / `split`:
 - Packages need `git` on your machine, exact versions only, and index
   trust rests on PR review. `save_text` / `load_text` paths are not
   sandboxed.
-- No enums/pattern matching, generics, break/continue, or map type yet
-  — see the [roadmap](https://github.com/orgs/NEXA-New-Language/projects/1).
+- No generics (including `Option`/`Result`), break/continue, or map
+  type yet — see the
+  [roadmap](https://github.com/orgs/NEXA-New-Language/projects/1).
+- Reference cycles through struct/enum fields leak (never freed, no
+  crash). Printing or comparing a very deep recursive value can hit
+  the stack limit and report a runtime error instead of completing.
 
 ## Native runtime behavior
 
