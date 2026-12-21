@@ -1,4 +1,4 @@
-use crate::project::builder::{BuildMode, NativeBuilder};
+use crate::project::builder::{BuildMode, BuildOptions, NativeBuilder};
 use crate::project::dependency::DependencyManager;
 use crate::project::git::{checkout_git, GitSelector};
 use crate::project::index::{find_package, load_index, search as index_search, IndexOptions};
@@ -93,7 +93,7 @@ impl CliHandler {
         )
     }
 
-    pub fn handle_build(release: bool, target: Target) -> Result<(), String> {
+    pub fn handle_build(release: bool, target: Target, verbose: bool) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let mode = if release {
             BuildMode::Release
@@ -101,28 +101,22 @@ impl CliHandler {
             BuildMode::Debug
         };
 
-        let result = NativeBuilder::build_with_target(&project_dir, mode, target)?;
-
-        let mode_str = match result.mode {
-            BuildMode::Debug => "unoptimized + debuginfo",
-            BuildMode::Release => "optimized [release]",
-        };
-        let target_str = if target == Target::host() {
-            String::new()
-        } else {
-            format!(" for {}", target.triple())
-        };
+        // The builder prints the Compiling header and one line per
+        // stage as it completes; only the Finished line is ours.
+        let result = NativeBuilder::build_with_options(
+            &project_dir,
+            mode,
+            target,
+            BuildOptions {
+                verbose,
+                print_log: true,
+            },
+        )?;
 
         println!(
-            "   Compiling `{}` ({}){}",
-            result.binary_path.file_name().unwrap().to_string_lossy(),
-            mode_str,
-            target_str
-        );
-        println!(
-            "    Finished {} target(s) in {:.2}s (Binary size: {} KB)",
+            "    Finished {} in {:.2}s (Binary size: {} KB)",
             match result.mode {
-                BuildMode::Debug => "dev",
+                BuildMode::Debug => "debug",
                 BuildMode::Release => "release",
             },
             result.duration.as_secs_f64(),
@@ -132,7 +126,7 @@ impl CliHandler {
         Ok(())
     }
 
-    pub fn handle_run(release: bool, target: Target) -> Result<(), String> {
+    pub fn handle_run(release: bool, target: Target, verbose: bool) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let mode = if release {
             BuildMode::Release
@@ -140,7 +134,17 @@ impl CliHandler {
             BuildMode::Debug
         };
 
-        let result = NativeBuilder::build_with_target(&project_dir, mode, target)?;
+        // Same build log as `nexa build`: run builds through the
+        // same pipeline, so it shows the same stages.
+        let result = NativeBuilder::build_with_options(
+            &project_dir,
+            mode,
+            target,
+            BuildOptions {
+                verbose,
+                print_log: true,
+            },
+        )?;
 
         // A binary built for another target cannot run on this machine.
         if target != Target::host() {
