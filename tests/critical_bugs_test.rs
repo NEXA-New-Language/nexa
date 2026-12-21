@@ -318,14 +318,17 @@ fn ui_text_enum_renders_variant_name_not_pointer() {
     ] {
         let asm = compile_to_assembly_for_target("test.nexa", source, target)
             .expect("should compile");
+        // Enum Text renders piecewise (begin/append_str/end) since
+        // payload variants landed; the variant name goes through the
+        // string append, never an int path.
         assert!(
-            asm.contains("nexa_ui_text_str"),
+            asm.contains("nexa_ui_text_append_str"),
             "{:?} should render the variant name as text:\n{}",
             target,
             asm
         );
         assert!(
-            !asm.contains("nexa_ui_text_int"),
+            !asm.contains("nexa_ui_text_int") && !asm.contains("nexa_ui_text_append_int"),
             "{:?} must not render an enum through the int path:\n{}",
             target,
             asm
