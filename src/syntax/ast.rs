@@ -304,6 +304,28 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    /// A `for` loop over an array: `for item in items { ... }`, or
+    /// with the index, `for item, i in items { ... }` (the same shape
+    /// as the UI `ForEach(item, i in items)`). The iterable is
+    /// evaluated once; `item` (and `index`) are bound fresh for each
+    /// element and are immutable, like `let`.
+    For {
+        item: Ident,
+        index: Option<Ident>,
+        iterable: Expr,
+        body: Block,
+        span: Span,
+    },
+    /// `break`: leave the innermost enclosing loop (`while`,
+    /// `repeat` or `for`). Outside a loop it is a semantic error.
+    Break {
+        span: Span,
+    },
+    /// `continue`: jump to the next iteration of the innermost
+    /// enclosing loop. Outside a loop it is a semantic error.
+    Continue {
+        span: Span,
+    },
     /// `return <expr>` (or bare `return`) inside an action: hands the value
     /// back to the caller. Top-level `return` and returning a value from a
     /// UI event handler are rejected by semantic analysis.
@@ -332,6 +354,9 @@ impl Stmt {
             Stmt::If { span, .. } => *span,
             Stmt::While { span, .. } => *span,
             Stmt::Repeat { span, .. } => *span,
+            Stmt::For { span, .. } => *span,
+            Stmt::Break { span } => *span,
+            Stmt::Continue { span } => *span,
             Stmt::Return { span, .. } => *span,
             Stmt::UiApp { span, .. } => *span,
             Stmt::Expr(expr) => expr.span(),

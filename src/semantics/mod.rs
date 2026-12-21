@@ -15,6 +15,11 @@ pub struct AnalyzedProgram {
     pub bindings: HashMap<Span, usize>,
     pub slot_types: Vec<Type>,
     pub repeat_counters: HashMap<Span, usize>,
+    /// Hidden slots of each `for` loop, keyed by the loop's span:
+    /// the retained array being iterated and the iteration counter.
+    /// The item (and index) are ordinary bindings, found through
+    /// `bindings` like any other variable.
+    pub for_loops: HashMap<Span, ForLoopSlots>,
     /// One signature per overload of each action name, in definition order.
     pub actions: HashMap<String, Vec<ActionSignature>>,
     /// Which overload each call site resolved to (call span -> overload index).
@@ -49,6 +54,16 @@ pub struct StructDef {
 pub struct EnumDef {
     pub variants: Vec<String>,
     pub span: Span,
+}
+
+/// The hidden slots a `for` loop iterates with (see
+/// `AnalyzedProgram::for_loops`).
+#[derive(Debug, Clone, Copy)]
+pub struct ForLoopSlots {
+    /// The array being iterated, retained for the loop's duration.
+    pub array: usize,
+    /// The index of the next element to bind.
+    pub counter: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +153,11 @@ pub struct SemanticAnalyzer {
     /// is what makes `Screen.List` unambiguous next to field access.
     enums: HashMap<String, EnumDef>,
     ret_context: RetContext,
+    /// How many loops enclose the statement being analyzed. `break`
+    /// and `continue` are errors at depth 0; entering an action or a
+    /// UI handler resets it, so a loop can never be broken out of
+    /// from inside a nested function.
+    loop_depth: usize,
     /// Bindings for inference variables (`Type::Unknown(id)`), created
     /// for empty array literals and bound by unification during the
     /// main pass. Applied to every recorded type before the analyzed
@@ -165,6 +185,7 @@ impl SemanticAnalyzer {
             structs: HashMap::new(),
             enums: HashMap::new(),
             ret_context: RetContext::TopLevel,
+            loop_depth: 0,
             substitutions: HashMap::new(),
             next_unknown: 0,
             unknown_origins: Vec::new(),
@@ -323,6 +344,7 @@ impl SemanticAnalyzer {
             bindings: HashMap::new(),
             slot_types: Vec::new(),
             repeat_counters: HashMap::new(),
+            for_loops: HashMap::new(),
             actions: self.actions.clone(),
             call_targets: self.call_targets.clone(),
             state_slots: HashSet::new(),
@@ -336,10 +358,12 @@ impl SemanticAnalyzer {
             self.set_source_file(program, i);
             let scope_depth = self.scopes.len();
             let ret_context = self.ret_context.clone();
+            let loop_depth = self.loop_depth;
             if let Err(diag) = self.analyze_stmt(stmt) {
                 errors.push(diag);
                 self.scopes.truncate(scope_depth);
                 self.ret_context = ret_context;
+                self.loop_depth = loop_depth;
             }
         }
 
@@ -1131,6 +1155,7 @@ impl SemanticAnalyzer {
                     &mut self.ret_context,
                     RetContext::Action(signature.ret.clone()),
                 );
+                let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 self.push_scope();
                 for (param, ty) in params.iter().zip(signature.params.iter()) {
                     self.declare(param, ty.clone(), true, param.span)?;
@@ -1140,6 +1165,7 @@ impl SemanticAnalyzer {
                 }
                 self.pop_scope();
                 self.ret_context = prev_context;
+                self.loop_depth = prev_loop_depth;
                 if signature.ret != Type::Void && !block_definitely_returns(body) {
                     return Err(self.error(
                         name.span,
@@ -1231,7 +1257,10 @@ impl SemanticAnalyzer {
             } => {
                 let condition_type = self.analyze_expr(condition)?;
                 self.require_type(&condition_type, &Type::Bool, condition.span())?;
-                self.analyze_block(body)?;
+                self.loop_depth += 1;
+                let result = self.analyze_block(body);
+                self.loop_depth -= 1;
+                result?;
             }
             Stmt::Repeat { count, body, span } => {
                 let count_type = self.analyze_expr(count)?;
@@ -1242,7 +1271,107 @@ impl SemanticAnalyzer {
                     .unwrap()
                     .repeat_counters
                     .insert(*span, slot);
-                self.analyze_block(body)?;
+                self.loop_depth += 1;
+                let result = self.analyze_block(body);
+                self.loop_depth -= 1;
+                result?;
+            }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                span,
+            } => {
+                // The iterable is evaluated once and retained by the
+                // loop, so appending to (or rebinding) the array
+                // variable inside the body does not change what is
+                // iterated: `append` is copy-on-write on a shared
+                // array, and the loop holds a share. Element writes
+                // and `remove_at` act on the shared array itself and
+                // are visible to later iterations.
+                let iterable_type = self.analyze_expr(iterable)?;
+                let elem_ty = match self.apply(&iterable_type) {
+                    Type::Array(elem) => *elem,
+                    Type::Unknown(_) => {
+                        // A still-empty array literal: defer the
+                        // element check like indexing does, so a
+                        // later append can pin the element type.
+                        let result = self.fresh_derived_unknown();
+                        self.deferred_checks.push(DeferredCheck::Index {
+                            base: iterable_type.clone(),
+                            result: result.clone(),
+                            span: iterable.span(),
+                        });
+                        result
+                    }
+                    Type::String => {
+                        return Err(self.error(
+                            iterable.span(),
+                            "for cannot iterate over a String.",
+                            Some(
+                                "Iterate over an array, e.g. for x in xs { ... }. For text, split it into parts first, or walk it with a while loop."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    other => {
+                        return Err(self.error(
+                            iterable.span(),
+                            format!("for expects an array, found {:?}.", other),
+                            Some("Write for item in items { ... } with an array after 'in'.".into()),
+                        ));
+                    }
+                };
+                let array_slot = self.new_slot(iterable_type);
+                let counter_slot = self.new_slot(Type::Int);
+                self.analyzed.as_mut().unwrap().for_loops.insert(
+                    *span,
+                    ForLoopSlots {
+                        array: array_slot,
+                        counter: counter_slot,
+                    },
+                );
+                // The item (and index) live in the body scope and are
+                // immutable, like `let`: assigning to them does not
+                // write back into the array. Like every NEXA binding
+                // they cannot shadow an existing name.
+                self.push_scope();
+                let declared = self.declare(item, elem_ty, false, item.span).and_then(|()| {
+                    match index {
+                        Some(index) => self.declare(index, Type::Int, false, index.span),
+                        None => Ok(()),
+                    }
+                });
+                let result = declared.and_then(|()| {
+                    self.loop_depth += 1;
+                    let result = body
+                        .statements
+                        .iter()
+                        .try_for_each(|stmt| self.analyze_stmt(stmt));
+                    self.loop_depth -= 1;
+                    result
+                });
+                self.pop_scope();
+                result?;
+            }
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    return Err(self.error(
+                        *span,
+                        "break outside of a loop.",
+                        Some("break only works inside a while, repeat or for loop.".into()),
+                    ));
+                }
+            }
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    return Err(self.error(
+                        *span,
+                        "continue outside of a loop.",
+                        Some("continue only works inside a while, repeat or for loop.".into()),
+                    ));
+                }
             }
             Stmt::UiApp { app, .. } => {
                 self.analyze_ui_app(app)?;
@@ -1985,6 +2114,7 @@ impl SemanticAnalyzer {
         param: Option<(&Ident, Type)>,
     ) -> Result<(), Diagnostic> {
         let prev_context = std::mem::replace(&mut self.ret_context, RetContext::Handler);
+        let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.push_scope();
         if let Some((name, ty)) = param {
             self.declare(name, ty, true, name.span)?;
@@ -1994,6 +2124,7 @@ impl SemanticAnalyzer {
         }
         self.pop_scope();
         self.ret_context = prev_context;
+        self.loop_depth = prev_loop_depth;
         Ok(())
     }
 
@@ -3601,6 +3732,33 @@ impl<'a> InferCtx<'a> {
                     self.walk_stmt(s);
                 }
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_expr(iterable);
+                // Iterating a parameter pins it as an array, like
+                // indexing it does; the item then has the element
+                // type when that is already known.
+                if let Expr::Variable { name } = iterable {
+                    if let Some(id) = self.param_id(&name.name) {
+                        self.solver.mark_array(id);
+                    }
+                }
+                if let Some(Type::Array(elem)) = self.simple_type(iterable) {
+                    self.scope.insert(item.name.clone(), *elem);
+                }
+                if let Some(index) = index {
+                    self.scope.insert(index.name.clone(), Type::Int);
+                }
+                for s in &body.statements {
+                    self.walk_stmt(s);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 // A return expression constrains the parameters it uses, just
                 // like any other expression (e.g. `return a + b`).
@@ -4411,6 +4569,23 @@ fn simple_action_returns(
                     Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
                         scan(&body.statements, scope, structs, enums, found, ok);
                     }
+                    Stmt::For {
+                        item,
+                        index,
+                        iterable,
+                        body,
+                        ..
+                    } => {
+                        if let Some(Type::Array(elem)) =
+                            simple_expr_type(iterable, scope, structs, enums)
+                        {
+                            scope.insert(item.name.clone(), *elem);
+                        }
+                        if let Some(index) = index {
+                            scope.insert(index.name.clone(), Type::Int);
+                        }
+                        scan(&body.statements, scope, structs, enums, found, ok);
+                    }
                     Stmt::Match { arms, .. } => {
                         for arm in arms {
                             scan(&arm.body.statements, scope, structs, enums, found, ok);
@@ -4905,6 +5080,24 @@ impl<'a> RetInferCtx<'a> {
                     self.walk_stmt(s)?;
                 }
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                if let Some(Type::Array(elem)) = self.expr_type(iterable) {
+                    self.scope.insert(item.name.clone(), *elem);
+                }
+                if let Some(index) = index {
+                    self.scope.insert(index.name.clone(), Type::Int);
+                }
+                for s in &body.statements {
+                    self.walk_stmt(s)?;
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { arms, .. } => {
                 for arm in arms {
                     for s in &arm.body.statements {

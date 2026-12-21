@@ -32,4 +32,17 @@ while count > 0 {
     count = count - 1
 }
 
+// 7. for ループと break / continue
+print("--- For Test ---")
+for n, i in [10, 20, 30, 40] {
+    if n == 20 {
+        continue
+    }
+    if n == 40 {
+        break
+    }
+    print(i)
+    print(n)
+}
+
 print("All Grammar Passed Natively!")

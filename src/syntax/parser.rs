@@ -57,6 +57,7 @@ impl<'a> Parser<'a> {
                 Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::Repeat { .. }
+                    | Stmt::For { .. }
                     | Stmt::Action { .. }
                     | Stmt::StructDecl { .. }
                     | Stmt::EnumDecl { .. }
@@ -118,6 +119,13 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::Repeat => self.parse_repeat_stmt(),
+            TokenKind::For => self.parse_for_stmt(),
+            TokenKind::Break => Ok(Stmt::Break {
+                span: self.advance().span,
+            }),
+            TokenKind::Continue => Ok(Stmt::Continue {
+                span: self.advance().span,
+            }),
             TokenKind::Return => self.parse_return_stmt(),
             _ => {
                 // An expression statement, or an assignment whose target is
@@ -531,6 +539,44 @@ impl<'a> Parser<'a> {
         Ok(Stmt::Repeat { count, body, span })
     }
 
+    /// `for item in items { ... }`, or with the index
+    /// `for item, i in items { ... }` — the same shape as the UI
+    /// `ForEach(item, i in items)`. `in` is a plain identifier here,
+    /// not a keyword, exactly as in `ForEach`.
+    fn parse_for_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start_span = self.advance().span;
+        let item = self.expect_identifier("loop item name")?;
+        let index = if self.match_token(&TokenKind::Comma) {
+            Some(self.expect_identifier("loop index name")?)
+        } else {
+            None
+        };
+        let in_tok = self.expect_identifier("'in' after the loop item name")?;
+        if in_tok.name != "in" {
+            return Err(Diagnostic::error(
+                "Syntax Error",
+                self.file_name,
+                in_tok.span,
+                format!(
+                    "Expected 'in' after the loop item name, found '{}'.",
+                    in_tok.name
+                ),
+                Some("Write for item in items { ... }, or for item, i in items { ... }.".into()),
+            ));
+        }
+        let iterable = self.parse_expression(0)?;
+        let body = self.parse_block()?;
+        let span = start_span.to(body.span);
+
+        Ok(Stmt::For {
+            item,
+            index,
+            iterable,
+            body,
+            span,
+        })
+    }
+
     /// `return <expr>` or bare `return` (early exit from a void action).
     /// The value is optional: a newline, `}` or end of file right after
     /// `return` means the bare form.
@@ -574,6 +620,7 @@ impl<'a> Parser<'a> {
                 Stmt::If { .. }
                     | Stmt::While { .. }
                     | Stmt::Repeat { .. }
+                    | Stmt::For { .. }
                     | Stmt::Action { .. }
                     | Stmt::StructDecl { .. }
                     | Stmt::EnumDecl { .. }
@@ -1618,6 +1665,10 @@ impl<'a> Parser<'a> {
                         stack.push((Node::Expr(count), child));
                         stack.push((Node::Block(body), child));
                     }
+                    Stmt::For { iterable, body, .. } => {
+                        stack.push((Node::Expr(iterable), child));
+                        stack.push((Node::Block(body), child));
+                    }
                     Stmt::Return { value, .. } => {
                         if let Some(value) = value {
                             stack.push((Node::Expr(value), child));
@@ -1631,7 +1682,11 @@ impl<'a> Parser<'a> {
                             stack.push((Node::Block(&arm.body), child));
                         }
                     }
-                    Stmt::Import { .. } | Stmt::StructDecl { .. } | Stmt::EnumDecl { .. } => {}
+                    Stmt::Import { .. }
+                    | Stmt::StructDecl { .. }
+                    | Stmt::EnumDecl { .. }
+                    | Stmt::Break { .. }
+                    | Stmt::Continue { .. } => {}
                 },
                 Node::Expr(expr) => match expr {
                     Expr::Unary { expr, .. } => stack.push((Node::Expr(expr), child)),

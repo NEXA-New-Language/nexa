@@ -334,6 +334,11 @@ impl<'a> Inliner<'a> {
                 self.inline_expr(count);
                 self.inline_block(body);
             }
+            Stmt::For { iterable, body, .. } => {
+                self.inline_expr(iterable);
+                self.inline_block(body);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 if let Some(e) = value {
                     self.inline_expr(e);
