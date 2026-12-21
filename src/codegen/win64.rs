@@ -18,6 +18,8 @@ pub struct Win64CodeGen {
     label_id: usize,
     string_literals: Vec<(String, String)>,
     float_literals: Vec<(String, u64)>,
+    /// Runtime-error location prefixes (`file:line:col: `), interned.
+    loc_literals: Vec<(String, String)>,
 }
 
 impl Default for Win64CodeGen {
@@ -32,6 +34,7 @@ impl Win64CodeGen {
             label_id: 0,
             string_literals: Vec::new(),
             float_literals: Vec::new(),
+            loc_literals: Vec::new(),
         }
     }
 
@@ -63,6 +66,8 @@ impl Win64CodeGen {
             labels: &mut self.label_id,
             strings: &mut self.string_literals,
             floats: &mut self.float_literals,
+            locs: &mut self.loc_literals,
+            current_file: String::new(),
             frame_size: 0,
             return_label: None,
             loop_stack: Vec::new(),
@@ -88,7 +93,13 @@ impl Win64CodeGen {
         let mut functions_code = String::new();
         let mut main_body = String::new();
         let mut overload_seen: HashMap<String, usize> = HashMap::new();
-        for stmt in &analyzed.program.statements {
+        for (i, stmt) in analyzed.program.statements.iter().enumerate() {
+            ctx.current_file = analyzed
+                .program
+                .sources
+                .get(i)
+                .cloned()
+                .unwrap_or_default();
             if let Stmt::Action {
                 name, params, body, ..
             } = stmt
@@ -149,6 +160,11 @@ impl Win64CodeGen {
         rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
         for (label, bits) in &self.float_literals {
             rodata.push_str(&format!("{}:\n    .quad {}\n", label, bits));
+        }
+        for (label, content) in &self.loc_literals {
+            rodata.push_str(&format!("{}:\n", label));
+            emit_bytes(&mut rodata, content.as_bytes());
+            rodata.push_str("    .byte 0\n");
         }
         // String literals live in writable .data: their headers carry a
         // reference count (0 = immortal, never freed), and .rodata is
@@ -222,6 +238,8 @@ impl Win64CodeGen {
             labels: &mut self.label_id,
             strings: &mut self.string_literals,
             floats: &mut self.float_literals,
+            locs: &mut self.loc_literals,
+            current_file: String::new(),
             frame_size: 0,
             return_label: None,
             loop_stack: Vec::new(),
@@ -245,7 +263,13 @@ impl Win64CodeGen {
         // through an import) are emitted like in a non-UI program, so
         // handlers can call them.
         let mut overload_seen: HashMap<String, usize> = HashMap::new();
-        for stmt in &analyzed.program.statements {
+        for (i, stmt) in analyzed.program.statements.iter().enumerate() {
+            ctx.current_file = analyzed
+                .program
+                .sources
+                .get(i)
+                .cloned()
+                .unwrap_or_default();
             if let Stmt::Action {
                 name, params, body, ..
             } = stmt
@@ -256,6 +280,16 @@ impl Win64CodeGen {
                 ctx.gen_action(name, params, body, index, count, &mut functions_code);
             }
         }
+        // Handlers, foreach bodies, the render function and the state
+        // initializers all belong to the app statement's file.
+        ctx.current_file = analyzed
+            .program
+            .statements
+            .iter()
+            .position(|stmt| matches!(stmt, Stmt::UiApp { .. }))
+            .and_then(|i| analyzed.program.sources.get(i))
+            .cloned()
+            .unwrap_or_default();
         for (i, handler) in handlers.iter().enumerate() {
             ctx.gen_ui_handler(handler, i, &mut functions_code);
         }
@@ -338,6 +372,11 @@ impl Win64CodeGen {
         rodata.push_str(".LC_sign_mask:\n    .quad 0x8000000000000000, 0\n");
         for (label, bits) in &self.float_literals {
             rodata.push_str(&format!("{}:\n    .quad {}\n", label, bits));
+        }
+        for (label, content) in &self.loc_literals {
+            rodata.push_str(&format!("{}:\n", label));
+            emit_bytes(&mut rodata, content.as_bytes());
+            rodata.push_str("    .byte 0\n");
         }
         // String literals live in writable .data: their headers carry a
         // reference count (0 = immortal, never freed), and .rodata is
@@ -591,6 +630,12 @@ struct GenCtx<'a> {
     labels: &'a mut usize,
     strings: &'a mut Vec<(String, String)>,
     floats: &'a mut Vec<(String, u64)>,
+    locs: &'a mut Vec<(String, String)>,
+    /// File of the top-level statement currently being generated (the
+    /// module loader records one per statement), for runtime-error
+    /// locations. An action body belongs to its declaration's file; a
+    /// UI handler/render/state initializer to the app's file.
+    current_file: String,
     frame_size: usize,
     /// Label of the epilogue of the function currently being generated
     /// (an action or a UI handler). `return` jumps here; None at the top
@@ -648,6 +693,47 @@ impl<'a> GenCtx<'a> {
         }
     }
 
+    /// Intern the `file:line:col: ` prefix for a trap at `span` in the
+    /// file currently being generated, returning its rodata label.
+    fn err_loc_label(&mut self, span: Span) -> String {
+        let text = super::error_location(&self.current_file, span);
+        if let Some((label, _)) = self.locs.iter().find(|(_, c)| *c == text) {
+            return label.clone();
+        }
+        let label = self.label("loc");
+        self.locs.push((label.clone(), text));
+        label
+    }
+
+    /// Emit a call to `__nexa_runtime_error(message, location)` for the
+    /// trap at `span`. The helper aligns its own stack (and allocates
+    /// its shadow space) and never returns, so no adjustment is needed
+    /// here.
+    fn emit_runtime_error(&mut self, out: &mut String, err: &str, span: Span) {
+        let loc = self.err_loc_label(span);
+        out.push_str(&format!(
+            "    lea rcx, [rip + {err}]\n    lea rdx, [rip + {loc}]\n    call __nexa_runtime_error\n"
+        ));
+    }
+
+    /// After an integer add/sub/mul/neg: trap on overflow with the
+    /// location of `span`. The not-overflow branch is the hot path; the
+    /// trap sequence falls through and never returns.
+    fn emit_overflow_trap(&mut self, out: &mut String, span: Span) {
+        let ok = self.label("ovf_ok");
+        out.push_str(&format!("    jno {ok}\n"));
+        self.emit_runtime_error(out, ".Lerr_int_overflow", span);
+        out.push_str(&format!("{ok}:\n"));
+    }
+
+    /// Load the trap location for `span` into r8, the third argument
+    /// register of the runtime helpers that can trap (`__nexa_div`,
+    /// `__nexa_concat`, `__nexa_append_array_*`, ...).
+    fn load_err_loc(&mut self, out: &mut String, span: Span) {
+        let loc = self.err_loc_label(span);
+        out.push_str(&format!("    lea r8, [rip + {loc}]\n"));
+    }
+
     /// Stack-overflow guard at an action's entry: if this frame
     /// (saved registers + frame + slack for calls made from the
     /// deepest frame) would cross the stack limit `main` recorded
@@ -656,17 +742,17 @@ impl<'a> GenCtx<'a> {
     /// could not report the stack bounds; the unsigned comparison
     /// then never triggers. Only scratch registers are used, so
     /// argument registers survive.
-    fn emit_stack_check(&mut self, saved_words: usize, out: &mut String) {
+    fn emit_stack_check(&mut self, saved_words: usize, span: Span, out: &mut String) {
         let needed = self.frame_size + (saved_words + 2) * 8 + 64;
         let ok = self.label("stack_ok");
         out.push_str(&format!("    lea rax, [rsp - {}]\n", needed));
         out.push_str("    cmp rax, [rip + __nexa_stack_limit]\n");
         out.push_str(&format!("    jae {}\n", ok));
-        // Shadow space plus alignment, like the division traps.
-        out.push_str("    sub rsp, 40\n");
-        out.push_str("    lea rcx, [rip + .Lerr_stack_overflow]\n");
-        out.push_str("    mov rdx, 36\n");
-        out.push_str("    call __nexa_runtime_error\n");
+        // The location is the action's declaration: the guard runs in
+        // the callee, so the call site is not known here. The error
+        // helper aligns its own stack, so no shadow space is needed
+        // before this call even though the frame is not set up yet.
+        self.emit_runtime_error(out, ".Lerr_stack_overflow", span);
         out.push_str(&format!("{}:\n", ok));
     }
 
@@ -700,6 +786,7 @@ impl<'a> GenCtx<'a> {
         self.emit_stack_check(
             Self::padded_callee_saved(&int_regs_used).len()
                 + float_regs_used.len().div_ceil(2) * 2,
+            name.span,
             out,
         );
         let saved = Self::push_callee_saved(&int_regs_used, out);
@@ -1779,9 +1866,11 @@ impl<'a> GenCtx<'a> {
     /// `__nexa_runtime_error`.
     ///
     /// Windows calling convention: the array arrives in rcx, the value
-    /// in rdx. Five callee-saved pushes (40 bytes) leave rsp 16-byte
-    /// aligned, so the 32-byte shadow space below them keeps the
-    /// malloc/memcpy/free/retain calls aligned.
+    /// in rdx, the call site's error location in r8 (saved at
+    /// [rsp + 32], above the shadow space). Five callee-saved pushes
+    /// (40 bytes) leave rsp 16-byte aligned, so the 32-byte shadow
+    /// space below them keeps the malloc/memcpy/free/retain calls
+    /// aligned; the extra 16 bytes for the location keep it so.
     fn emit_array_append_helpers(&self, out: &mut String) {
         for elem in self.collect_array_elem_types() {
             let name = Self::type_mangle(&elem);
@@ -1790,7 +1879,7 @@ impl<'a> GenCtx<'a> {
                 name, name
             ));
             out.push_str("    push rbx\n    push r12\n    push r13\n    push r14\n    push r15\n");
-            out.push_str("    sub rsp, 32\n");
+            out.push_str("    sub rsp, 48\n    mov [rsp + 32], r8\n");
             out.push_str("    mov rbx, rcx\n");
             out.push_str("    mov r13, rdx\n");
             out.push_str("    mov r12, [rbx - 24]\n");
@@ -1857,16 +1946,16 @@ impl<'a> GenCtx<'a> {
             out.push_str(&format!(".Lappend_{}_ret:\n", name));
             out.push_str("    lea rax, [r15 + 24]\n");
             out.push_str(&format!(".Lappend_{}_done:\n", name));
-            out.push_str("    add rsp, 32\n");
+            out.push_str("    add rsp, 48\n");
             out.push_str("    pop r15\n    pop r14\n    pop r13\n    pop r12\n    pop rbx\n");
             out.push_str("    ret\n");
             out.push_str(&format!(".Lappend_{}_overflow:\n", name));
             out.push_str("    lea rcx, [rip + .Lerr_arr_size]\n");
-            out.push_str("    mov rdx, 22\n");
+            out.push_str("    mov rdx, [rsp + 32]\n");
             out.push_str("    call __nexa_runtime_error\n");
             out.push_str(&format!(".Lappend_{}_oom:\n", name));
             out.push_str("    lea rcx, [rip + .Lerr_oom]\n");
-            out.push_str("    mov rdx, 14\n");
+            out.push_str("    mov rdx, [rsp + 32]\n");
             out.push_str("    call __nexa_runtime_error\n");
         }
     }
@@ -2721,6 +2810,7 @@ impl<'a> GenCtx<'a> {
         base: &Expr,
         index: &Expr,
         value: &Expr,
+        span: Span,
         depth: usize,
         out: &mut String,
     ) {
@@ -2770,9 +2860,7 @@ impl<'a> GenCtx<'a> {
         }
         out.push_str(&format!("    jmp {}\n", done));
         out.push_str(&format!("{}:\n", bounds));
-        out.push_str(
-            "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
-        );
+        self.emit_runtime_error(out, ".Lerr_index", span);
         out.push_str(&format!("{}:\n", done));
     }
 
@@ -2813,20 +2901,21 @@ impl<'a> GenCtx<'a> {
             }
             self.gen_expr(other, 0, out);
             self.spill_float_regs(out);
+            let err_loc = self.err_loc_label(value.span());
             if self.owned_heap_type(other).is_some() {
                 // The appendend is a fresh temporary the helper copies
                 // from: release it after the append (stashed above the
                 // 32-byte shadow space).
                 out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
                 out.push_str(&format!(
-                    "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
+                    "    mov rdx, rax\n    lea rcx, {loc}\n    lea r8, [rip + {err_loc}]\n    call __nexa_str_append\n"
                 ));
                 out.push_str("    mov rcx, [rsp + 32]\n");
                 self.emit_release_rcx(&Type::String, out);
                 out.push_str("    add rsp, 48\n");
             } else {
                 out.push_str(&format!(
-                    "    mov rdx, rax\n    lea rcx, {loc}\n    call __nexa_str_append\n"
+                    "    mov rdx, rax\n    lea rcx, {loc}\n    lea r8, [rip + {err_loc}]\n    call __nexa_str_append\n"
                 ));
             }
             self.reload_float_regs(out);
@@ -2844,12 +2933,13 @@ impl<'a> GenCtx<'a> {
                 if c != 0 {
                     let instr = if is_add { "add" } else { "sub" };
                     out.push_str(&format!(
-                        "    {} {}{}, {}\n    jo __nexa_int_overflow\n",
+                        "    {} {}{}, {}\n",
                         instr,
                         self.size_prefix(slot),
                         loc,
                         c
                     ));
+                    self.emit_overflow_trap(out, value.span());
                 }
                 true
             }
@@ -2857,11 +2947,12 @@ impl<'a> GenCtx<'a> {
                 self.gen_expr(other, 0, out);
                 let instr = if is_add { "add" } else { "sub" };
                 out.push_str(&format!(
-                    "    {} {}{}, rax\n    jo __nexa_int_overflow\n",
+                    "    {} {}{}, rax\n",
                     instr,
                     self.size_prefix(slot),
                     loc
                 ));
+                self.emit_overflow_trap(out, value.span());
                 true
             }
         }
@@ -2974,7 +3065,7 @@ impl<'a> GenCtx<'a> {
     /// on `i64::MIN` and division by `i64::MIN` folds to a comparison,
     /// exactly like the `__nexa_div` runtime helper. For modulo, the
     /// quotient is computed first and `r = n - (n / c) * c` follows.
-    fn gen_const_divmod(&mut self, op: BinaryOp, c: i64, out: &mut String) {
+    fn gen_const_divmod(&mut self, op: BinaryOp, c: i64, span: Span, out: &mut String) {
         if c == 1 {
             if op == BinaryOp::Mod {
                 out.push_str("    xor eax, eax\n");
@@ -2994,9 +3085,7 @@ impl<'a> GenCtx<'a> {
             out.push_str("    neg rax\n");
             out.push_str(&format!("    jmp {done}\n"));
             out.push_str(&format!("{trap}:\n"));
-            out.push_str(
-                "    lea rcx, [rip + .Lerr_div_overflow]\n    mov rdx, 26\n    call __nexa_runtime_error\n",
-            );
+            self.emit_runtime_error(out, ".Lerr_div_overflow", span);
             out.push_str(&format!("{done}:\n"));
             return;
         }
@@ -3420,7 +3509,7 @@ impl<'a> GenCtx<'a> {
                         self.gen_field_assign(target, value, depth, out);
                     }
                     Expr::Index { base, index, .. } => {
-                        self.gen_index_assign(base, index, value, depth, out);
+                        self.gen_index_assign(base, index, value, target.span(), depth, out);
                     }
                     _ => unreachable!("the parser only builds Variable, Field or Index targets"),
                 }
@@ -3684,7 +3773,8 @@ impl<'a> GenCtx<'a> {
                         );
                     }
                     UnaryOp::Negate => {
-                        out.push_str("    neg rax\n    jo __nexa_int_overflow\n")
+                        out.push_str("    neg rax\n");
+                        self.emit_overflow_trap(out, expr.span());
                     }
                     UnaryOp::Not => {
                         out.push_str("    test rax, rax\n    sete al\n    movzx rax, al\n")
@@ -3754,7 +3844,7 @@ impl<'a> GenCtx<'a> {
                     if let Some(ConstVal::Int(c)) = const_eval(right) {
                         if c != 0 {
                             self.gen_expr(left, depth, out);
-                            self.gen_const_divmod(*op, c, out);
+                            self.gen_const_divmod(*op, c, expr.span(), out);
                             return result_ty;
                         }
                     }
@@ -3786,9 +3876,9 @@ impl<'a> GenCtx<'a> {
                     match op {
                         BinaryOp::Add => {
                             self.spill_float_regs(out);
-                            out.push_str(
-                                "    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_concat\n",
-                            );
+                            out.push_str("    mov rcx, rax\n    mov rdx, rbx\n");
+                            self.load_err_loc(out, expr.span());
+                            out.push_str("    call __nexa_concat\n");
                             self.reload_float_regs(out);
                         }
                         BinaryOp::Equal | BinaryOp::NotEqual => {
@@ -3930,23 +4020,30 @@ impl<'a> GenCtx<'a> {
                 }
 
                 match op {
-                    BinaryOp::Add => out.push_str(
-                        "    add rax, rbx\n    jo __nexa_int_overflow\n",
-                    ),
-                    BinaryOp::Sub => out.push_str(
-                        "    sub rax, rbx\n    jo __nexa_int_overflow\n",
-                    ),
-                    BinaryOp::Mul => out.push_str(
-                        "    imul rax, rbx\n    jo __nexa_int_overflow\n",
-                    ),
+                    BinaryOp::Add => {
+                        out.push_str("    add rax, rbx\n");
+                        self.emit_overflow_trap(out, expr.span());
+                    }
+                    BinaryOp::Sub => {
+                        out.push_str("    sub rax, rbx\n");
+                        self.emit_overflow_trap(out, expr.span());
+                    }
+                    BinaryOp::Mul => {
+                        out.push_str("    imul rax, rbx\n");
+                        self.emit_overflow_trap(out, expr.span());
+                    }
                     BinaryOp::Div => {
                         self.spill_float_regs(out);
-                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_div\n");
+                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n");
+                        self.load_err_loc(out, expr.span());
+                        out.push_str("    call __nexa_div\n");
                         self.reload_float_regs(out);
                     }
                     BinaryOp::Mod => {
                         self.spill_float_regs(out);
-                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n    call __nexa_mod\n");
+                        out.push_str("    mov rcx, rax\n    mov rdx, rbx\n");
+                        self.load_err_loc(out, expr.span());
+                        out.push_str("    call __nexa_mod\n");
                         self.reload_float_regs(out);
                     }
                     _ => unreachable!("integer comparisons use the peephole path"),
@@ -3960,9 +4057,7 @@ impl<'a> GenCtx<'a> {
                     self.gen_expr(&args[0], depth, out);
                     out.push_str("    test rax, rax\n");
                     out.push_str(&format!("    jnz {}\n", ok));
-                    out.push_str(
-                        "    lea rcx, [rip + .Lerr_assert]\n    mov rdx, 17\n    call __nexa_runtime_error\n",
-                    );
+                    self.emit_runtime_error(out, ".Lerr_assert", *span);
                     out.push_str(&format!("{}:\n", ok));
                     out.push_str("    xor eax, eax\n");
                     return Type::Void;
@@ -4116,6 +4211,7 @@ impl<'a> GenCtx<'a> {
                     } else {
                         out.push_str("    mov rdx, rax\n");
                     }
+                    self.load_err_loc(out, *span);
                     out.push_str(&format!(
                         "    call __nexa_append_array_{}\n",
                         Self::type_mangle(&elem_ty)
@@ -4175,9 +4271,7 @@ impl<'a> GenCtx<'a> {
                     out.push_str("    xor eax, eax\n");
                     out.push_str(&format!("    jmp {}\n", done));
                     out.push_str(&format!("{}:\n", bounds));
-                    out.push_str(
-                        "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
-                    );
+                    self.emit_runtime_error(out, ".Lerr_index", *span);
                     out.push_str(&format!("{}:\n", done));
                     return Type::Void;
                 }
@@ -4206,6 +4300,11 @@ impl<'a> GenCtx<'a> {
                     }
                     if temps.len() > 2 {
                         out.push_str(&format!("    mov r8, [rbp - {}]\n", temps[2]));
+                    }
+                    if callee.name == "save_text" {
+                        // save_text's C runtime takes the call site's
+                        // error location as a third argument.
+                        self.load_err_loc(out, *span);
                     }
                     // to_string dispatches on its argument type to a
                     // per-type runtime helper; a Float argument's bits
@@ -4552,9 +4651,7 @@ impl<'a> GenCtx<'a> {
                 }
                 out.push_str(&format!("    jmp {}\n", done));
                 out.push_str(&format!("{}:\n", bounds));
-                out.push_str(
-                    "    lea rcx, [rip + .Lerr_index]\n    mov rdx, 20\n    call __nexa_runtime_error\n",
-                );
+                self.emit_runtime_error(out, ".Lerr_index", expr.span());
                 out.push_str(&format!("{}:\n", done));
             }
         }
@@ -5096,12 +5193,27 @@ fn runtime_asm() -> &'static str {
     r#"
 .globl __nexa_runtime_error
 __nexa_runtime_error:
-    // rcx = message, rdx = length. Write it to stderr (fd 2) via the
-    // MinGW CRT, then exit(1). The 40 bytes are the 32-byte shadow
-    // space plus 8 for alignment.
-    sub rsp, 40
-    mov r8, rdx
-    mov rdx, rcx
+    // rcx = message, rdx = location prefix ("file:line:col: "), both
+    // NUL-terminated. Prints "<location><message>" to stderr (fd 2) via
+    // the MinGW CRT, then exit(1). Never returns, so it aligns its own
+    // stack (callers trap from whatever alignment they happen to be at,
+    // including an action entry with no frame yet) and preserves
+    // nothing. The 48 bytes are the 32-byte shadow space plus slots
+    // for the two pointers above it.
+    and rsp, -16
+    sub rsp, 48
+    mov [rsp + 32], rcx
+    mov [rsp + 40], rdx
+    mov rcx, rdx
+    call strlen
+    mov r8, rax
+    mov rdx, [rsp + 40]
+    mov ecx, 2
+    call write
+    mov rcx, [rsp + 32]
+    call strlen
+    mov r8, rax
+    mov rdx, [rsp + 32]
     mov ecx, 2
     call write
     mov ecx, 1
@@ -5109,7 +5221,8 @@ __nexa_runtime_error:
 
 .globl __nexa_div
 __nexa_div:
-    // rcx = dividend, rdx = divisor. Returns the quotient in rax.
+    // rcx = dividend, rdx = divisor, r8 = error location.
+    // Returns the quotient in rax.
     test rdx, rdx
     jz .Ldiv_zero
     mov rax, -1
@@ -5124,19 +5237,18 @@ __nexa_div:
     idiv rdx
     ret
 .Ldiv_zero:
-    sub rsp, 40
+    mov rdx, r8
     lea rcx, [rip + .Lerr_div_zero]
-    mov rdx, 23
     call __nexa_runtime_error
 .Ldiv_overflow:
-    sub rsp, 40
+    mov rdx, r8
     lea rcx, [rip + .Lerr_div_overflow]
-    mov rdx, 26
     call __nexa_runtime_error
 
 .globl __nexa_mod
 __nexa_mod:
-    // rcx = dividend, rdx = divisor. Returns the remainder in rax.
+    // rcx = dividend, rdx = divisor, r8 = error location.
+    // Returns the remainder in rax.
     test rdx, rdx
     jz .Lmod_zero
     mov rax, -1
@@ -5152,22 +5264,14 @@ __nexa_mod:
     mov rax, rdx
     ret
 .Lmod_zero:
-    sub rsp, 40
+    mov rdx, r8
     lea rcx, [rip + .Lerr_div_zero]
-    mov rdx, 23
     call __nexa_runtime_error
 .Lmod_overflow:
-    sub rsp, 40
+    mov rdx, r8
     lea rcx, [rip + .Lerr_div_overflow]
-    mov rdx, 26
     call __nexa_runtime_error
 
-.globl __nexa_int_overflow
-__nexa_int_overflow:
-    sub rsp, 40
-    lea rcx, [rip + .Lerr_int_overflow]
-    mov rdx, 17
-    call __nexa_runtime_error
 
 .globl __nexa_str_eq
 __nexa_str_eq:
@@ -5183,12 +5287,13 @@ __nexa_str_eq:
 .globl __nexa_concat
 __nexa_concat:
     // rcx = a, rdx = b (data pointers; a 24-byte header holds len, cap,
-    // refcount at -24, -16, -8). Returns a fresh string with spare capacity
-    // for future appends and a reference count of 1; inputs are never
-    // mutated, so aliasing is safe. The frame reserves 56 bytes: the
-    // 32-byte shadow space, a slot for the total length at [rsp + 32]
-    // and one for the capacity at [rsp + 40] (saved across malloc, whose
-    // shadow-space use would overwrite pushed values), plus padding.
+    // refcount at -24, -16, -8), r8 = error location. Returns a fresh
+    // string with spare capacity for future appends and a reference count
+    // of 1; inputs are never mutated, so aliasing is safe. The frame
+    // reserves 56 bytes: the 32-byte shadow space, a slot for the total
+    // length at [rsp + 32], one for the capacity at [rsp + 40] (saved
+    // across malloc, whose shadow-space use would overwrite pushed
+    // values), and the error location at [rsp + 48].
     push rbp
     mov rbp, rsp
     push rbx
@@ -5197,6 +5302,7 @@ __nexa_concat:
     push r14
     push r15
     sub rsp, 56
+    mov [rsp + 48], r8
     mov r12, rcx
     mov r13, rdx
     mov r14, [r12 - 24]
@@ -5245,11 +5351,11 @@ __nexa_concat:
     ret
 .Lconcat_overflow:
     lea rcx, [rip + .Lerr_str_size]
-    mov rdx, 30
+    mov rdx, [rsp + 48]
     call __nexa_runtime_error
 .Lconcat_oom:
     lea rcx, [rip + .Lerr_oom]
-    mov rdx, 14
+    mov rdx, [rsp + 48]
     call __nexa_runtime_error
 
 .globl __nexa_retain
@@ -5304,12 +5410,13 @@ __nexa_alloc_struct:
 .globl __nexa_str_append
 __nexa_str_append:
     // rcx = address of the slot holding the string, rdx = string to
-    // append. Appends in place when the buffer is uniquely owned and has
-    // room; otherwise allocates a fresh string (via __nexa_concat) and
-    // stores it in the slot. The frame reserves 56 bytes: the 32-byte
-    // shadow space, a slot for the fresh string at [rsp + 32] (saved
-    // across the release, whose tail-called free would overwrite a
-    // pushed value), plus padding.
+    // append, r8 = error location. Appends in place when the buffer is
+    // uniquely owned and has room; otherwise allocates a fresh string
+    // (via __nexa_concat) and stores it in the slot. The frame reserves
+    // 56 bytes: the 32-byte shadow space, a slot for the fresh string
+    // at [rsp + 32] (saved across the release, whose tail-called free
+    // would overwrite a pushed value), and the error location at
+    // [rsp + 48].
     push rbp
     mov rbp, rsp
     push rbx
@@ -5318,6 +5425,7 @@ __nexa_str_append:
     push r14
     push r15
     sub rsp, 56
+    mov [rsp + 48], r8
     mov r12, rcx
     mov r13, rdx
     mov rbx, [r12]
@@ -5344,6 +5452,7 @@ __nexa_str_append:
 .Lappend_fresh:
     mov rcx, rbx
     mov rdx, r13
+    mov r8, [rsp + 48]
     call __nexa_concat
     mov [rsp + 32], rax
     mov rcx, rbx
@@ -5361,7 +5470,7 @@ __nexa_str_append:
     ret
 .Lappend_overflow:
     lea rcx, [rip + .Lerr_str_size]
-    mov rdx, 30
+    mov rdx, [rsp + 48]
     call __nexa_runtime_error
 
 __nexa_print_int:
@@ -5454,32 +5563,23 @@ __nexa_print_bool:
 
 .section .rodata
 .Lerr_div_zero:
-    .ascii "integer divide by zero\n"
-.Lerr_div_zero_len = . - .Lerr_div_zero
+    .asciz "integer divide by zero\n"
 .Lerr_div_overflow:
-    .ascii "integer division overflow\n"
-.Lerr_div_overflow_len = . - .Lerr_div_overflow
+    .asciz "integer division overflow\n"
 .Lerr_assert:
-    .ascii "assertion failed\n"
-.Lerr_assert_len = . - .Lerr_assert
+    .asciz "assertion failed\n"
 .Lerr_int_overflow:
-    .ascii "integer overflow\n"
-.Lerr_int_overflow_len = . - .Lerr_int_overflow
+    .asciz "integer overflow\n"
 .Lerr_str_size:
-    .ascii "string concatenation overflow\n"
-.Lerr_str_size_len = . - .Lerr_str_size
+    .asciz "string concatenation overflow\n"
 .Lerr_arr_size:
-    .ascii "array append overflow\n"
-.Lerr_arr_size_len = . - .Lerr_arr_size
+    .asciz "array append overflow\n"
 .Lerr_oom:
-    .ascii "out of memory\n"
-.Lerr_oom_len = . - .Lerr_oom
+    .asciz "out of memory\n"
 .Lerr_index:
-    .ascii "index out of bounds\n"
-.Lerr_index_len = . - .Lerr_index
+    .asciz "index out of bounds\n"
 .Lerr_stack_overflow:
-    .ascii "stack overflow (recursion too deep)\n"
-.Lerr_stack_overflow_len = . - .Lerr_stack_overflow
+    .asciz "stack overflow (recursion too deep)\n"
 .text
 "#
 }

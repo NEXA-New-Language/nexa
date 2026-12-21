@@ -86,16 +86,17 @@ static char *nexa_make_string(const char *data, size_t len) {
 
 /* save_text(path, text): overwrite `path` with `text`. A path that
  * cannot be opened is a runtime error (the program asked to persist
- * data and silently losing it would be worse). */
-void __nexa_save_text(const char *path, const char *text) {
+ * data and silently losing it would be worse). `loc` is the call site's
+ * "file:line:col: " prefix, like every other runtime error. */
+void __nexa_save_text(const char *path, const char *text, const char *loc) {
     FILE *f = fopen(path, "wb");
     if (!f) {
-        fprintf(stderr, "runtime error: cannot save file '%s'\n", path);
+        fprintf(stderr, "%sruntime error: cannot save file '%s'\n", loc, path);
         exit(1);
     }
     size_t len = strlen(text);
     if (len > 0 && fwrite(text, 1, len, f) != len) {
-        fprintf(stderr, "runtime error: cannot save file '%s'\n", path);
+        fprintf(stderr, "%sruntime error: cannot save file '%s'\n", loc, path);
         fclose(f);
         exit(1);
     }
