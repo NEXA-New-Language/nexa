@@ -110,6 +110,7 @@ nexa lint
 nexa build
 nexa build --release
 nexa build --target aarch64-apple-darwin
+nexa build --verbose   # show everything the build does, stage by stage
 nexa run
 nexa test
 nexa add math
