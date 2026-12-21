@@ -485,6 +485,7 @@ impl<'a> GenCtx<'a> {
             Type::Array(elem) => format!("Array_{}", Self::type_mangle(elem)),
             Type::Function { .. } => "Function".to_string(),
             Type::Unknown(_) => unreachable!("unresolved inference variable in codegen"),
+            Type::Param(_) => unreachable!("unsubstituted type parameter in codegen"),
         }
     }
 
@@ -1303,9 +1304,9 @@ impl<'a> GenCtx<'a> {
     /// constant-stack reason.
     fn emit_enum_helpers(&mut self, out: &mut String) {
         for ty in self.enum_instantiations() {
-            let Type::Enum(name, _) = &ty else { unreachable!() };
+            let Type::Enum(name, args) = &ty else { unreachable!() };
             let name = name.clone();
-            let def = self.analyzed.enums[&name].clone();
+            let def = self.analyzed.enums[&name].instantiated(args);
             let release_label = Self::release_label(&ty).unwrap();
             let print_label = Self::enum_print_label(&ty);
             let eq_label = Self::enum_eq_label(&ty);
@@ -2399,11 +2400,11 @@ impl<'a> GenCtx<'a> {
     /// An array payload cannot reach here (the analyzer rejects
     /// Text() of an array-carrying enum).
     fn print_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
-        let Type::Enum(name, _) = ty else {
+        let Type::Enum(name, args) = ty else {
             unreachable!("UI enum print of a non-enum type")
         };
         let name = name.clone();
-        let def = self.analyzed.enums[&name].clone();
+        let def = self.analyzed.enums[&name].instantiated(args);
         out.push_str("    push rax\n    push rax\n");
         let done = self.label("ui_enum_done");
         for (tag, variant) in def.variants.iter().enumerate() {
@@ -2576,10 +2577,11 @@ impl<'a> GenCtx<'a> {
                 out.push_str("    mov rax, [rax]\n");
                 let owned_ty = self.owned_heap_type(target);
                 let enum_name = match &target_ty {
-                    Type::Enum(name, _) => name.clone(),
+                    Type::Enum(name, args) => (name.clone(), args.clone()),
                     _ => unreachable!("match target is an enum (semantics)"),
                 };
-                let def = self.analyzed.enums[&enum_name].clone();
+                let (enum_name, type_args) = enum_name;
+                let def = self.analyzed.enums[&enum_name].instantiated(&type_args);
                 let end = self.label("match_end");
                 let mut arm_labels: Vec<Option<String>> = Vec::new();
                 for arm in arms {

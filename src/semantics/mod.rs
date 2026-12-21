@@ -48,6 +48,10 @@ pub struct StructDef {
 /// variant is its index).
 #[derive(Debug, Clone)]
 pub struct EnumDef {
+    /// Type parameter names (`["T"]` for `enum Option<T>`); empty
+    /// for a non-generic enum. Payload types may mention them as
+    /// `Type::Param` until a use site substitutes type arguments.
+    pub type_params: Vec<String>,
     pub variants: Vec<EnumVariantDef>,
     pub span: Span,
 }
@@ -89,6 +93,72 @@ impl EnumDef {
     pub fn max_payload(&self) -> usize {
         self.variants.iter().map(|v| v.payload.len()).max().unwrap_or(0)
     }
+
+    /// The payload types of one variant with this enum's type
+    /// parameters replaced by `args` (the instantiation's type
+    /// arguments). For a non-generic enum this is just the declared
+    /// payload.
+    /// This definition with type parameters replaced by `args`
+    /// throughout the variant payloads — the monomorphized shape
+    /// code generation emits helpers for.
+    pub fn instantiated(&self, args: &[Type]) -> EnumDef {
+        EnumDef {
+            type_params: Vec::new(),
+            variants: self
+                .variants
+                .iter()
+                .map(|v| EnumVariantDef {
+                    name: v.name.clone(),
+                    payload: v
+                        .payload
+                        .iter()
+                        .map(|ty| substitute_params(ty, &self.type_params, args))
+                        .collect(),
+                })
+                .collect(),
+            span: self.span,
+        }
+    }
+
+    pub fn payload_for(&self, variant: &str, args: &[Type]) -> Option<Vec<Type>> {
+        self.payload_of(variant).map(|payload| {
+            payload
+                .iter()
+                .map(|ty| substitute_params(ty, &self.type_params, args))
+                .collect()
+        })
+    }
+}
+
+/// Replace `Type::Param(name)` by the corresponding type argument,
+/// recursively through array elements and enum type arguments.
+/// A parameter with no matching argument (an arity mismatch the
+/// analyzer rejects earlier) is left as-is.
+pub fn substitute_params(ty: &Type, params: &[String], args: &[Type]) -> Type {
+    match ty {
+        Type::Param(name) => params
+            .iter()
+            .position(|p| p == name)
+            .and_then(|i| args.get(i))
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Type::Array(elem) => Type::Array(Box::new(substitute_params(elem, params, args))),
+        Type::Enum(name, inner) => Type::Enum(
+            name.clone(),
+            inner
+                .iter()
+                .map(|a| substitute_params(a, params, args))
+                .collect(),
+        ),
+        Type::Function { params: ps, ret } => Type::Function {
+            params: ps
+                .iter()
+                .map(|t| substitute_params(t, params, args))
+                .collect(),
+            ret: Box::new(substitute_params(ret, params, args)),
+        },
+        other => other.clone(),
+    }
 }
 
 /// Every type reachable from the analyzed program: expression types,
@@ -97,6 +167,262 @@ impl EnumDef {
 /// backends use this to emit exactly the release/print/equality
 /// helpers the program needs — including helpers only reachable
 /// through a payload (an enum carrying `[Int]` needs the `[Int]`
+/// Syntactic nesting depth of a type (`Option<Option<Int>>` is 3).
+fn type_depth(ty: &Type) -> usize {
+    match ty {
+        Type::Array(elem) => 1 + type_depth(elem),
+        Type::Enum(_, args) => 1 + args.iter().map(type_depth).max().unwrap_or(0),
+        Type::Function { params, ret } => {
+            1 + params
+                .iter()
+                .map(type_depth)
+                .chain(std::iter::once(type_depth(ret)))
+                .max()
+                .unwrap_or(0)
+        }
+        _ => 1,
+    }
+}
+
+/// Does this type mention the type parameter `name` anywhere?
+fn type_mentions_param(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Param(n) => n == name,
+        Type::Array(elem) => type_mentions_param(elem, name),
+        Type::Enum(_, args) => args.iter().any(|a| type_mentions_param(a, name)),
+        Type::Function { params, ret } => {
+            params.iter().any(|t| type_mentions_param(t, name))
+                || type_mentions_param(ret, name)
+        }
+        _ => false,
+    }
+}
+
+/// Edges from a generic enum definition to the generic enums its
+/// payloads mention with one of its own parameters flowing into the
+/// type arguments: `(target, expanding)`. An argument that is not
+/// exactly a bare parameter makes the edge expanding (see
+/// `check_expanding_recursion`).
+fn collect_generic_edges(ty: &Type, params: &[String], out: &mut Vec<(String, bool)>) {
+    match ty {
+        Type::Array(elem) => collect_generic_edges(elem, params, out),
+        Type::Enum(name, args) => {
+            let flows = args
+                .iter()
+                .any(|a| params.iter().any(|p| type_mentions_param(a, p)));
+            if flows {
+                let expanding = args.iter().any(|a| {
+                    params.iter().any(|p| type_mentions_param(a, p))
+                        && !matches!(a, Type::Param(_))
+                });
+                out.push((name.clone(), expanding));
+            }
+            for arg in args {
+                collect_generic_edges(arg, params, out);
+            }
+        }
+        Type::Function { params: ps, ret } => {
+            for t in ps {
+                collect_generic_edges(t, params, out);
+            }
+            collect_generic_edges(ret, params, out);
+        }
+        _ => {}
+    }
+}
+
+/// Can `from` reach `to` following generic-enum edges?
+fn reaches(edges: &HashMap<String, Vec<(String, bool)>>, from: &str, to: &str) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    let mut worklist = vec![from.to_string()];
+    while let Some(name) = worklist.pop() {
+        if name == to {
+            return true;
+        }
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name.clone());
+        if let Some(list) = edges.get(&name) {
+            for (target, _) in list {
+                worklist.push(target.clone());
+            }
+        }
+    }
+    false
+}
+
+/// The inference passes' "not known yet" marker inside a partial
+/// type: `Result<String, ?>` is `Enum("Result", [String, HOLE])`.
+/// It never appears in the main analysis (which uses real inference
+/// variables) or in code generation.
+const HOLE: Type = Type::Unknown(u32::MAX);
+
+/// Merge two partial types: a hole takes the other side, composite
+/// types merge elementwise, equal concrete types merge, anything
+/// else is incompatible (None). This is what lets
+/// `return Result.Ok(text)` on one path and `return Result.Err(msg)`
+/// on another agree on `Result<String, String>`.
+fn merge_partial(a: &Type, b: &Type) -> Option<Type> {
+    if *a == HOLE {
+        return Some(b.clone());
+    }
+    if *b == HOLE {
+        return Some(a.clone());
+    }
+    match (a, b) {
+        (Type::Array(x), Type::Array(y)) => {
+            merge_partial(x, y).map(|elem| Type::Array(Box::new(elem)))
+        }
+        (Type::Enum(n1, args1), Type::Enum(n2, args2))
+            if n1 == n2 && args1.len() == args2.len() =>
+        {
+            let mut merged = Vec::new();
+            for (x, y) in args1.iter().zip(args2.iter()) {
+                merged.push(merge_partial(x, y)?);
+            }
+            Some(Type::Enum(n1.clone(), merged))
+        }
+        (
+            Type::Function {
+                params: p1,
+                ret: r1,
+            },
+            Type::Function {
+                params: p2,
+                ret: r2,
+            },
+        ) if p1.len() == p2.len() => {
+            let mut params = Vec::new();
+            for (x, y) in p1.iter().zip(p2.iter()) {
+                params.push(merge_partial(x, y)?);
+            }
+            Some(Type::Function {
+                params,
+                ret: Box::new(merge_partial(r1, r2)?),
+            })
+        }
+        _ if a == b => Some(a.clone()),
+        _ => None,
+    }
+}
+
+/// Resolve a written type without diagnostics, for the inference
+/// passes: None when it names nothing known or the arity is wrong
+/// (the main pass reports those errors).
+fn resolve_type_expr_simple(
+    ty: &TypeExpr,
+    structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
+) -> Option<Type> {
+    match ty {
+        TypeExpr::Array { elem, .. } => {
+            resolve_type_expr_simple(elem, structs, enums).map(|e| Type::Array(Box::new(e)))
+        }
+        TypeExpr::Named { name, args } => match name.name.as_str() {
+            "Int" if args.is_empty() => Some(Type::Int),
+            "Float" if args.is_empty() => Some(Type::Float),
+            "String" if args.is_empty() => Some(Type::String),
+            "Bool" if args.is_empty() => Some(Type::Bool),
+            other => {
+                if structs.contains_key(other) && args.is_empty() {
+                    Some(Type::Struct(other.to_string()))
+                } else if let Some(def) = enums.get(other) {
+                    if args.len() != def.type_params.len() {
+                        return None;
+                    }
+                    let mut resolved = Vec::new();
+                    for arg in args {
+                        resolved.push(resolve_type_expr_simple(arg, structs, enums)?);
+                    }
+                    Some(Type::Enum(other.to_string(), resolved))
+                } else {
+                    None
+                }
+            }
+        },
+    }
+}
+
+/// The type of an enum construction as far as the inference passes
+/// can tell: explicit type arguments resolve directly; otherwise
+/// each type parameter starts as a hole and the payload pattern is
+/// matched against the argument types known so far
+/// (`Result.Ok(text)` -> `Result<String, ?>`, `Option.None` ->
+/// `Option<?>`). None when the enum/variant is unknown or the
+/// argument types contradict the payload (main pass reports).
+fn simple_enum_type(
+    enum_name: &str,
+    variant: &str,
+    type_args: &[TypeExpr],
+    arg_types: &[Option<Type>],
+    structs: &HashMap<String, StructDef>,
+    enums: &HashMap<String, EnumDef>,
+) -> Option<Type> {
+    let def = enums.get(enum_name)?;
+    let payload = def.payload_of(variant)?;
+    if !type_args.is_empty() {
+        if type_args.len() != def.type_params.len() {
+            return None;
+        }
+        let mut resolved = Vec::new();
+        for arg in type_args {
+            resolved.push(resolve_type_expr_simple(arg, structs, enums)?);
+        }
+        return Some(Type::Enum(enum_name.to_string(), resolved));
+    }
+    if arg_types.len() != payload.len() {
+        return None;
+    }
+    let mut args: Vec<Type> = vec![HOLE; def.type_params.len()];
+    for (pattern, actual) in payload.iter().zip(arg_types.iter()) {
+        if let Some(actual) = actual {
+            if !match_payload_pattern(pattern, actual, &def.type_params, &mut args) {
+                return None;
+            }
+        }
+    }
+    Some(Type::Enum(enum_name.to_string(), args))
+}
+
+/// Match a declared payload pattern (which may mention type
+/// parameters) against a known argument type, filling in `args`.
+fn match_payload_pattern(
+    pattern: &Type,
+    actual: &Type,
+    params: &[String],
+    args: &mut [Type],
+) -> bool {
+    match pattern {
+        Type::Param(name) => match params.iter().position(|p| p == name) {
+            Some(i) => match merge_partial(&args[i], actual) {
+                Some(merged) => {
+                    args[i] = merged;
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        },
+        Type::Array(elem) => match actual {
+            Type::Array(actual_elem) => match_payload_pattern(elem, actual_elem, params, args),
+            _ => false,
+        },
+        Type::Enum(name, inner) => match actual {
+            Type::Enum(actual_name, actual_args)
+                if actual_name == name && actual_args.len() == inner.len() =>
+            {
+                inner
+                    .iter()
+                    .zip(actual_args.iter())
+                    .all(|(p, a)| match_payload_pattern(p, a, params, args))
+            }
+            _ => false,
+        },
+        other => merge_partial(other, actual).is_some(),
+    }
+}
+
 /// array release helper even when no `[Int]` value is written).
 pub fn reachable_types(analyzed: &AnalyzedProgram) -> Vec<Type> {
     let mut worklist: Vec<Type> = Vec::new();
@@ -111,8 +437,14 @@ pub fn reachable_types(analyzed: &AnalyzedProgram) -> Vec<Type> {
     for def in analyzed.structs.values() {
         worklist.extend(def.fields.iter().map(|(_, ty)| ty.clone()));
     }
-    for name in analyzed.enums.keys() {
-        worklist.push(Type::Enum(name.clone(), Vec::new()));
+    for (name, def) in &analyzed.enums {
+        // A generic enum is only reachable through concrete
+        // instantiations in use; seeding it bare would emit helpers
+        // for a type with unsubstituted parameters (the prelude
+        // Option/Result must not count when unused).
+        if def.type_params.is_empty() {
+            worklist.push(Type::Enum(name.clone(), Vec::new()));
+        }
     }
     let mut seen: Vec<Type> = Vec::new();
     while let Some(ty) = worklist.pop() {
@@ -121,10 +453,17 @@ pub fn reachable_types(analyzed: &AnalyzedProgram) -> Vec<Type> {
         }
         match &ty {
             Type::Array(elem) => worklist.push((**elem).clone()),
-            Type::Enum(name, _) => {
+            Type::Enum(name, args) => {
+                worklist.extend(args.iter().cloned());
                 if let Some(def) = analyzed.enums.get(name) {
                     for variant in &def.variants {
-                        worklist.extend(variant.payload.iter().cloned());
+                        for payload_ty in &variant.payload {
+                            worklist.push(substitute_params(
+                                payload_ty,
+                                &def.type_params,
+                                args,
+                            ));
+                        }
                     }
                 }
             }
@@ -254,7 +593,7 @@ pub struct SemanticAnalyzer {
     next_unknown: u32,
     /// Where each inference variable came from (the `[]` literal), for
     /// the error when nothing ever pins its element type.
-    unknown_origins: Vec<(u32, Span, String)>,
+    unknown_origins: Vec<(u32, Span, String, String, String)>,
     /// Checks deferred until inference variables are bound.
     deferred_checks: Vec<DeferredCheck>,
 }
@@ -462,17 +801,20 @@ impl SemanticAnalyzer {
             }
         }
         if errors.is_empty() {
-            for (id, span, file) in &self.unknown_origins {
-                if Self::contains_unknown(&self.apply(&Type::Unknown(*id))) {
+            // One error per origin site: a construction with two
+            // unpinned type arguments reports once, not per argument.
+            let mut reported: Vec<(Span, &String)> = Vec::new();
+            for (id, span, file, message, hint) in &self.unknown_origins {
+                if Self::contains_unknown(&self.apply(&Type::Unknown(*id)))
+                    && !reported.contains(&(*span, message))
+                {
+                    reported.push((*span, message));
                     errors.push(Diagnostic::error(
                         "Semantic Error",
                         file.clone(),
                         *span,
-                        "Cannot infer the element type of this empty array.",
-                        Some(
-                            "Append a value to it, e.g. append(xs, 1), or assign an array with elements, e.g. xs = [1]."
-                                .into(),
-                        ),
+                        message.clone(),
+                        Some(hint.clone()),
                     ));
                 }
             }
@@ -493,6 +835,41 @@ impl SemanticAnalyzer {
                     }
                     signature.ret = self.apply(&signature.ret);
                 }
+            }
+            // Monomorphization limits: each distinct generic
+            // instantiation emits its own helpers, and a type nested
+            // deeper than 64 (Option<Option<...>>) is a runaway
+            // definition, not a program. Both are errors with the
+            // counts, not silent truncation.
+            let reachable = reachable_types(&analyzed);
+            let instantiations = reachable
+                .iter()
+                .filter(|ty| matches!(ty, Type::Enum(_, args) if !args.is_empty()))
+                .count();
+            let max_depth = reachable.iter().map(type_depth).max().unwrap_or(0);
+            let span = program
+                .statements
+                .first()
+                .map(|stmt| stmt.span())
+                .unwrap_or(Span::new(0, 0, 1, 1));
+            if instantiations > 256 {
+                errors.push(self.error(
+                    span,
+                    format!(
+                        "This program uses {} generic enum instantiations; at most 256 are supported.",
+                        instantiations
+                    ),
+                    Some("Use fewer distinct type argument combinations.".into()),
+                ));
+            } else if max_depth > 64 {
+                errors.push(self.error(
+                    span,
+                    format!(
+                        "A type in this program is nested {} levels deep; at most 64 are supported.",
+                        max_depth
+                    ),
+                    Some("Simplify the nested generic type.".into()),
+                ));
             }
         }
         (Some(analyzed), errors)
@@ -612,15 +989,50 @@ impl SemanticAnalyzer {
                     variants,
                     span,
                 } => {
-                    if !type_params.is_empty() {
+                    if type_params.len() > 4 {
                         return Err(self.error(
-                            type_params[0].span,
+                            type_params[4].span,
                             format!(
-                                "Generic enums are not supported yet ('{}' declares type parameters).",
-                                name.name
+                                "Enum '{}' declares {} type parameters; at most 4 are supported.",
+                                name.name,
+                                type_params.len()
                             ),
-                            Some("Declare the enum without type parameters for now.".into()),
+                            Some("Use fewer type parameters.".into()),
                         ));
+                    }
+                    for (i, param) in type_params.iter().enumerate() {
+                        if type_params[..i].iter().any(|p| p.name == param.name) {
+                            return Err(self.error(
+                                param.span,
+                                format!(
+                                    "Enum '{}' declares the type parameter '{}' twice.",
+                                    name.name, param.name
+                                ),
+                                Some("Give each type parameter a different name.".into()),
+                            ));
+                        }
+                        // A parameter may not shadow a type name: in a
+                        // payload, `T` must unambiguously mean the
+                        // parameter.
+                        let collides = matches!(
+                            param.name.as_str(),
+                            "Int" | "Float" | "String" | "Bool" | "Void" | "Option" | "Result"
+                        ) || declared.iter().any(|(n, _, _)| n == &param.name)
+                            || program.statements.iter().any(|stmt| match stmt {
+                                Stmt::StructDecl { name: n, .. }
+                                | Stmt::EnumDecl { name: n, .. } => n.name == param.name,
+                                _ => false,
+                            });
+                        if collides {
+                            return Err(self.error(
+                                param.span,
+                                format!(
+                                    "Type parameter '{}' of enum '{}' has the same name as a type.",
+                                    param.name, name.name
+                                ),
+                                Some("Choose another type parameter name, e.g. T.".into()),
+                            ));
+                        }
                     }
                     if variants.is_empty() {
                         return Err(self.error(
@@ -671,6 +1083,45 @@ impl SemanticAnalyzer {
                 _ => unreachable!(),
             }
         }
+        // The prelude: Option and Result are ordinary generic enums,
+        // declared here so every mechanism (construction, match,
+        // print, equality, RC) treats them like user enums. Their
+        // names are reserved above, so no user declaration collides.
+        let prelude_span = Span::new(0, 0, 1, 1);
+        self.enums.insert(
+            "Option".to_string(),
+            EnumDef {
+                type_params: vec!["T".to_string()],
+                variants: vec![
+                    EnumVariantDef {
+                        name: "Some".to_string(),
+                        payload: vec![Type::Param("T".to_string())],
+                    },
+                    EnumVariantDef {
+                        name: "None".to_string(),
+                        payload: Vec::new(),
+                    },
+                ],
+                span: prelude_span,
+            },
+        );
+        self.enums.insert(
+            "Result".to_string(),
+            EnumDef {
+                type_params: vec!["T".to_string(), "E".to_string()],
+                variants: vec![
+                    EnumVariantDef {
+                        name: "Ok".to_string(),
+                        payload: vec![Type::Param("T".to_string())],
+                    },
+                    EnumVariantDef {
+                        name: "Err".to_string(),
+                        payload: vec![Type::Param("E".to_string())],
+                    },
+                ],
+                span: prelude_span,
+            },
+        );
         // Register the names first so field types may refer forward.
         for (name, _, span) in &struct_decls {
             self.structs.insert(
@@ -681,10 +1132,11 @@ impl SemanticAnalyzer {
                 },
             );
         }
-        for (name, _, variants, span) in &enum_decls {
+        for (name, type_params, variants, span) in &enum_decls {
             self.enums.insert(
                 name.name.clone(),
                 EnumDef {
+                    type_params: type_params.iter().map(|p| p.name.clone()).collect(),
                     variants: variants
                         .iter()
                         .map(|v| EnumVariantDef {
@@ -705,19 +1157,26 @@ impl SemanticAnalyzer {
                     self.set_source_file(program, i);
                     let mut resolved = Vec::new();
                     for field in fields.iter() {
-                        let ty = self.resolve_type_expr(&field.ty, false)?;
+                        let ty = self.resolve_type_expr(&field.ty, false, &[])?;
                         resolved.push((field.name.name.clone(), ty));
                     }
                     self.structs.get_mut(&name.name).unwrap().fields = resolved;
                 }
-                Stmt::EnumDecl { name, variants, .. } => {
+                Stmt::EnumDecl {
+                    name,
+                    type_params,
+                    variants,
+                    ..
+                } => {
                     self.set_source_file(program, i);
+                    let params: Vec<String> =
+                        type_params.iter().map(|p| p.name.clone()).collect();
                     let mut resolved = Vec::new();
                     for variant in variants.iter() {
                         let mut payload = Vec::new();
                         if let Some(types) = &variant.payload {
                             for ty in types {
-                                payload.push(self.resolve_type_expr(ty, true)?);
+                                payload.push(self.resolve_type_expr(ty, true, &params)?);
                             }
                         }
                         resolved.push(EnumVariantDef {
@@ -725,27 +1184,103 @@ impl SemanticAnalyzer {
                             payload,
                         });
                     }
+                    // Every parameter must be carried by some variant:
+                    // an unused one could never be inferred from a
+                    // value, so `enum Phantom<T> { A(Int) }` is an
+                    // error rather than a type that needs annotation
+                    // everywhere.
+                    for param in type_params.iter() {
+                        let used = resolved.iter().any(|v| {
+                            v.payload.iter().any(|ty| type_mentions_param(ty, &param.name))
+                        });
+                        if !used {
+                            return Err(self.error(
+                                param.span,
+                                format!(
+                                    "Type parameter '{}' of enum '{}' is never used in a variant payload.",
+                                    param.name, name.name
+                                ),
+                                Some(
+                                    "Carry it in a variant, e.g. `Some(T)`, or remove the parameter."
+                                        .into(),
+                                ),
+                            ));
+                        }
+                    }
                     self.enums.get_mut(&name.name).unwrap().variants = resolved;
                 }
                 _ => {}
+            }
+        }
+        self.check_expanding_recursion(program)
+    }
+
+    /// Reject generic enums whose instantiations grow without bound:
+    /// `enum Bad<T> { Wrap(Bad<Option<T>>) }` would need infinitely
+    /// many monomorphized helpers. An edge E -> F exists when a
+    /// payload of E mentions `F<...>` with one of E's parameters in
+    /// the arguments; the edge is *expanding* when such an argument
+    /// is not exactly a bare parameter (`Bad<T>` and `Bad<U>` for a
+    /// parameter swap are fine, `Bad<Option<T>>` is not). An
+    /// expanding edge on a cycle is the error; concrete arguments
+    /// (`Bad<Int>`) break the growth and are allowed.
+    fn check_expanding_recursion(&self, program: &Program) -> Result<(), Diagnostic> {
+        // name -> [(target, expanding)]
+        let mut edges: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        for (name, def) in &self.enums {
+            if def.type_params.is_empty() {
+                continue;
+            }
+            let mut list: Vec<(String, bool)> = Vec::new();
+            for variant in &def.variants {
+                for ty in &variant.payload {
+                    collect_generic_edges(ty, &def.type_params, &mut list);
+                }
+            }
+            edges.insert(name.clone(), list);
+        }
+        for (name, list) in &edges {
+            for (target, expanding) in list {
+                if *expanding && reaches(&edges, target, name) {
+                    let span = self.enums.get(name).map(|d| d.span).unwrap_or(Span::new(0, 0, 1, 1));
+                    let _ = program;
+                    return Err(self.error(
+                        span,
+                        format!(
+                            "Enum '{}' is defined in terms of a larger instantiation of itself (through '{}'), which would need infinitely many types.",
+                            name, target
+                        ),
+                        Some(
+                            "Carry the type parameter unchanged, e.g. `Wrap(Bad<T>)`, or use a concrete type argument."
+                                .into(),
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
     }
 
     /// A type as written in a declaration: `Int`, `Float`, `String`,
-    /// `Bool`, a struct/enum name declared in this program, or — in an
-    /// enum payload, where `allow_array` holds — an array type
-    /// (`[Int]`). A struct field may not be an array: whether a struct
-    /// may hold one (which would open reference cycles through field
-    /// assignment) is a separate decision. Type arguments are parsed
-    /// but rejected for now; generic types arrive with Option/Result.
-    fn resolve_type_expr(&self, ty: &TypeExpr, allow_array: bool) -> Result<Type, Diagnostic> {
+    /// `Bool`, a struct/enum name declared in this program, a type
+    /// parameter of the enclosing generic enum declaration, a generic
+    /// instantiation (`Option<Int>`, `Result<String, String>`), or —
+    /// in an enum payload, where `allow_array` holds — an array type
+    /// (`[Int]`). A struct field may not be an array, directly or
+    /// inside type arguments (`Option<[Int]>`): whether a struct may
+    /// hold one (which would open reference cycles through field
+    /// assignment) is a separate decision.
+    fn resolve_type_expr(
+        &self,
+        ty: &TypeExpr,
+        allow_array: bool,
+        params: &[String],
+    ) -> Result<Type, Diagnostic> {
         match ty {
             TypeExpr::Array { elem, span } => {
                 if allow_array {
                     Ok(Type::Array(Box::new(
-                        self.resolve_type_expr(elem, true)?,
+                        self.resolve_type_expr(elem, true, params)?,
                     )))
                 } else {
                     Err(self.error(
@@ -759,26 +1294,77 @@ impl SemanticAnalyzer {
                 }
             }
             TypeExpr::Named { name, args } => {
-                if !args.is_empty() {
-                    return Err(self.error(
-                        name.span,
-                        format!(
-                            "Type arguments are not supported yet ('{}<...>').",
-                            name.name
-                        ),
-                        Some("Write the type without type arguments for now.".into()),
-                    ));
+                if params.iter().any(|p| p == &name.name) {
+                    if !args.is_empty() {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "Type parameter '{}' does not take type arguments.",
+                                name.name
+                            ),
+                            Some(format!("Write just `{}`.", name.name)),
+                        ));
+                    }
+                    return Ok(Type::Param(name.name.clone()));
                 }
                 match name.name.as_str() {
-                    "Int" => Ok(Type::Int),
-                    "Float" => Ok(Type::Float),
-                    "String" => Ok(Type::String),
-                    "Bool" => Ok(Type::Bool),
+                    "Int" | "Float" | "String" | "Bool" => {
+                        if !args.is_empty() {
+                            return Err(self.error(
+                                name.span,
+                                format!("Type '{}' does not take type arguments.", name.name),
+                                Some(format!("Write just `{}`.", name.name)),
+                            ));
+                        }
+                        Ok(match name.name.as_str() {
+                            "Int" => Type::Int,
+                            "Float" => Type::Float,
+                            "String" => Type::String,
+                            _ => Type::Bool,
+                        })
+                    }
                     other => {
                         if self.structs.contains_key(other) {
+                            if !args.is_empty() {
+                                return Err(self.error(
+                                    name.span,
+                                    format!(
+                                        "Struct '{}' does not take type arguments.",
+                                        other
+                                    ),
+                                    Some(format!("Write just `{}`.", other)),
+                                ));
+                            }
                             Ok(Type::Struct(other.to_string()))
-                        } else if self.enums.contains_key(other) {
-                            Ok(Type::Enum(other.to_string(), Vec::new()))
+                        } else if let Some(def) = self.enums.get(other) {
+                            if args.len() != def.type_params.len() {
+                                let expected = if def.type_params.is_empty() {
+                                    format!("Enum '{}' is not generic; write just `{}`.", other, other)
+                                } else {
+                                    format!(
+                                        "Enum '{}' takes {} type argument(s): write `{}<{}>`.",
+                                        other,
+                                        def.type_params.len(),
+                                        other,
+                                        def.type_params.join(", ")
+                                    )
+                                };
+                                return Err(self.error(
+                                    name.span,
+                                    format!(
+                                        "Enum '{}' needs {} type argument(s), got {}.",
+                                        other,
+                                        def.type_params.len(),
+                                        args.len()
+                                    ),
+                                    Some(expected),
+                                ));
+                            }
+                            let mut resolved = Vec::new();
+                            for arg in args {
+                                resolved.push(self.resolve_type_expr(arg, allow_array, params)?);
+                            }
+                            Ok(Type::Enum(other.to_string(), resolved))
                         } else {
                             Err(self.error(
                                 name.span,
@@ -824,14 +1410,19 @@ impl SemanticAnalyzer {
                             return Some(why);
                         }
                     }
-                    if visited.contains(name) {
+                    // Visited per instantiation: Option<Int> being
+                    // clean says nothing about Option<[Int]>.
+                    let key = format!("{:?}", ty);
+                    if visited.contains(&key) {
                         return None;
                     }
-                    visited.push(name.clone());
+                    visited.push(key);
                     let def = analyzer.enums.get(name)?;
                     for variant in &def.variants {
                         for payload_ty in &variant.payload {
-                            if go(analyzer, payload_ty, visited).is_some() {
+                            let substituted =
+                                substitute_params(payload_ty, &def.type_params, args);
+                            if go(analyzer, &substituted, visited).is_some() {
                                 return Some(format!(
                                     "variant '{}' of enum '{}' carries an array",
                                     variant.name, name
@@ -1095,18 +1686,50 @@ impl SemanticAnalyzer {
         )?;
 
         let mut result: HashMap<String, Vec<ActionSignature>> = HashMap::new();
-        for (name, oi, params, _) in &overload_decls {
-            let types = params
-                .iter()
-                .enumerate()
-                .map(|(i, _)| solver.param_type(name, *oi, i))
-                .collect();
+        for (name, oi, params, stmt) in &overload_decls {
+            // Holes left in a partial signature (`Result<String, ?>`
+            // from an action that only returns Ok) become real
+            // inference variables for the main pass: a caller or the
+            // body pins them, and one nothing pins is an origin
+            // error at the action. Parameters the solver linked
+            // share one freshened type.
+            let mut freshened: HashMap<usize, Type> = HashMap::new();
+            let mut types = Vec::new();
+            for (i, param) in params.iter().enumerate() {
+                let ty = solver.param_type(name, *oi, i);
+                let root = solver.root_of(solver.ids[&(name.to_string(), *oi, i)]);
+                let ty = match freshened.get(&root) {
+                    Some(shared) => shared.clone(),
+                    None => {
+                        let fresh = self.freshen_holes(
+                            &ty,
+                            stmt.span(),
+                            format!(
+                                "Cannot infer the type argument of parameter '{}' of action '{}'.",
+                                param.name, name
+                            ),
+                        );
+                        freshened.insert(root, fresh.clone());
+                        fresh
+                    }
+                };
+                types.push(ty);
+            }
+            let ret = ret_types
+                .get(&(name.to_string(), *oi))
+                .cloned()
+                .unwrap_or(Type::Void);
+            let ret = self.freshen_holes(
+                &ret,
+                stmt.span(),
+                format!(
+                    "Cannot infer the type argument of the value action '{}' returns.",
+                    name
+                ),
+            );
             result.entry(name.to_string()).or_default().push(ActionSignature {
                 params: types,
-                ret: ret_types
-                    .get(&(name.to_string(), *oi))
-                    .cloned()
-                    .unwrap_or(Type::Void),
+                ret,
             });
         }
         // Record the resolutions for the main pass and the code generator.
@@ -1534,13 +2157,14 @@ impl SemanticAnalyzer {
     ) -> Result<(), Diagnostic> {
         let target_type = self.analyze_expr(target)?;
         let resolved = self.apply(&target_type);
-        let (enum_name, def) = match &resolved {
-            Type::Enum(name, _) => {
+        let (enum_name, type_args, def) = match &resolved {
+            Type::Enum(name, args) => {
                 let def = self.enums.get(name).cloned().unwrap_or(EnumDef {
+                    type_params: Vec::new(),
                     variants: Vec::new(),
                     span: target.span(),
                 });
-                (name.clone(), def)
+                (name.clone(), args.clone(), def)
             }
             Type::Unknown(_) => {
                 return Err(self.error(
@@ -1741,7 +2365,10 @@ impl SemanticAnalyzer {
         for arm in arms {
             self.push_scope();
             if let Pattern::Variant { name, bindings, .. } = &arm.pattern {
-                let payload = def.payload_of(&name.name).unwrap_or(&[]).to_vec();
+                // Binding types are the payload with the target's
+                // type arguments substituted (`Option<String>`'s
+                // Some binds a String).
+                let payload = def.payload_for(&name.name, &type_args).unwrap_or_default();
                 for (binding, ty) in bindings.iter().zip(payload.iter()) {
                     if binding.name != "_" {
                         // Immutable, like `let`: the payload is part of
@@ -1782,16 +2409,6 @@ impl SemanticAnalyzer {
         args: &[Expr],
         has_parens: bool,
     ) -> Result<Type, Diagnostic> {
-        if matches!(enum_name.name.as_str(), "Option" | "Result") {
-            return Err(self.error(
-                enum_name.span,
-                format!(
-                    "'{}' is reserved for the built-in {} type, which is not available yet.",
-                    enum_name.name, enum_name.name
-                ),
-                None,
-            ));
-        }
         let def = self.enums.get(&enum_name.name).cloned().ok_or_else(|| {
             if self.structs.contains_key(&enum_name.name) {
                 self.error(
@@ -1831,20 +2448,57 @@ impl SemanticAnalyzer {
                 )
             }
         })?;
-        if !type_args.is_empty() {
+        if type_args.len() != def.type_params.len() && !type_args.is_empty() {
             return Err(self.error(
                 enum_name.span,
                 format!(
-                    "Enum '{}' takes no type arguments.",
-                    enum_name.name
+                    "Enum '{}' takes {} type argument(s), got {}.",
+                    enum_name.name,
+                    def.type_params.len(),
+                    type_args.len()
                 ),
-                Some(format!(
-                    "Write {}.{} without type arguments.",
-                    enum_name.name, variant.name
-                )),
+                Some(if def.type_params.is_empty() {
+                    format!("Write {}.{} without type arguments.", enum_name.name, variant.name)
+                } else {
+                    format!(
+                        "Write {}<{}>.{} with the type argument(s).",
+                        enum_name.name,
+                        def.type_params.join(", "),
+                        variant.name
+                    )
+                }),
             ));
         }
-        let Some(payload) = def.payload_of(&variant.name).map(|p| p.to_vec()) else {
+        // The instantiation's type arguments: written explicitly, or
+        // fresh inference variables the payload arguments and the
+        // surrounding context pin down (`Result.Ok(text)` alone is
+        // Result<String, ?> until an Err path or a caller pins E).
+        // An argument nothing pins is an origin error at this span.
+        let resolved_args: Vec<Type> = if type_args.is_empty() {
+            def.type_params
+                .iter()
+                .map(|_| {
+                    self.fresh_unknown_with(
+                        enum_name.span,
+                        format!(
+                            "Cannot infer the type argument of this {} value.",
+                            enum_name.name
+                        ),
+                        format!(
+                            "Give it a context that pins the type (an assignment, argument or return), or write it explicitly, e.g. {}<Int>.{}.",
+                            enum_name.name, variant.name
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            let mut resolved = Vec::new();
+            for arg in type_args {
+                resolved.push(self.resolve_type_expr(arg, true, &[])?);
+            }
+            resolved
+        };
+        let Some(payload) = def.payload_for(&variant.name, &resolved_args) else {
             return Err(self.error(
                 variant.span,
                 format!(
@@ -1929,7 +2583,7 @@ impl SemanticAnalyzer {
                 }
             }
         }
-        Ok(Type::Enum(enum_name.name.clone(), Vec::new()))
+        Ok(Type::Enum(enum_name.name.clone(), resolved_args))
     }
 
     // ------------------------------------------------------------------
@@ -3265,11 +3919,53 @@ impl SemanticAnalyzer {
 
     /// A fresh inference variable for an empty array literal at `span`.
     fn fresh_unknown(&mut self, span: Span) -> Type {
+        self.fresh_unknown_with(
+            span,
+            "Cannot infer the element type of this empty array.".to_string(),
+            "Append a value to it, e.g. append(xs, 1), or assign an array with elements, e.g. xs = [1]."
+                .to_string(),
+        )
+    }
+
+    /// An inference variable with its own origin message, reported
+    /// when nothing pins it down (an unpinned generic type argument).
+    fn fresh_unknown_with(&mut self, span: Span, message: String, hint: String) -> Type {
         let id = self.next_unknown;
         self.next_unknown += 1;
         self.unknown_origins
-            .push((id, span, self.file_name.clone()));
+            .push((id, span, self.file_name.clone(), message, hint));
         Type::Unknown(id)
+    }
+
+    /// Replace every inference-pass hole in a signature type with a
+    /// fresh main-pass inference variable carrying `message` as its
+    /// origin error.
+    fn freshen_holes(&mut self, ty: &Type, span: Span, message: String) -> Type {
+        match ty {
+            Type::Unknown(id) if *id == u32::MAX => self.fresh_unknown_with(
+                span,
+                message,
+                "Pin it with a call site or a value of known type, or write the type arguments explicitly, e.g. Option<Int>.None."
+                    .to_string(),
+            ),
+            Type::Array(elem) => {
+                Type::Array(Box::new(self.freshen_holes(elem, span, message)))
+            }
+            Type::Enum(name, args) => Type::Enum(
+                name.clone(),
+                args.iter()
+                    .map(|a| self.freshen_holes(a, span, message.clone()))
+                    .collect(),
+            ),
+            Type::Function { params, ret } => Type::Function {
+                params: params
+                    .iter()
+                    .map(|t| self.freshen_holes(t, span, message.clone()))
+                    .collect(),
+                ret: Box::new(self.freshen_holes(ret, span, message)),
+            },
+            other => other.clone(),
+        }
     }
 
     /// An inference variable derived from another one (a field or
@@ -3689,20 +4385,26 @@ impl Inference {
         if ra == rb {
             return;
         }
-        if let (Some(a), Some(b)) = (&self.ty[ra], &self.ty[rb]) {
-            if a != b {
-                self.conflicts
-                    .push((a.clone(), b.clone(), Span::new(0, 0, 1, 1)));
-            }
-        }
+        // Partial types merge: Result<String, ?> linked with
+        // Result<?, String> is Result<String, String>.
+        let merged = match (&self.ty[ra], &self.ty[rb]) {
+            (Some(a), Some(b)) => match merge_partial(a, b) {
+                Some(merged) => Some(merged),
+                None => {
+                    self.conflicts
+                        .push((a.clone(), b.clone(), Span::new(0, 0, 1, 1)));
+                    Some(a.clone())
+                }
+            },
+            (Some(a), None) => Some(a.clone()),
+            (None, b) => b.clone(),
+        };
         self.parent[rb] = ra;
         self.numeric[ra] |= self.numeric[rb];
         self.additive[ra] |= self.additive[rb];
         self.is_array[ra] |= self.is_array[rb];
         self.allow_call_constraints[ra] |= self.allow_call_constraints[rb];
-        if self.ty[ra].is_none() {
-            self.ty[ra] = self.ty[rb].clone();
-        }
+        self.ty[ra] = merged;
     }
 
     fn constrain(&mut self, id: usize, ty: Type, span: Span) {
@@ -3750,21 +4452,23 @@ impl Inference {
         }
         for (id, ty, span) in std::mem::take(&mut self.constraints) {
             let root = self.find(id);
-            if let Some(existing) = &self.ty[root] {
-                if existing != &ty {
-                    return Err(Diagnostic::error(
-                        "Semantic Error",
-                        "<inference>",
-                        span,
-                        format!(
-                            "Action parameter is used with incompatible types: {:?} and {:?}.",
-                            existing, ty
-                        ),
-                        Some("Use separate actions for different parameter types.".into()),
-                    ));
-                }
-            } else {
-                self.ty[root] = Some(ty);
+            match &self.ty[root] {
+                Some(existing) => match merge_partial(existing, &ty) {
+                    Some(merged) => self.ty[root] = Some(merged),
+                    None => {
+                        return Err(Diagnostic::error(
+                            "Semantic Error",
+                            "<inference>",
+                            span,
+                            format!(
+                                "Action parameter is used with incompatible types: {:?} and {:?}.",
+                                existing, ty
+                            ),
+                            Some("Use separate actions for different parameter types.".into()),
+                        ));
+                    }
+                },
+                None => self.ty[root] = Some(ty),
             }
         }
         for i in 0..self.parent.len() {
@@ -3872,15 +4576,20 @@ impl Inference {
 
     fn current_type(&self, id: usize) -> Option<Type> {
         let root = self.root_of(id);
-        if let Some(t) = &self.ty[root] {
-            return Some(t.clone());
-        }
+        // Fold every pending constraint through the partial merge,
+        // so Result<String, ?> and Result<?, String> evidence
+        // together read as Result<String, String>. Incompatible
+        // evidence keeps the first type; solve() reports it.
+        let mut current = self.ty[root].clone();
         for (cid, ty, _) in &self.constraints {
             if self.root_of(*cid) == root {
-                return Some(ty.clone());
+                current = match current {
+                    None => Some(ty.clone()),
+                    Some(existing) => Some(merge_partial(&existing, ty).unwrap_or(existing)),
+                };
             }
         }
-        None
+        current
     }
 }
 
@@ -3944,7 +4653,14 @@ impl<'a> InferCtx<'a> {
                         }
                     }
                     if candidates.len() == 1 {
-                        let ty = Type::Enum(candidates[0].clone(), Vec::new());
+                        // A generic candidate pins the enum name with
+                        // hole arguments; call sites fill them in.
+                        let argc = self
+                            .enums
+                            .get(candidates[0])
+                            .map(|d| d.type_params.len())
+                            .unwrap_or(0);
+                        let ty = Type::Enum(candidates[0].clone(), vec![HOLE; argc]);
                         self.solver.constrain(id, ty, target.span());
                     }
                 }
@@ -3954,13 +4670,13 @@ impl<'a> InferCtx<'a> {
                 // target's enum comes from its simple type, or from
                 // the single candidate the patterns pinned above.
                 let target_enum = match self.simple_type(target) {
-                    Some(Type::Enum(name, _)) => Some(name),
+                    Some(Type::Enum(name, args)) => Some((name, args)),
                     _ => {
                         if let Some(id) =
                             variable_param(target).and_then(|n| self.param_id(n))
                         {
                             match self.solver.current_type(id) {
-                                Some(Type::Enum(name, _)) => Some(name),
+                                Some(Type::Enum(name, args)) => Some((name, args)),
                                 _ => None,
                             }
                         } else {
@@ -3970,14 +4686,13 @@ impl<'a> InferCtx<'a> {
                 };
                 for arm in arms {
                     let mut inserted: Vec<(String, Option<Type>)> = Vec::new();
-                    if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                    if let (Some((enum_name, type_args)), Pattern::Variant { name, bindings, .. }) =
                         (&target_enum, &arm.pattern)
                     {
                         if let Some(payload) = self
                             .enums
                             .get(enum_name)
-                            .and_then(|def| def.payload_of(&name.name))
-                            .map(|p| p.to_vec())
+                            .and_then(|def| def.payload_for(&name.name, type_args))
                         {
                             for (binding, ty) in bindings.iter().zip(payload.iter()) {
                                 if binding.name != "_" {
@@ -4417,11 +5132,18 @@ impl<'a> InferCtx<'a> {
                         if let (Some(at), Some(kt)) =
                             (&arg_types[i], &self.solver.current_type(*id))
                         {
-                            if at != kt {
+                            // Partial types are compatible when they
+                            // merge (Result.Ok(x) against a parameter
+                            // pinned Result<?, String>); an exact
+                            // match outscores a partial one.
+                            if at == kt {
+                                score += 2;
+                            } else if merge_partial(at, kt).is_some() {
+                                score += 1;
+                            } else {
                                 ok = false;
                                 break;
                             }
-                            score += 1;
                         }
                     }
                     if ok {
@@ -4738,21 +5460,34 @@ impl<'a> InferCtx<'a> {
             } => {
                 let l = self.simple_type(left)?;
                 let r = self.simple_type(right)?;
-                if l != r {
-                    return None;
-                }
+                let merged = merge_partial(&l, &r)?;
                 match op {
                     BinaryOp::Add
                     | BinaryOp::Sub
                     | BinaryOp::Mul
                     | BinaryOp::Div
-                    | BinaryOp::Mod => Some(l),
+                    | BinaryOp::Mod => Some(merged),
                     _ => Some(Type::Bool),
                 }
             }
             Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
-            Expr::EnumLit { enum_name, .. } => {
-                Some(Type::Enum(enum_name.name.clone(), Vec::new()))
+            Expr::EnumLit {
+                enum_name,
+                type_args,
+                variant,
+                args,
+                ..
+            } => {
+                let arg_types: Vec<Option<Type>> =
+                    args.iter().map(|a| self.simple_type(a)).collect();
+                simple_enum_type(
+                    &enum_name.name,
+                    &variant.name,
+                    type_args,
+                    &arg_types,
+                    self.structs,
+                    self.enums,
+                )
             }
             Expr::Field { base, field, .. } => {
                 if let Expr::Variable { name } = base.as_ref() {
@@ -4760,7 +5495,14 @@ impl<'a> InferCtx<'a> {
                         && self.param_id(&name.name).is_none()
                         && !self.scope.contains_key(&name.name)
                     {
-                        return Some(Type::Enum(name.name.clone(), Vec::new()));
+                        return simple_enum_type(
+                            &name.name,
+                            &field.name,
+                            &[],
+                            &[],
+                            self.structs,
+                            self.enums,
+                        );
                     }
                 }
                 let base_ty = self.simple_type(base)?;
@@ -4775,14 +5517,13 @@ impl<'a> InferCtx<'a> {
                 }
             }
             Expr::Array { elements, .. } => {
-                let mut elem_type = None;
+                let mut elem_type: Option<Type> = None;
                 for element in elements {
                     let ty = self.simple_type(element)?;
-                    match &elem_type {
-                        None => elem_type = Some(ty),
-                        Some(first) if *first == ty => {}
-                        Some(_) => return None,
-                    }
+                    elem_type = Some(match elem_type {
+                        None => ty,
+                        Some(first) => merge_partial(&first, &ty)?,
+                    });
                 }
                 elem_type.map(|t| Type::Array(Box::new(t)))
             }
@@ -4891,10 +5632,14 @@ fn simple_action_returns(
                     }
                     Stmt::Return { value: Some(expr), .. } => {
                         match simple_expr_type(expr, scope, structs, enums) {
+                            // Partial returns merge: Ok on one path,
+                            // Err on another.
                             Some(t) => match found {
                                 None => *found = Some(t),
-                                Some(prev) if *prev == t => {}
-                                Some(_) => *ok = false,
+                                Some(prev) => match merge_partial(prev, &t) {
+                                    Some(merged) => *found = Some(merged),
+                                    None => *ok = false,
+                                },
                             },
                             None => *ok = false,
                         }
@@ -4914,18 +5659,17 @@ fn simple_action_returns(
                     }
                     Stmt::Match { target, arms, .. } => {
                         let target_enum = match simple_expr_type(target, scope, structs, enums) {
-                            Some(Type::Enum(name, _)) => Some(name),
+                            Some(Type::Enum(name, args)) => Some((name, args)),
                             _ => None,
                         };
                         for arm in arms {
                             let mut inserted: Vec<(String, Option<Type>)> = Vec::new();
-                            if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                            if let (Some((enum_name, type_args)), Pattern::Variant { name, bindings, .. }) =
                                 (&target_enum, &arm.pattern)
                             {
                                 if let Some(payload) = enums
                                     .get(enum_name)
-                                    .and_then(|def| def.payload_of(&name.name))
-                                    .map(|p| p.to_vec())
+                                    .and_then(|def| def.payload_for(&name.name, type_args))
                                 {
                                     for (binding, ty) in bindings.iter().zip(payload.iter()) {
                                         if binding.name != "_" {
@@ -4990,24 +5734,48 @@ fn simple_expr_type(
         } => {
             let l = simple_expr_type(left, scope, structs, enums)?;
             let r = simple_expr_type(right, scope, structs, enums)?;
-            if l != r {
-                return None;
-            }
+            let merged = merge_partial(&l, &r)?;
             match op {
                 BinaryOp::Add
                 | BinaryOp::Sub
                 | BinaryOp::Mul
                 | BinaryOp::Div
-                | BinaryOp::Mod => Some(l),
+                | BinaryOp::Mod => Some(merged),
                 _ => Some(Type::Bool),
             }
         }
         Expr::StructLit { name, .. } => Some(Type::Struct(name.name.clone())),
-        Expr::EnumLit { enum_name, .. } => Some(Type::Enum(enum_name.name.clone(), Vec::new())),
+        Expr::EnumLit {
+            enum_name,
+            type_args,
+            variant,
+            args,
+            ..
+        } => {
+            let arg_types: Vec<Option<Type>> = args
+                .iter()
+                .map(|a| simple_expr_type(a, scope, structs, enums))
+                .collect();
+            simple_enum_type(
+                &enum_name.name,
+                &variant.name,
+                type_args,
+                &arg_types,
+                structs,
+                enums,
+            )
+        }
         Expr::Field { base, field, .. } => {
             if let Expr::Variable { name } = base.as_ref() {
                 if enums.contains_key(&name.name) && !scope.contains_key(&name.name) {
-                    return Some(Type::Enum(name.name.clone(), Vec::new()));
+                    return simple_enum_type(
+                        &name.name,
+                        &field.name,
+                        &[],
+                        &[],
+                        structs,
+                        enums,
+                    );
                 }
             }
             let base_ty = simple_expr_type(base, scope, structs, enums)?;
@@ -5022,14 +5790,13 @@ fn simple_expr_type(
             }
         }
         Expr::Array { elements, .. } => {
-            let mut elem_type = None;
+            let mut elem_type: Option<Type> = None;
             for element in elements {
                 let ty = simple_expr_type(element, scope, structs, enums)?;
-                match &elem_type {
-                    None => elem_type = Some(ty),
-                    Some(first) if *first == ty => {}
-                    Some(_) => return None,
-                }
+                elem_type = Some(match elem_type {
+                    None => ty,
+                    Some(first) => merge_partial(&first, &ty)?,
+                });
             }
             elem_type.map(|t| Type::Array(Box::new(t)))
         }
@@ -5278,11 +6045,7 @@ fn infer_expr_type(
             )?;
             match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                    if l == r {
-                        Some(l)
-                    } else {
-                        None
-                    }
+                    merge_partial(&l, &r)
                 }
                 BinaryOp::Equal
                 | BinaryOp::NotEqual
@@ -5333,12 +6096,30 @@ fn infer_expr_type(
                 None
             }
         }
-        Expr::EnumLit { enum_name, .. } => {
-            if enums.contains_key(&enum_name.name) {
-                Some(Type::Enum(enum_name.name.clone(), Vec::new()))
-            } else {
-                None
-            }
+        Expr::EnumLit {
+            enum_name,
+            type_args,
+            variant,
+            args,
+            ..
+        } => {
+            let arg_types: Vec<Option<Type>> = args
+                .iter()
+                .map(|a| {
+                    infer_expr_type(
+                        a, action, overload, params, solver, scope, top_scope, ret, resolved,
+                        structs, enums,
+                    )
+                })
+                .collect();
+            simple_enum_type(
+                &enum_name.name,
+                &variant.name,
+                type_args,
+                &arg_types,
+                structs,
+                enums,
+            )
         }
         Expr::Field { base, field, .. } => {
             if let Expr::Variable { name } = base.as_ref() {
@@ -5347,7 +6128,14 @@ fn infer_expr_type(
                     && !scope.contains_key(&name.name)
                     && !top_scope.contains_key(&name.name)
                 {
-                    return Some(Type::Enum(name.name.clone(), Vec::new()));
+                    return simple_enum_type(
+                        &name.name,
+                        &field.name,
+                        &[],
+                        &[],
+                        structs,
+                        enums,
+                    );
                 }
             }
             let base_ty = infer_expr_type(
@@ -5364,17 +6152,16 @@ fn infer_expr_type(
             }
         }
         Expr::Array { elements, .. } => {
-            let mut elem_type = None;
+            let mut elem_type: Option<Type> = None;
             for element in elements {
                 let ty = infer_expr_type(
                     element, action, overload, params, solver, scope, top_scope, ret, resolved,
                     structs, enums,
                 )?;
-                match &elem_type {
-                    None => elem_type = Some(ty),
-                    Some(first) if *first == ty => {}
-                    Some(_) => return None,
-                }
+                elem_type = Some(match elem_type {
+                    None => ty,
+                    Some(first) => merge_partial(&first, &ty)?,
+                });
             }
             elem_type.map(|t| Type::Array(Box::new(t)))
         }
@@ -5454,19 +6241,18 @@ impl<'a> RetInferCtx<'a> {
             }
             Stmt::Match { target, arms, .. } => {
                 let target_enum = match self.expr_type(target) {
-                    Some(Type::Enum(name, _)) => Some(name),
+                    Some(Type::Enum(name, args)) => Some((name, args)),
                     _ => None,
                 };
                 for arm in arms {
                     let mut inserted: Vec<(String, Option<Option<Type>>)> = Vec::new();
-                    if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                    if let (Some((enum_name, type_args)), Pattern::Variant { name, bindings, .. }) =
                         (&target_enum, &arm.pattern)
                     {
                         if let Some(payload) = self
                             .enums
                             .get(enum_name)
-                            .and_then(|def| def.payload_of(&name.name))
-                            .map(|p| p.to_vec())
+                            .and_then(|def| def.payload_for(&name.name, type_args))
                         {
                             for (binding, ty) in bindings.iter().zip(payload.iter()) {
                                 if binding.name != "_" {
@@ -5533,8 +6319,17 @@ impl<'a> RetInferCtx<'a> {
                 self.changed = true;
                 Ok(())
             }
-            Some(existing) if *existing == ty => Ok(()),
-            Some(existing) => Err(Diagnostic::error(
+            // Partial returns merge across paths: Ok(text) on one,
+            // Err(msg) on another settles Result<String, String>.
+            Some(existing) => match merge_partial(existing, &ty) {
+                Some(merged) => {
+                    if merged != *existing {
+                        *slot = Some(merged);
+                        self.changed = true;
+                    }
+                    Ok(())
+                }
+                None => Err(Diagnostic::error(
                 "Semantic Error",
                 "<inference>",
                 span,
@@ -5543,7 +6338,8 @@ impl<'a> RetInferCtx<'a> {
                     self.action, existing, ty
                 ),
                 Some("Make every return in an action produce the same type.".into()),
-            )),
+                )),
+            },
         }
     }
 }

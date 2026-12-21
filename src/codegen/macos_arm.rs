@@ -891,6 +891,7 @@ impl<'a> GenCtx<'a> {
             Type::Array(elem) => format!("Array_{}", Self::type_mangle(elem)),
             Type::Function { .. } => "Function".to_string(),
             Type::Unknown(_) => unreachable!("unresolved inference variable in codegen"),
+            Type::Param(_) => unreachable!("unsubstituted type parameter in codegen"),
         }
     }
 
@@ -1727,11 +1728,11 @@ impl<'a> GenCtx<'a> {
     /// recursive payload compares by tail jump.
     fn emit_enum_helpers(&mut self, out: &mut String) {
         for ty in self.enum_instantiations() {
-            let name = match &ty {
-                Type::Enum(name, _) => name.clone(),
+            let (name, args) = match &ty {
+                Type::Enum(name, args) => (name.clone(), args.clone()),
                 _ => unreachable!(),
             };
-            let def = self.analyzed.enums[&name].clone();
+            let def = self.analyzed.enums[&name].instantiated(&args);
             let uniq = Self::type_mangle(&ty);
             let release_label = Self::release_label(&ty).unwrap();
             let print_label = Self::enum_print_label(&ty);
@@ -2650,11 +2651,11 @@ impl<'a> GenCtx<'a> {
     /// payloads. The pointer is preserved on the stack across the
     /// piece prints.
     fn print_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
-        let name = match ty {
-            Type::Enum(name, _) => name.clone(),
+        let (name, args) = match ty {
+            Type::Enum(name, args) => (name.clone(), args.clone()),
             _ => unreachable!("UI enum print for a non-enum type"),
         };
-        let def = self.analyzed.enums[&name].clone();
+        let def = self.analyzed.enums[&name].instantiated(&args);
         out.push_str("    str x0, [sp, #-16]!\n");
         let done = self.label("ui_enum_done");
         for (tag, variant) in def.variants.iter().enumerate() {
@@ -2732,11 +2733,11 @@ impl<'a> GenCtx<'a> {
     /// enum/struct payloads. The pointer is preserved on the stack
     /// across the piece appends.
     fn text_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
-        let name = match ty {
-            Type::Enum(name, _) => name.clone(),
+        let (name, args) = match ty {
+            Type::Enum(name, args) => (name.clone(), args.clone()),
             _ => unreachable!("UI enum text for a non-enum type"),
         };
-        let def = self.analyzed.enums[&name].clone();
+        let def = self.analyzed.enums[&name].instantiated(&args);
         out.push_str("    str x0, [sp, #-16]!\n");
         let done = self.label("ui_text_enum_done");
         for (tag, variant) in def.variants.iter().enumerate() {
@@ -3658,11 +3659,11 @@ impl<'a> GenCtx<'a> {
                 let temp = self.temp_offset(depth);
                 out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
                 out.push_str("    ldr x0, [x0]\n");
-                let enum_name = match &target_ty {
-                    Type::Enum(name, _) => name.clone(),
+                let (enum_name, type_args) = match &target_ty {
+                    Type::Enum(name, args) => (name.clone(), args.clone()),
                     _ => unreachable!("match target is an enum (semantics)"),
                 };
-                let def = self.analyzed.enums[&enum_name].clone();
+                let def = self.analyzed.enums[&enum_name].instantiated(&type_args);
                 let owned_ty = self.owned_heap_type(target);
                 let end = self.label("match_end");
                 let mut arm_labels: Vec<Option<String>> = Vec::new();

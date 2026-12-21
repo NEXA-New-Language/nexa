@@ -1320,3 +1320,22 @@ fn enum_payload_helpers_emitted() {
     // Payload variants are heap blocks, not singletons.
     assert!(!out.contains("___nexa_enum_Shape_Circle:"));
 }
+
+#[test]
+fn generic_option_result_helpers_emitted() {
+    // Assembly shape only: no macOS machine here to link or run it.
+    // Each instantiation gets its own helpers and singletons.
+    let out = asm("action load(ok) {\n    if ok {\n        return Result.Ok(\"data\")\n    }\n    return Result.Err(\"missing\")\n}\nprint(load(true))\nprint(load(false))\nvar a = Option.Some(1)\na = Option.None\nprint(a)\nprint(Option.Some(Option.Some(\"x\")))\nprint(Option.Some(1) == Option.Some(1))\nmatch load(true) {\n    Ok(text) { print(text) }\n    Err(msg) { print(msg) }\n}\n");
+    for want in [
+        "___nexa_enum_Option_1_Int_None:",
+        "___nexa_print_enum_Option_1_Int:",
+        "___nexa_release_enum_Result_2_String_String:",
+        "___nexa_enum_eq_Option_1_Int:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // Payload variants are heap blocks, not singletons, and an
+    // unused instantiation emits nothing.
+    assert!(!out.contains("___nexa_enum_Option_1_Int_Some:"));
+    assert!(!out.contains("___nexa_print_enum_Option_1_Float:"));
+}
