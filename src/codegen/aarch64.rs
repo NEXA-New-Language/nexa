@@ -1,4 +1,4 @@
-use crate::semantics::{AnalyzedProgram, SemanticAnalyzer};
+use crate::semantics::{reachable_types, AnalyzedProgram, SemanticAnalyzer};
 use crate::syntax::ast::*;
 use crate::types::Type;
 use crate::span::Span;
@@ -1053,11 +1053,11 @@ impl<'a> GenCtx<'a> {
         self.store_slot(out, ty, slot);
     }
 
-    /// Store a borrowed heap value (an array element loaded by a
-    /// `for` loop) into a slot: retain the incoming value, release
-    /// the slot's previous value, then store. A plain
-    /// `store_replacing` without a source expression to inspect.
-    fn store_replacing_borrowed(&self, ty: &Type, slot: usize, out: &mut String) {
+    /// Store the value in x0/d0 into a slot, always retaining a
+    /// heap value first and releasing the slot's old heap value.
+    /// Used for match payload bindings, whose value is borrowed
+    /// from the target block.
+    fn store_replacing_raw(&self, ty: &Type, slot: usize, out: &mut String) {
         if !ty.is_heap() {
             self.store_slot(out, ty, slot);
             return;
@@ -1096,6 +1096,21 @@ impl<'a> GenCtx<'a> {
             Some(Type::String)
         } else if let Expr::StructLit { name, .. } = expr {
             Some(Type::Struct(name.name.clone()))
+        } else if let Expr::EnumLit { enum_name, variant, .. } = expr {
+            // A payload-carrying construction allocates (owned); a
+            // payload-less variant is an immortal singleton
+            // (borrowed).
+            let has_payload = self
+                .analyzed
+                .enums
+                .get(&enum_name.name)
+                .and_then(|def| def.payload_of(&variant.name))
+                .is_some_and(|payload| !payload.is_empty());
+            if has_payload {
+                Some(self.expr_type(expr))
+            } else {
+                None
+            }
         } else if matches!(expr, Expr::Array { .. })
             || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
             || matches!(expr, Expr::Call { callee, .. }
@@ -1188,6 +1203,21 @@ impl<'a> GenCtx<'a> {
                 }
                 Stmt::Match { arms, .. } => {
                     for arm in arms {
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for binding in bindings {
+                                if binding.name != "_" {
+                                    let slot = self.binding(binding.span);
+                                    if self
+                                        .analyzed
+                                        .slot_types
+                                        .get(slot)
+                                        .is_some_and(|ty| ty.is_heap())
+                                    {
+                                        slots.push(slot);
+                                    }
+                                }
+                            }
+                        }
                         slots.extend(self.owned_slots_in_stmts(&arm.body.statements));
                     }
                 }
@@ -1225,28 +1255,47 @@ impl<'a> GenCtx<'a> {
                 name, name
             ));
             out.push_str(&format!("    cbz x0, .Lrel_{}_done\n", name));
-            // The helper uses x19 to hold the struct pointer across the
-            // field releases; save it (and the link register) first.
+            // The helper uses x19 to hold the struct pointer and x20
+            // the last heap field across the field releases; save
+            // them (and the link register) first.
             out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
-            out.push_str("    str x19, [sp, #-16]!\n");
+            out.push_str("    stp x19, x20, [sp, #-16]!\n");
             out.push_str("    mov x19, x0\n");
             out.push_str("    ldr x9, [x19, #-8]\n");
             out.push_str(&format!("    cbz x9, .Lrel_{}_done_pop\n", name));
             out.push_str("    sub x9, x9, #1\n");
             out.push_str("    str x9, [x19, #-8]\n");
             out.push_str(&format!("    cbnz x9, .Lrel_{}_done_pop\n", name));
-            for (i, (_, field_ty)) in def.fields.iter().enumerate() {
-                if let Some(label) = Self::release_label(field_ty) {
+            let heap_fields: Vec<(usize, String)> = def
+                .fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, ty))| Self::release_label(ty).map(|l| (i, l)))
+                .collect();
+            if heap_fields.is_empty() {
+                out.push_str("    sub x0, x19, #8\n    bl free\n");
+            } else {
+                self.emit_helper_stack_check(out);
+                let (last_i, last_label) = heap_fields.last().unwrap().clone();
+                for (i, label) in &heap_fields[..heap_fields.len() - 1] {
                     out.push_str(&format!(
                         "    ldr x0, [x19, #{}]\n    bl {}\n",
                         8 * i,
                         label
                     ));
                 }
+                // Free this block, then tail-jump to the last heap
+                // field's release: a chain of structs linked through
+                // their last heap field releases in constant stack.
+                out.push_str(&format!("    ldr x20, [x19, #{}]\n", 8 * last_i));
+                out.push_str("    sub x0, x19, #8\n    bl free\n");
+                out.push_str("    mov x0, x20\n");
+                out.push_str("    ldp x19, x20, [sp], #16\n");
+                out.push_str("    ldp x29, x30, [sp], #16\n");
+                out.push_str(&format!("    b {}\n", last_label));
             }
-            out.push_str("    sub x0, x19, #8\n    bl free\n");
             out.push_str(&format!(".Lrel_{}_done_pop:\n", name));
-            out.push_str("    ldr x19, [sp], #16\n");
+            out.push_str("    ldp x19, x20, [sp], #16\n");
             out.push_str("    ldp x29, x30, [sp], #16\n");
             out.push_str(&format!(".Lrel_{}_done:\n    ret\n", name));
         }
@@ -1258,41 +1307,73 @@ impl<'a> GenCtx<'a> {
     /// helpers), sorted by mangled name. Shared by the per-element
     /// release and append helpers.
     fn collect_array_elem_types(&self) -> Vec<Type> {
-        let mut worklist: Vec<Type> = Vec::new();
-        for ty in self.analyzed.expr_types.values() {
-            if let Type::Array(elem) = ty {
-                worklist.push((**elem).clone());
-            }
-        }
-        for ty in &self.analyzed.slot_types {
-            if let Type::Array(elem) = ty {
-                worklist.push((**elem).clone());
-            }
-        }
-        for sigs in self.analyzed.actions.values() {
-            for sig in sigs {
-                for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
-                    if let Type::Array(elem) = ty {
-                        worklist.push((**elem).clone());
-                    }
-                }
-            }
-        }
         let mut elems: Vec<Type> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        while let Some(ty) = worklist.pop() {
-            let key = Self::type_mangle(&ty);
-            if seen.contains(&key) {
-                continue;
+        for ty in reachable_types(&self.analyzed) {
+            if let Type::Array(elem) = ty {
+                elems.push(*elem);
             }
-            seen.push(key);
-            if let Type::Array(inner) = &ty {
-                worklist.push((**inner).clone());
-            }
-            elems.push(ty);
         }
         elems.sort_by_key(|ty| Self::type_mangle(ty));
+        elems.dedup_by_key(|ty| Self::type_mangle(ty));
         elems
+    }
+
+    /// Every enum instantiation reachable in the program, sorted by
+    /// mangled name. Helpers and singletons are emitted per
+    /// instantiation.
+    fn enum_instantiations(&self) -> Vec<Type> {
+        let mut tys: Vec<Type> = reachable_types(&self.analyzed)
+            .into_iter()
+            .filter(|ty| matches!(ty, Type::Enum(_, _)))
+            .collect();
+        tys.sort_by_key(|ty| Self::type_mangle(ty));
+        tys.dedup_by_key(|ty| Self::type_mangle(ty));
+        tys
+    }
+
+    /// Print helper label for an enum instantiation. The
+    /// non-generic form keeps the slice-1 name.
+    fn enum_print_label(ty: &Type) -> String {
+        match ty {
+            Type::Enum(name, args) if args.is_empty() => {
+                format!("__nexa_print_enum_{}", name)
+            }
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_print_enum_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label
+            }
+            _ => unreachable!("enum print label for a non-enum type"),
+        }
+    }
+
+    /// Equality helper label for an enum instantiation.
+    fn enum_eq_label(ty: &Type) -> String {
+        match ty {
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_enum_eq_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label
+            }
+            _ => unreachable!("enum eq label for a non-enum type"),
+        }
+    }
+
+    /// Guard against unbounded helper recursion (deep enum/struct
+    /// print, equality and release chains): if `sp - 256` would
+    /// cross the stack limit recorded at startup, report a runtime
+    /// error instead of segfaulting. Clobbers x9/x10 only; a zero
+    /// limit (unknown bounds) never triggers.
+    fn emit_helper_stack_check(&self, out: &mut String) {
+        out.push_str(
+            "    sub x9, sp, #256\n    adrp x10, __nexa_stack_limit\n    add x10, x10, #:lo12:__nexa_stack_limit\n    ldr x10, [x10]\n    cmp x9, x10\n    b.hs 1f\n    adrp x0, .Lerr_stack_overflow\n    add x0, x0, #:lo12:.Lerr_stack_overflow\n    mov x1, #36\n    bl __nexa_runtime_error\n1:\n",
+        );
     }
 
     /// Emit one element-aware release helper per array element type used
@@ -1323,8 +1404,21 @@ impl<'a> GenCtx<'a> {
             out.push_str("    str x9, [x19, #-8]\n");
             out.push_str(&format!("    cbnz x9, .Lrelarr_{}_done_pop\n", name));
             if let Some(label) = Self::release_label(&elem) {
-                // Heap elements: release each one, then free the block.
+                // A one-element array frees its block and tail-jumps
+                // to the element release, so a chain of
+                // single-element arrays (or an enum payload holding
+                // one) releases in constant stack.
                 out.push_str("    ldr x20, [x19, #-24]\n");
+                out.push_str("    cmp x20, #1\n");
+                out.push_str(&format!("    b.ne .Lrelarr_{}_many\n", name));
+                out.push_str("    ldr x20, [x19]\n");
+                out.push_str("    sub x0, x19, #24\n    bl free\n");
+                out.push_str("    mov x0, x20\n");
+                out.push_str("    ldr x21, [sp], #16\n    ldp x19, x20, [sp], #16\n");
+                out.push_str("    ldp x29, x30, [sp], #16\n");
+                out.push_str(&format!("    b {}\n", label));
+                out.push_str(&format!(".Lrelarr_{}_many:\n", name));
+                // Heap elements: release each one, then free the block.
                 out.push_str("    mov x21, xzr\n");
                 out.push_str(&format!(".Lrelarr_{}_loop:\n", name));
                 out.push_str("    cmp x21, x20\n");
@@ -1549,10 +1643,11 @@ impl<'a> GenCtx<'a> {
                             8 * i, nested
                         ));
                     }
-                    Type::Enum(enum_name, _) => {
+                    Type::Enum(_, _) => {
                         out.push_str(&format!(
-                            "    ldr x0, [x19, #{}]\n    bl __nexa_print_enum_{}\n",
-                            8 * i, enum_name
+                            "    ldr x0, [x19, #{}]\n    bl {}\n",
+                            8 * i,
+                            Self::enum_print_label(field_ty)
                         ));
                     }
                     _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
@@ -1625,11 +1720,14 @@ impl<'a> GenCtx<'a> {
                         ));
                     }
                     Type::Enum(_, _) => {
-                        // Enum equality is by tag (payload comparison
-                        // joins in slice 2), never by pointer.
+                        // Enum equality is tag + payload, via the
+                        // enum's equality helper.
                         out.push_str(&format!(
-                            "    ldr x9, [x19, #{}]\n    ldr x9, [x9]\n    ldr x10, [x20, #{}]\n    ldr x10, [x10]\n    cmp x9, x10\n    b.ne .Leq_{}_false\n",
-                            8 * i, 8 * i, name
+                            "    ldr x0, [x19, #{}]\n    ldr x1, [x20, #{}]\n    bl {}\n    cbz x0, .Leq_{}_false\n",
+                            8 * i,
+                            8 * i,
+                            Self::enum_eq_label(field_ty),
+                            name
                         ));
                     }
                     _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
@@ -1642,27 +1740,60 @@ impl<'a> GenCtx<'a> {
         }
     }
 
-    /// The singleton label for one payload-less variant. The block is
-    /// `[refcount = 0][tag]` in `.data`; the value points at the tag
-    /// (label + 8), so the refcount sits at [ptr - 8] like every other
-    /// heap value, and 0 makes it immortal.
-    fn enum_singleton_label(enum_name: &str, variant: &str) -> String {
-        format!("__nexa_enum_{}_{}", enum_name, variant)
+    /// The singleton label for one payload-less variant of an enum
+    /// instantiation. The block is `[refcount = 0][tag][zero payload
+    /// words...]` in `.data`, sized like a heap block of the same
+    /// enum; the value points at the tag (label + 8), so the
+    /// refcount sits at [ptr - 8] like every other heap value, and 0
+    /// makes it immortal. The non-generic form keeps the slice-1
+    /// name.
+    fn enum_singleton_label(ty: &Type, variant: &str) -> String {
+        match ty {
+            Type::Enum(name, args) if args.is_empty() => {
+                format!("__nexa_enum_{}_{}", name, variant)
+            }
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_enum_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label.push('_');
+                label.push_str(variant);
+                label
+            }
+            _ => unreachable!("enum singleton label for a non-enum type"),
+        }
     }
 
-    /// Emit the `.data` singletons for every payload-less variant.
+    /// Emit the `.data` singletons for every payload-less variant of
+    /// every reachable enum instantiation.
     fn emit_enum_data(analyzed: &AnalyzedProgram, data: &mut String) {
-        let mut names: Vec<&String> = analyzed.enums.keys().collect();
-        names.sort();
-        for name in names {
-            let def = &analyzed.enums[name];
+        let mut tys: Vec<Type> = reachable_types(analyzed)
+            .into_iter()
+            .filter(|ty| matches!(ty, Type::Enum(_, _)))
+            .collect();
+        tys.sort_by_key(|ty| Self::type_mangle(ty));
+        tys.dedup_by_key(|ty| Self::type_mangle(ty));
+        for ty in tys {
+            let name = match &ty {
+                Type::Enum(name, _) => name.clone(),
+                _ => unreachable!(),
+            };
+            let def = &analyzed.enums[&name];
             for (tag, variant) in def.variants.iter().enumerate() {
+                if !variant.payload.is_empty() {
+                    continue;
+                }
                 data.push_str("    .balign 8\n");
                 data.push_str(&format!(
                     "{}:\n    .quad 0\n    .quad {}\n",
-                    Self::enum_singleton_label(name, variant),
+                    Self::enum_singleton_label(&ty, &variant.name),
                     tag
                 ));
+                for _ in 0..def.max_payload() {
+                    data.push_str("    .quad 0\n");
+                }
             }
         }
     }
@@ -1686,59 +1817,271 @@ impl<'a> GenCtx<'a> {
         }
     }
 
-    /// Emit one release helper and one print helper per enum type.
-    /// `__nexa_release_enum_<Name>_0` follows the `__nexa_release`
-    /// shape: null and immortal (refcount 0, the singletons) are
-    /// no-ops, the count decrements, and the block frees at 0 via a
-    /// tail call. (Payload release joins in slice 2.)
-    /// `__nexa_print_enum_<Name>` prints `Screen.List` with no
-    /// trailing newline; a null pointer prints `null`. The pointer
-    /// lives in x19 across the printf calls; every stack adjustment
-    /// is a multiple of 16, so SP stays 16-byte aligned at every call.
+    /// Emit release, print and equality helpers per reachable enum
+    /// instantiation.
+    ///
+    /// Release: null and immortal (refcount 0, the singletons) are
+    /// no-ops; at zero the heap payloads release and the block
+    /// frees. All but the last heap payload release by call; the
+    /// block then frees and control tail-jumps to the last heap
+    /// payload's release, so a deep recursive chain (a `List` of a
+    /// million `Cons`) releases in constant stack.
+    ///
+    /// Print: `Shape.Circle(2.0)` with no trailing newline; a null
+    /// pointer prints `null`. String payloads print unquoted,
+    /// matching struct print. Array payloads cannot be printed
+    /// (semantics rejects them); the helper still emits a
+    /// placeholder so it always assembles.
+    ///
+    /// Equality: tag + payload, recursively; float payloads use
+    /// `fcmp` with the unordered check so NaN != NaN. The last
+    /// recursive payload compares by tail jump.
     fn emit_enum_helpers(&mut self, out: &mut String) {
-        let mut names: Vec<&String> = self.analyzed.enums.keys().collect();
-        names.sort();
-        for name in names {
-            let def = self.analyzed.enums[name].clone();
-            out.push_str(&format!(
-                ".globl __nexa_release_enum_{0}_0\n__nexa_release_enum_{0}_0:\n",
-                name
-            ));
-            out.push_str(&format!("    cbz x0, .Lrelenum_{}_done\n", name));
+        for ty in self.enum_instantiations() {
+            let name = match &ty {
+                Type::Enum(name, _) => name.clone(),
+                _ => unreachable!(),
+            };
+            let def = self.analyzed.enums[&name].clone();
+            let uniq = Self::type_mangle(&ty);
+            let release_label = Self::release_label(&ty).unwrap();
+            let print_label = Self::enum_print_label(&ty);
+            let eq_label = Self::enum_eq_label(&ty);
+            let any_heap_payload = def
+                .variants
+                .iter()
+                .any(|v| v.payload.iter().any(|t| t.is_heap()));
+
+            // ---- release ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", release_label));
+            out.push_str(&format!("    cbz x0, .Lrelenum_{}_done\n", uniq));
             out.push_str("    ldr x9, [x0, #-8]\n");
-            out.push_str(&format!("    cbz x9, .Lrelenum_{}_done\n", name));
+            out.push_str(&format!("    cbz x9, .Lrelenum_{}_done\n", uniq));
             out.push_str("    sub x9, x9, #1\n");
             out.push_str("    str x9, [x0, #-8]\n");
-            out.push_str(&format!("    cbnz x9, .Lrelenum_{}_done\n", name));
-            out.push_str("    sub x0, x0, #8\n    b free\n");
-            out.push_str(&format!(".Lrelenum_{}_done:\n    ret\n", name));
+            out.push_str(&format!("    cbnz x9, .Lrelenum_{}_done\n", uniq));
+            if !any_heap_payload {
+                out.push_str("    sub x0, x0, #8\n    b free\n");
+            } else {
+                self.emit_helper_stack_check(out);
+                out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+                out.push_str("    stp x19, x20, [sp, #-16]!\n    mov x19, x0\n");
+                for (tag, variant) in def.variants.iter().enumerate() {
+                    let heap_payloads: Vec<(usize, String)> = variant
+                        .payload
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| Self::release_label(t).map(|l| (i, l)))
+                        .collect();
+                    if heap_payloads.is_empty() {
+                        continue;
+                    }
+                    out.push_str(&format!(
+                        "    ldr x9, [x19]\n    cmp x9, #{}\n    b.ne .Lrelenum_{}_next{}\n",
+                        tag, uniq, tag
+                    ));
+                    let (last_i, last_label) = heap_payloads.last().unwrap().clone();
+                    for (i, label) in &heap_payloads[..heap_payloads.len() - 1] {
+                        out.push_str(&format!(
+                            "    ldr x0, [x19, #{}]\n    bl {}\n",
+                            8 + 8 * i,
+                            label
+                        ));
+                    }
+                    out.push_str(&format!("    ldr x20, [x19, #{}]\n", 8 + 8 * last_i));
+                    out.push_str("    sub x0, x19, #8\n    bl free\n");
+                    out.push_str("    mov x0, x20\n");
+                    out.push_str("    ldp x19, x20, [sp], #16\n");
+                    out.push_str("    ldp x29, x30, [sp], #16\n");
+                    out.push_str(&format!("    b {}\n", last_label));
+                    out.push_str(&format!(".Lrelenum_{}_next{}:\n", uniq, tag));
+                }
+                out.push_str("    sub x0, x19, #8\n    bl free\n");
+                out.push_str("    ldp x19, x20, [sp], #16\n");
+                out.push_str("    ldp x29, x30, [sp], #16\n");
+                out.push_str("    ret\n");
+            }
+            out.push_str(&format!(".Lrelenum_{}_done:\n    ret\n", uniq));
 
-            out.push_str(&format!(
-                ".globl __nexa_print_enum_{0}\n__nexa_print_enum_{0}:\n",
-                name
-            ));
-            out.push_str(&format!("    cbz x0, .Lprintenum_{}_null\n", name));
+            // ---- print ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", print_label));
+            out.push_str(&format!("    cbz x0, .Lprintenum_{}_null\n", uniq));
+            self.emit_helper_stack_check(out);
             out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
             out.push_str("    str x19, [sp, #-16]!\n    mov x19, x0\n");
+            out.push_str("    sub sp, sp, #48\n");
             for (tag, variant) in def.variants.iter().enumerate() {
-                let text = self.intern_string(&format!("{}.{}", name, variant));
                 out.push_str(&format!(
                     "    ldr x9, [x19]\n    cmp x9, #{}\n    b.ne .Lprintenum_{}_v{}\n",
-                    tag, name, tag
+                    tag, uniq, tag
                 ));
+                let head = if variant.payload.is_empty() {
+                    format!("{}.{}", name, variant.name)
+                } else {
+                    format!("{}.{}(", name, variant.name)
+                };
+                let head_lbl = self.intern_string(&head);
                 out.push_str(&format!(
-                    "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n    b .Lprintenum_{}_done\n",
-                    text, text, name
+                    "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n",
+                    head_lbl, head_lbl
                 ));
-                out.push_str(&format!(".Lprintenum_{}_v{}:\n", name, tag));
+                for (i, payload_ty) in variant.payload.iter().enumerate() {
+                    if i > 0 {
+                        let sep = self.intern_string(", ");
+                        out.push_str(&format!(
+                            "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n",
+                            sep, sep
+                        ));
+                    }
+                    let off = 8 + 8 * i;
+                    match payload_ty {
+                        Type::Int => {
+                            out.push_str(&format!(
+                                "    adrp x0, .LC_fmt_int_plain\n    add x0, x0, #:lo12:.LC_fmt_int_plain\n    ldr x1, [x19, #{}]\n    bl printf\n",
+                                off
+                            ));
+                        }
+                        Type::Bool => {
+                            out.push_str(&format!(
+                                "    ldr x9, [x19, #{}]\n    cbz x9, .Lprintenum_{}_v{}_p{}_false\n    adrp x1, .LC_bool_true\n    add x1, x1, #:lo12:.LC_bool_true\n    b .Lprintenum_{}_v{}_p{}_done\n.Lprintenum_{}_v{}_p{}_false:\n    adrp x1, .LC_bool_false\n    add x1, x1, #:lo12:.LC_bool_false\n.Lprintenum_{}_v{}_p{}_done:\n    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    bl printf\n",
+                                off, uniq, tag, i, uniq, tag, i, uniq, tag, i, uniq, tag, i
+                            ));
+                        }
+                        Type::Float => {
+                            out.push_str(&format!(
+                                "    ldr d0, [x19, #{}]\n    mov x0, sp\n    bl __nexa_format_float\n    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    mov x1, sp\n    bl printf\n",
+                                off
+                            ));
+                        }
+                        Type::String => {
+                            out.push_str(&format!(
+                                "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    ldr x1, [x19, #{}]\n    bl printf\n",
+                                off
+                            ));
+                        }
+                        Type::Struct(nested) => {
+                            out.push_str(&format!(
+                                "    ldr x0, [x19, #{}]\n    bl __nexa_print_{}\n",
+                                off, nested
+                            ));
+                        }
+                        Type::Enum(_, _) => {
+                            out.push_str(&format!(
+                                "    ldr x0, [x19, #{}]\n    bl {}\n",
+                                off,
+                                Self::enum_print_label(payload_ty)
+                            ));
+                        }
+                        _ => {
+                            // Array payload: print is rejected by
+                            // semantics; keep the helper assemblable.
+                            let ph = self.intern_string("[...]");
+                            out.push_str(&format!(
+                                "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n",
+                                ph, ph
+                            ));
+                        }
+                    }
+                }
+                if !variant.payload.is_empty() {
+                    let close = self.intern_string(")");
+                    out.push_str(&format!(
+                        "    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, {}\n    add x1, x1, #:lo12:{}\n    bl printf\n",
+                        close, close
+                    ));
+                }
+                out.push_str(&format!("    b .Lprintenum_{}_done\n", uniq));
+                out.push_str(&format!(".Lprintenum_{}_v{}:\n", uniq, tag));
             }
             out.push_str(&format!(
-                ".Lprintenum_{}_done:\n    ldr x19, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n",
-                name
+                ".Lprintenum_{}_done:\n    add sp, sp, #48\n    ldr x19, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n",
+                uniq
             ));
             out.push_str(&format!(
                 ".Lprintenum_{}_null:\n    adrp x0, .LC_fmt_str\n    add x0, x0, #:lo12:.LC_fmt_str\n    adrp x1, .LC_struct_null\n    add x1, x1, #:lo12:.LC_struct_null\n    b printf\n",
-                name
+                uniq
+            ));
+
+            // ---- equality ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", eq_label));
+            out.push_str(&format!("    cbz x0, .Leqenum_{}_a_null\n", uniq));
+            out.push_str(&format!("    cbz x1, .Leqenum_{}_one_null\n", uniq));
+            out.push_str(&format!("    b .Leqenum_{}_compare\n", uniq));
+            out.push_str(&format!(
+                ".Leqenum_{}_a_null:\n    cbz x1, .Leqenum_{}_both_null\n.Leqenum_{}_one_null:\n    mov x0, #0\n    ret\n.Leqenum_{}_both_null:\n    mov x0, #1\n    ret\n",
+                uniq, uniq, uniq, uniq
+            ));
+            out.push_str(&format!(".Leqenum_{}_compare:\n", uniq));
+            self.emit_helper_stack_check(out);
+            out.push_str("    stp x29, x30, [sp, #-16]!\n    mov x29, sp\n");
+            out.push_str("    stp x19, x20, [sp, #-16]!\n    mov x19, x0\n    mov x20, x1\n");
+            out.push_str(&format!(
+                "    ldr x9, [x19]\n    ldr x10, [x20]\n    cmp x9, x10\n    b.ne .Leqenum_{}_false\n",
+                uniq
+            ));
+            for (tag, variant) in def.variants.iter().enumerate() {
+                if variant.payload.is_empty() {
+                    continue;
+                }
+                out.push_str(&format!(
+                    "    ldr x9, [x19]\n    cmp x9, #{}\n    b.ne .Leqenum_{}_next{}\n",
+                    tag, uniq, tag
+                ));
+                let recursive: Vec<usize> = variant
+                    .payload
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| matches!(t, Type::String | Type::Struct(_) | Type::Enum(_, _)))
+                    .map(|(i, _)| i)
+                    .collect();
+                let tail_i = recursive.last().copied();
+                for (i, payload_ty) in variant.payload.iter().enumerate() {
+                    let off = 8 + 8 * i;
+                    let is_tail = Some(i) == tail_i;
+                    match payload_ty {
+                        Type::Int | Type::Bool => {
+                            out.push_str(&format!(
+                                "    ldr x9, [x19, #{}]\n    ldr x10, [x20, #{}]\n    cmp x9, x10\n    b.ne .Leqenum_{}_false\n",
+                                off, off, uniq
+                            ));
+                        }
+                        Type::Float => {
+                            out.push_str(&format!(
+                                "    ldr d0, [x19, #{}]\n    ldr d1, [x20, #{}]\n    fcmp d0, d1\n    b.vs .Leqenum_{}_false\n    b.ne .Leqenum_{}_false\n",
+                                off, off, uniq, uniq
+                            ));
+                        }
+                        Type::String | Type::Struct(_) | Type::Enum(_, _) => {
+                            let label = match payload_ty {
+                                Type::String => "__nexa_str_eq".to_string(),
+                                Type::Struct(n) => format!("__nexa_struct_eq_{}", n),
+                                _ => Self::enum_eq_label(payload_ty),
+                            };
+                            if is_tail {
+                                out.push_str(&format!(
+                                    "    ldr x0, [x19, #{}]\n    ldr x1, [x20, #{}]\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    b {}\n",
+                                    off, off, label
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "    ldr x0, [x19, #{}]\n    ldr x1, [x20, #{}]\n    bl {}\n    cbz x0, .Leqenum_{}_false\n",
+                                    off, off, label, uniq
+                                ));
+                            }
+                        }
+                        _ => {
+                            // Array payload: equality is rejected by
+                            // semantics; keep the helper assemblable.
+                            out.push_str(&format!("    b .Leqenum_{}_false\n", uniq));
+                        }
+                    }
+                }
+                out.push_str(&format!("    b .Leqenum_{}_true\n", uniq));
+                out.push_str(&format!(".Leqenum_{}_next{}:\n", uniq, tag));
+            }
+            out.push_str(&format!(
+                ".Leqenum_{}_true:\n    mov x0, #1\n    b .Leqenum_{}_done\n.Leqenum_{}_false:\n    mov x0, #0\n.Leqenum_{}_done:\n    ldp x19, x20, [sp], #16\n    ldp x29, x30, [sp], #16\n    ret\n",
+                uniq, uniq, uniq, uniq
             ));
         }
     }
@@ -1862,6 +2205,13 @@ impl<'a> GenCtx<'a> {
                 Stmt::Match { target, arms, .. } => {
                     self.slots_in_expr(target, &mut slots);
                     for arm in arms {
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for binding in bindings {
+                                if binding.name != "_" {
+                                    slots.insert(self.binding(binding.span));
+                                }
+                            }
+                        }
                         slots.extend(self.slots_in_stmts(&arm.body.statements));
                     }
                 }
@@ -2425,27 +2775,223 @@ impl<'a> GenCtx<'a> {
     /// Evaluate an expression and print its value with the runtime helper
     /// matching its type (a no-op in the windowed backend, which prints
     /// nothing to stdout).
-    fn print_expr_value(&mut self, expr: &Expr, out: &mut String) {
-        let ty = self.gen_expr(expr, 0, out);
+    /// Print one enum value (pointer in x0) in the UI snapshot:
+    /// `Shape.Circle(2.0)`, recursively for nested enum/struct
+    /// payloads. The pointer is preserved on the stack across the
+    /// piece prints.
+    fn print_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
+        let name = match ty {
+            Type::Enum(name, _) => name.clone(),
+            _ => unreachable!("UI enum print for a non-enum type"),
+        };
+        let def = self.analyzed.enums[&name].clone();
+        out.push_str("    str x0, [sp, #-16]!\n");
+        let done = self.label("ui_enum_done");
+        for (tag, variant) in def.variants.iter().enumerate() {
+            let next = self.label("ui_enum_next");
+            out.push_str(&format!(
+                "    ldr x9, [sp]\n    ldr x9, [x9]\n    cmp x9, #{}\n    b.ne {}\n",
+                tag, next
+            ));
+            let head = if variant.payload.is_empty() {
+                format!("{}.{}", name, variant.name)
+            } else {
+                format!("{}.{}(", name, variant.name)
+            };
+            let head_lbl = self.intern_string(&head);
+            out.push_str(&format!(
+                "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_print_str\n",
+                head_lbl, head_lbl
+            ));
+            for (i, payload_ty) in variant.payload.iter().enumerate() {
+                if i > 0 {
+                    self.print_static(", ", out);
+                }
+                let off = 8 + 8 * i;
+                if *payload_ty == Type::Float {
+                    out.push_str(&format!("    ldr x9, [sp]\n    ldr d0, [x9, #{}]\n", off));
+                } else {
+                    out.push_str(&format!("    ldr x9, [sp]\n    ldr x0, [x9, #{}]\n", off));
+                }
+                self.print_ui_payload_value(payload_ty, out);
+            }
+            if !variant.payload.is_empty() {
+                self.print_static(")", out);
+            }
+            out.push_str(&format!("    b {}\n{}:\n", done, next));
+        }
+        out.push_str(&format!("{}:\n    add sp, sp, #16\n", done));
+    }
+
+    /// Print one payload value (x0, or d0 for Float) in the UI
+    /// snapshot.
+    fn print_ui_payload_value(&mut self, ty: &Type, out: &mut String) {
         match ty {
             Type::Float => out.push_str("    bl nexa_ui_print_float\n"),
             Type::String => out.push_str("    bl nexa_ui_print_str\n"),
             Type::Bool => out.push_str("    bl nexa_ui_print_bool\n"),
-            Type::Enum(name, _) => {
-                // Print `Screen.List` through the UI string helper,
-                // branching on the tag. x0 holds the pointer until a
-                // variant matches and replaces it with the text.
-                let def = self.analyzed.enums[&name].clone();
-                let done = self.label("ui_enum_done");
-                for (tag, variant) in def.variants.iter().enumerate() {
-                    let next = self.label("ui_enum_next");
-                    let text = self.intern_string(&format!("{}.{}", name, variant));
+            Type::Enum(_, _) => self.print_ui_enum_value(ty, out),
+            Type::Struct(name) => {
+                let def = self.analyzed.structs[name].clone();
+                out.push_str("    str x0, [sp, #-16]!\n");
+                self.print_static(&format!("{}{{", name), out);
+                for (i, (field_name, field_ty)) in def.fields.iter().enumerate() {
+                    if i > 0 {
+                        self.print_static(", ", out);
+                    }
+                    self.print_static(&format!("{}: ", field_name), out);
+                    let off = 8 * i;
+                    if *field_ty == Type::Float {
+                        out.push_str(&format!("    ldr x9, [sp]\n    ldr d0, [x9, #{}]\n", off));
+                    } else {
+                        out.push_str(&format!("    ldr x9, [sp]\n    ldr x0, [x9, #{}]\n", off));
+                    }
+                    self.print_ui_payload_value(field_ty, out);
+                }
+                self.print_static("}", out);
+                out.push_str("    add sp, sp, #16\n");
+            }
+            Type::Array(_) => self.print_static("[...]", out),
+            _ => out.push_str("    bl nexa_ui_print_int\n"),
+        }
+    }
+
+
+    /// Append one enum value (pointer in x0) to the piecewise Text
+    /// buffer: `Shape.Circle(2.0)`, recursively for nested
+    /// enum/struct payloads. The pointer is preserved on the stack
+    /// across the piece appends.
+    fn text_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
+        let name = match ty {
+            Type::Enum(name, _) => name.clone(),
+            _ => unreachable!("UI enum text for a non-enum type"),
+        };
+        let def = self.analyzed.enums[&name].clone();
+        out.push_str("    str x0, [sp, #-16]!\n");
+        let done = self.label("ui_text_enum_done");
+        for (tag, variant) in def.variants.iter().enumerate() {
+            let next = self.label("ui_text_enum_next");
+            out.push_str(&format!(
+                "    ldr x9, [sp]\n    ldr x9, [x9]\n    cmp x9, #{}\n    b.ne {}\n",
+                tag, next
+            ));
+            let head = if variant.payload.is_empty() {
+                format!("{}.{}", name, variant.name)
+            } else {
+                format!("{}.{}(", name, variant.name)
+            };
+            let head_lbl = self.intern_string(&head);
+            out.push_str(&format!(
+                "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                head_lbl, head_lbl
+            ));
+            for (i, payload_ty) in variant.payload.iter().enumerate() {
+                if i > 0 {
+                    let sep = self.intern_string(", ");
                     out.push_str(&format!(
-                        "    ldr x9, [x0]\n    cmp x9, #{}\n    b.ne {}\n    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_print_str\n    b {}\n{}:\n",
-                        tag, next, text, text, done, next
+                        "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                        sep, sep
                     ));
                 }
-                out.push_str(&format!("{}:\n", done));
+                let off = 8 + 8 * i;
+                if *payload_ty == Type::Float {
+                    out.push_str(&format!(
+                        "    ldr x9, [sp]\n    ldr d0, [x9, #{}]\n    bl nexa_ui_text_append_float\n",
+                        off
+                    ));
+                } else {
+                    out.push_str(&format!("    ldr x9, [sp]\n    ldr x0, [x9, #{}]\n", off));
+                    self.text_ui_payload_value(payload_ty, out);
+                }
+            }
+            if !variant.payload.is_empty() {
+                let close = self.intern_string(")");
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                    close, close
+                ));
+            }
+            out.push_str(&format!("    b {}\n{}:\n", done, next));
+        }
+        out.push_str(&format!("{}:\n    add sp, sp, #16\n", done));
+    }
+
+    /// Append one payload value (x0, or d0 for Float) to the
+    /// piecewise Text buffer.
+    fn text_ui_payload_value(&mut self, ty: &Type, out: &mut String) {
+        match ty {
+            Type::Float => out.push_str("    bl nexa_ui_text_append_float\n"),
+            Type::String => out.push_str("    bl nexa_ui_text_append_str\n"),
+            Type::Bool => out.push_str("    bl nexa_ui_text_append_bool\n"),
+            Type::Enum(_, _) => self.text_ui_enum_value(ty, out),
+            Type::Struct(name) => {
+                let def = self.analyzed.structs[name].clone();
+                out.push_str("    str x0, [sp, #-16]!\n");
+                let open = self.intern_string(&format!("{}{{", name));
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                    open, open
+                ));
+                for (i, (field_name, field_ty)) in def.fields.iter().enumerate() {
+                    if i > 0 {
+                        let sep = self.intern_string(", ");
+                        out.push_str(&format!(
+                            "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                            sep, sep
+                        ));
+                    }
+                    let field_lbl = self.intern_string(&format!("{}: ", field_name));
+                    out.push_str(&format!(
+                        "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                        field_lbl, field_lbl
+                    ));
+                    let off = 8 * i;
+                    if *field_ty == Type::Float {
+                        out.push_str(&format!(
+                            "    ldr x9, [sp]\n    ldr d0, [x9, #{}]\n    bl nexa_ui_text_append_float\n",
+                            off
+                        ));
+                    } else {
+                        out.push_str(&format!("    ldr x9, [sp]\n    ldr x0, [x9, #{}]\n", off));
+                        self.text_ui_payload_value(field_ty, out);
+                    }
+                }
+                let close = self.intern_string("}");
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                    close, close
+                ));
+                out.push_str("    add sp, sp, #16\n");
+            }
+            Type::Array(_) => {
+                let dots = self.intern_string("[...]");
+                out.push_str(&format!(
+                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_append_str\n",
+                    dots, dots
+                ));
+            }
+            _ => out.push_str("    bl nexa_ui_text_append_int\n"),
+        }
+    }
+
+    fn print_expr_value(&mut self, expr: &Expr, out: &mut String) {
+        let ty = self.gen_expr(expr, 0, out);
+        match &ty {
+            Type::Float => out.push_str("    bl nexa_ui_print_float\n"),
+            Type::String => out.push_str("    bl nexa_ui_print_str\n"),
+            Type::Bool => out.push_str("    bl nexa_ui_print_bool\n"),
+            Type::Enum(_, _) => {
+                if self.owned_heap_type(expr).is_some() {
+                    // An owned temporary printed in the snapshot is
+                    // released after printing, so re-renders do not
+                    // leak it.
+                    out.push_str("    str x0, [sp, #-16]!\n");
+                    self.print_ui_enum_value(&ty, out);
+                    out.push_str("    ldr x0, [sp], #16\n");
+                    self.emit_release_x0(&ty, out);
+                } else {
+                    self.print_ui_enum_value(&ty, out);
+                }
             }
             _ => out.push_str("    bl nexa_ui_print_int\n"),
         }
@@ -2953,23 +3499,22 @@ impl<'a> GenCtx<'a> {
                         self.gen_expr(value, 0, out);
                         out.push_str("    bl nexa_ui_text_bool\n");
                     }
-                    Type::Enum(name, _) => {
-                        // Render `Screen.List` as text, branching on
-                        // the tag (same as print_expr_value); the
-                        // default arm would print the pointer as int.
+                    Type::Enum(_, _) => {
+                        // Render `Shape.Circle(2.0)` as text through
+                        // the piecewise buffer (the default arm would
+                        // print the pointer as int). An owned
+                        // temporary is released after rendering.
+                        let enum_ty = self.expr_type(value);
                         self.gen_expr(value, 0, out);
-                        let def = self.analyzed.enums[&name].clone();
-                        let done = self.label("ui_text_enum_done");
-                        for (tag, variant) in def.variants.iter().enumerate() {
-                            let next = self.label("ui_text_enum_next");
-                            let text =
-                                self.intern_string(&format!("{}.{}", name, variant));
-                            out.push_str(&format!(
-                                "    ldr x9, [x0]\n    cmp x9, #{}\n    b.ne {}\n    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_str\n    b {}\n{}:\n",
-                                tag, next, text, text, done, next
-                            ));
+                        out.push_str("    str x0, [sp, #-16]!\n");
+                        out.push_str("    bl nexa_ui_text_begin\n");
+                        out.push_str("    ldr x0, [sp]\n");
+                        self.text_ui_enum_value(&enum_ty, out);
+                        out.push_str("    bl nexa_ui_text_end\n");
+                        out.push_str("    ldr x0, [sp], #16\n");
+                        if self.owned_heap_type(value).is_some() {
+                            self.emit_release_x0(&enum_ty, out);
                         }
-                        out.push_str(&format!("{}:\n", done));
                     }
                     _ => {
                         self.gen_expr(value, 0, out);
@@ -3226,36 +3771,36 @@ impl<'a> GenCtx<'a> {
                 // variant singletons are emitted once per program).
             }
             Stmt::Match { target, arms, .. } => {
-                // Evaluate the target once, extract its tag, and
-                // branch to the matching arm. An owned target (an
-                // action's return value) is released once the tag is
-                // read, before any arm runs. The analyzer proved the
-                // arms exhaustive, so falling through the chain can
-                // only reach the wildcard arm (or nothing).
+                // Evaluate the target once and keep its pointer in a
+                // temp at this depth. The tag branches to the
+                // matching arm; the taken arm first binds its
+                // payload values into owned slots (retaining heap
+                // payloads), then releases an owned target, then
+                // runs its body, then releases and zeroes the
+                // binding slots. A `return` inside the arm is
+                // covered by the function-exit release of the
+                // binding slots. The analyzer proved the arms
+                // exhaustive, so falling through the chain can only
+                // reach the wildcard arm (or nothing).
                 let target_ty = self.gen_expr(target, depth, out);
-                if let Some(owned_ty) = self.owned_heap_type(target) {
-                    debug_assert_eq!(target_ty, owned_ty);
-                    out.push_str("    sub sp, sp, #16\n    str x0, [sp]\n");
-                    out.push_str("    ldr x0, [x0]\n    str x0, [sp, #8]\n");
-                    out.push_str("    ldr x0, [sp]\n");
-                    self.emit_release_x0(&owned_ty, out);
-                    out.push_str("    ldr x0, [sp, #8]\n    add sp, sp, #16\n");
-                } else {
-                    out.push_str("    ldr x0, [x0]\n");
-                }
+                let temp = self.temp_offset(depth);
+                out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
+                out.push_str("    ldr x0, [x0]\n");
                 let enum_name = match &target_ty {
                     Type::Enum(name, _) => name.clone(),
                     _ => unreachable!("match target is an enum (semantics)"),
                 };
+                let def = self.analyzed.enums[&enum_name].clone();
+                let owned_ty = self.owned_heap_type(target);
                 let end = self.label("match_end");
                 let mut arm_labels: Vec<Option<String>> = Vec::new();
                 for arm in arms {
                     match &arm.pattern {
                         Pattern::Variant { name: variant, .. } => {
-                            let tag = self.analyzed.enums[&enum_name]
+                            let tag = def
                                 .variants
                                 .iter()
-                                .position(|v| v == &variant.name)
+                                .position(|v| v.name == variant.name)
                                 .expect("the analyzer checked the variant exists");
                             let lbl = self.label("match_arm");
                             out.push_str(&format!(
@@ -3269,9 +3814,6 @@ impl<'a> GenCtx<'a> {
                         }
                     }
                 }
-                // Falling through the chain reaches the wildcard arm
-                // (always last) when there is one; without one the
-                // arms are exhaustive and this branch is unreachable.
                 let fallthrough = arms
                     .iter()
                     .zip(arm_labels.iter())
@@ -3283,8 +3825,61 @@ impl<'a> GenCtx<'a> {
                     if let Some(lbl) = lbl {
                         out.push_str(&format!("{}:\n", lbl));
                     }
-                    for s in &arm.body.statements {
-                        self.gen_stmt(s, depth, out);
+                    let mut binding_slots: Vec<(usize, Type)> = Vec::new();
+                    if let Pattern::Variant {
+                        name: variant,
+                        bindings,
+                        ..
+                    } = &arm.pattern
+                    {
+                        let payload = def
+                            .payload_of(&variant.name)
+                            .expect("the analyzer checked the variant exists")
+                            .to_vec();
+                        for (i, binding) in bindings.iter().enumerate() {
+                            if binding.name != "_" {
+                                let slot = self.binding(binding.span);
+                                let payload_ty = payload[i].clone();
+                                let off = 8 + 8 * i;
+                                if payload_ty == Type::Float {
+                                    out.push_str(&format!(
+                                        "    ldr x9, [x29, #{}]\n    ldr d0, [x9, #{}]\n",
+                                        -(temp as i64), off
+                                    ));
+                                } else {
+                                    out.push_str(&format!(
+                                        "    ldr x9, [x29, #{}]\n    ldr x0, [x9, #{}]\n",
+                                        -(temp as i64), off
+                                    ));
+                                }
+                                self.store_replacing_raw(&payload_ty, slot, out);
+                                binding_slots.push((slot, payload_ty));
+                            }
+                        }
+                    }
+                    if let Some(owned_ty) = &owned_ty {
+                        out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(temp as i64)));
+                        self.emit_release_x0(owned_ty, out);
+                    }
+                    for stmt in &arm.body.statements {
+                        self.gen_stmt(stmt, depth, out);
+                    }
+                    for (slot, payload_ty) in &binding_slots {
+                        if payload_ty.is_heap() {
+                            self.load_ptr_slot(*slot, out);
+                            self.emit_release_x0(payload_ty, out);
+                            if let Some(reg) = self.slot_reg(*slot) {
+                                out.push_str(&format!("    mov {}, #0\n", reg));
+                            } else if self.is_state_slot(*slot) {
+                                out.push_str("    adrp x9, __nexa_ui_state\n    add x9, x9, #:lo12:__nexa_ui_state\n");
+                                out.push_str(&format!("    str xzr, [x9, #{}]\n", slot * 8));
+                            } else {
+                                out.push_str(&format!(
+                                    "    str xzr, [x29, #{}]\n",
+                                    -(self.offset(*slot) as i64)
+                                ));
+                            }
+                        }
                     }
                     out.push_str(&format!("    b {}\n", end));
                 }
@@ -3445,7 +4040,7 @@ impl<'a> GenCtx<'a> {
                 // The element is borrowed from the array: retain it
                 // into the item slot, releasing the previous
                 // iteration's element.
-                self.store_replacing_borrowed(&elem_ty, item_slot, out);
+                self.store_replacing_raw(&elem_ty, item_slot, out);
                 if let Some(index) = index {
                     self.load_ptr_slot(loop_slots.counter, out);
                     self.store_slot(out, &Type::Int, self.binding(index.span));
@@ -3719,16 +4314,14 @@ impl<'a> GenCtx<'a> {
                 }
 
                 if matches!(left_ty, Type::Enum(_, _)) {
-                    // Enum equality is by tag (payload comparison
-                    // joins in slice 2), never by pointer: two values
-                    // of the same variant compare equal however they
-                    // were produced. Left is in x0 (its temp slot),
-                    // right in x1; owned operands are released after.
+                    // Enum equality is tag + payload, never by
+                    // pointer: two values of the same variant with
+                    // equal payloads compare equal however they were
+                    // produced. Left is in x0 (its temp slot), right
+                    // in x1; owned operands are released after.
                     let left_owns = self.owned_heap_type(left).is_some();
                     let right_owns = self.owned_heap_type(right).is_some();
-                    out.push_str(
-                        "    ldr x0, [x0]\n    ldr x1, [x1]\n    cmp x0, x1\n    cset x0, eq\n",
-                    );
+                    out.push_str(&format!("    bl {}\n", Self::enum_eq_label(&left_ty)));
                     if left_owns || right_owns {
                         out.push_str("    str x0, [sp, #-16]!\n");
                         if left_owns {
@@ -3872,19 +4465,20 @@ impl<'a> GenCtx<'a> {
                                 ));
                             }
                         }
-                        Type::Enum(name, _) => {
+                        Type::Enum(_, _) => {
                             // Like a struct: the helper prints with no
                             // trailing newline and the call site adds
                             // it; an owned temporary is released after.
                             if self.owned_heap_type(&args[0]).is_some() {
                                 out.push_str(&format!(
-                                    "    sub sp, sp, #16\n    str x0, [sp]\n    bl __nexa_print_enum_{}\n    mov w0, #10\n    bl putchar\n    ldr x0, [sp]\n    add sp, sp, #16\n    bl __nexa_release_enum_{}_0\n",
-                                    name, name
+                                    "    sub sp, sp, #16\n    str x0, [sp]\n    bl {}\n    mov w0, #10\n    bl putchar\n    ldr x0, [sp]\n    add sp, sp, #16\n    bl {}\n",
+                                    Self::enum_print_label(&ty),
+                                    Self::release_label(&ty).unwrap()
                                 ));
                             } else {
                                 out.push_str(&format!(
-                                    "    bl __nexa_print_enum_{}\n    mov w0, #10\n    bl putchar\n",
-                                    name
+                                    "    bl {}\n    mov w0, #10\n    bl putchar\n",
+                                    Self::enum_print_label(&ty)
                                 ));
                             }
                         }
@@ -4244,21 +4838,72 @@ impl<'a> GenCtx<'a> {
                 }
                 out.push_str(&format!("    ldr x0, [x29, #{}]\n    add x0, x0, #8\n", -(temp as i64)));
             }
-            Expr::EnumLit { .. } => {
-                // A payload-less variant is its immortal singleton;
-                // the value points at the tag (label + 8).
+            Expr::EnumLit { args, .. } => {
                 let (enum_name, variant) = self
                     .enum_value_of(expr)
                     .expect("EnumLit is an enum value");
-                let label = Self::enum_singleton_label(&enum_name, &variant);
-                out.push_str(&format!(
-                    "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    add x0, x0, #8\n",
-                    label, label
-                ));
+                let def = self.analyzed.enums[&enum_name].clone();
+                let payload = def
+                    .payload_of(&variant)
+                    .expect("the analyzer checked the variant exists")
+                    .to_vec();
+                if payload.is_empty() {
+                    // A payload-less variant is its immortal
+                    // singleton; the value points at the tag
+                    // (label + 8).
+                    let label = Self::enum_singleton_label(&result_ty, &variant);
+                    out.push_str(&format!(
+                        "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    add x0, x0, #8\n",
+                        label, label
+                    ));
+                } else {
+                    // Allocate the block (refcount header, tag, then
+                    // payload words sized by the widest variant) and
+                    // fill it in argument order. The value is the
+                    // pointer to the tag (block + 8). The block
+                    // pointer is kept in a temp at depth while the
+                    // arguments are evaluated at depth + 1; borrowed
+                    // heap arguments are retained.
+                    let tag = def
+                        .variants
+                        .iter()
+                        .position(|v| v.name == variant)
+                        .expect("the analyzer checked the variant exists");
+                    let size = 8 + 8 * (1 + def.max_payload());
+                    out.push_str(&format!(
+                        "    mov x0, #{}\n    bl __nexa_alloc_struct\n",
+                        size
+                    ));
+                    let temp = self.temp_offset(depth);
+                    out.push_str(&format!("    str x0, [x29, #{}]\n", -(temp as i64)));
+                    out.push_str(&format!(
+                        "    mov x9, #{}\n    str x9, [x0, #8]\n",
+                        tag
+                    ));
+                    for (i, arg) in args.iter().enumerate() {
+                        let arg_ty = self.gen_expr(arg, depth + 1, out);
+                        if arg_ty.is_heap() && self.owned_heap_type(arg).is_none() {
+                            out.push_str(
+                                "    str x0, [sp, #-16]!\n    bl __nexa_retain\n    ldr x0, [sp], #16\n",
+                            );
+                        }
+                        out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(temp as i64)));
+                        let off = 16 + 8 * i;
+                        if arg_ty == Type::Float {
+                            out.push_str(&format!("    str d0, [x9, #{}]\n", off));
+                        } else {
+                            out.push_str(&format!("    str x0, [x9, #{}]\n", off));
+                        }
+                    }
+                    out.push_str(&format!(
+                        "    ldr x0, [x29, #{}]\n    add x0, x0, #8\n",
+                        -(temp as i64)
+                    ));
+                }
             }
             Expr::Field { base, field, .. } => {
-                if let Some((enum_name, variant)) = self.enum_value_of(expr) {
-                    let label = Self::enum_singleton_label(&enum_name, &variant);
+                if let Some((_, variant)) = self.enum_value_of(expr) {
+                    let label = Self::enum_singleton_label(&result_ty, &variant);
                     out.push_str(&format!(
                         "    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    add x0, x0, #8\n",
                         label, label
@@ -4744,11 +5389,11 @@ fn max_expr_depth(expr: &Expr) -> usize {
             // field value across the base's release.
             1 + max_expr_depth(base)
         }
-        Expr::EnumLit { args, .. } => args
-            .iter()
-            .map(max_expr_depth)
-            .max()
-            .unwrap_or(0),
+        Expr::EnumLit { args, .. } => {
+            // The block pointer sits in a temp at depth while the
+            // payload arguments are evaluated at depth + 1.
+            1 + args.iter().map(max_expr_depth).max().unwrap_or(0)
+        }
     }
 }
 
@@ -4973,6 +5618,7 @@ fn max_call_expr(expr: &Expr) -> usize {
             .map(|(_, v)| max_call_expr(v))
             .max()
             .unwrap_or(0),
+        Expr::EnumLit { args, .. } => args.iter().map(max_call_expr).max().unwrap_or(0),
         Expr::Field { base, .. } => max_call_expr(base),
         Expr::Index { base, index, .. } => {
             max_call_expr(base).max(max_call_expr(index))

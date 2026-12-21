@@ -1,7 +1,9 @@
-//! Enum slice 1 tests: payload-less enums — declaration, qualified
+//! Enum tests. Slice 1: payload-less enums — declaration, qualified
 //! construction, singletons, equality, print, exhaustive match, and
-//! the namespace/error rules. Payloads, generics and Option/Result
-//! are later slices and must reject cleanly for now.
+//! the namespace/error rules. Slice 2: payload variants —
+//! construction, match bindings, recursive enums, heap payload
+//! reference counting. Generics and Option/Result are the next
+//! slice and must reject cleanly for now.
 
 use nexa::imports::ImportContext;
 use nexa::{analyze_source, compile_file_to_binary, compile_to_binary};
@@ -372,15 +374,15 @@ fn rejects_empty_parens_forms() {
 }
 
 #[test]
-fn rejects_payload_and_generic_declarations_for_now() {
-    rejects(
-        "enum Shape {\n    Point\n    Circle(Float)\n}\nprint(Shape.Point)\n",
-        "not supported yet",
-    );
+fn rejects_generic_declarations_for_now() {
+    // Payloads landed in slice 2; generic enums (and with them
+    // Option/Result) are the next slice.
+    accepts("enum Shape {\n    Point\n    Circle(Float)\n}\nprint(Shape.Point)\n");
     rejects(
         "enum Box<T> {\n    Full\n    Empty\n}\nprint(Box.Full)\n",
         "not supported yet",
     );
+    rejects("print(Option.Some(1))\n", "reserved");
 }
 
 #[test]
@@ -488,4 +490,244 @@ fn accepts_action_named_like_enum() {
         "{}action Screen() {{\n    print(\"action\")\n}}\nScreen()\nprint(Screen.List)\n",
         SCREEN
     ));
+}
+
+// ---- Slice 2: payload variants ----
+
+const SHAPE: &str =
+    "enum Shape {\n    Point\n    Circle(Float)\n    Rect(Float, Float)\n    Label(String)\n}\n";
+
+#[test]
+fn payload_construction_print_and_match() {
+    let out = run_native(
+        "payload_basic",
+        &format!(
+            "{}var shape = Shape.Circle(2.0)\nprint(shape)\nprint(Shape.Point)\nprint(Shape.Rect(3.0, 4.5))\nprint(Shape.Label(\"hi\"))\nmatch shape {{\n    Point {{ print(\"point\") }}\n    Circle(r) {{ print(r) }}\n    Rect(w, h) {{ print(w + h) }}\n    Label(text) {{ print(text) }}\n}}\nshape = Shape.Rect(1.5, 2.5)\nmatch shape {{\n    Shape.Circle(_) {{ print(\"circle\") }}\n    Shape.Rect(w, _) {{ print(w) }}\n    _ {{ print(\"other\") }}\n}}\n",
+            SHAPE
+        ),
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "Shape.Circle(2.0)\nShape.Point\nShape.Rect(3.0, 4.5)\nShape.Label(hi)\n2.0\n1.5\n"
+    );
+}
+
+#[test]
+fn payload_equality() {
+    let out = run_native(
+        "payload_eq",
+        &format!(
+            "{}print(Shape.Circle(2.0) == Shape.Circle(2.0))\nprint(Shape.Circle(2.0) == Shape.Circle(3.0))\nprint(Shape.Circle(2.0) == Shape.Point)\nprint(Shape.Label(\"a\") == Shape.Label(\"a\"))\nprint(Shape.Label(\"a\") != Shape.Label(\"b\"))\nvar zero = 0.0\nprint(Shape.Circle(zero / zero) == Shape.Circle(zero / zero))\nenum Wrap {{\n    Some(Shape)\n    None\n}}\nprint(Wrap.Some(Shape.Circle(1.0)) == Wrap.Some(Shape.Circle(1.0)))\nprint(Wrap.Some(Shape.Circle(1.0)) == Wrap.None)\nprint(Wrap.Some(Shape.Label(\"x\")))\nstruct Page {{\n    shape: Shape\n}}\nlet a = Page {{ shape: Shape.Circle(2.0) }}\nlet b = Page {{ shape: Shape.Circle(2.0) }}\nlet c = Page {{ shape: Shape.Circle(3.0) }}\nprint(a)\nprint(a == b)\nprint(a == c)\n",
+            SHAPE
+        ),
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "true\nfalse\nfalse\ntrue\ntrue\nfalse\ntrue\nfalse\nWrap.Some(Shape.Label(x))\nPage{shape: Shape.Circle(2.0)}\ntrue\nfalse\n"
+    );
+}
+
+#[test]
+fn match_bindings_heap_owned_target_and_return() {
+    // Heap payload binding from an owned target (action return): the
+    // binding retains the payload, the target is released, and a
+    // return from the arm releases the binding at function exit.
+    let out = run_native(
+        "payload_binding",
+        &format!(
+            "{}action make() {{\n    return Shape.Label(\"made\" + \"!\")\n}}\naction describe(shape) {{\n    match shape {{\n        Label(text) {{ return text }}\n        Circle(r) {{ return \"circle\" }}\n        _ {{ return \"other\" }}\n    }}\n}}\nprint(describe(make()))\nprint(describe(Shape.Circle(1.0)))\nmatch make() {{\n    Label(text) {{ print(text) }}\n    _ {{ print(\"other\") }}\n}}\nvar i = 0\nvar total = 0\nwhile i < 1000 {{\n    match Shape.Label(\"x\") {{\n        Label(text) {{ total = total + len(text) }}\n        _ {{ total = total + 100 }}\n    }}\n    i = i + 1\n}}\nprint(total)\n",
+            SHAPE
+        ),
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "made!\ncircle\nmade!\n1000\n");
+}
+
+#[test]
+fn match_binding_survives_target_reassign() {
+    // The binding is an owned slot: reassigning the target variable
+    // inside the arm must not dangle it.
+    let out = run_native(
+        "payload_binding_alias",
+        &format!(
+            "{}var shape = Shape.Label(\"keep\" + \"me\")\nmatch shape {{\n    Label(text) {{\n        shape = Shape.Point\n        print(text)\n    }}\n    _ {{ print(\"other\") }}\n}}\nprint(shape)\n",
+            SHAPE
+        ),
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "keepme\nShape.Point\n");
+}
+
+#[test]
+fn recursive_list_deep_release_and_equality() {
+    // A million-deep Cons chain: release tail-loops through the last
+    // heap payload, so dropping it does not overflow the stack.
+    // Equality tail-compares the same way.
+    let out = run_native(
+        "payload_list",
+        "enum List {\n    Cons(Int, List)\n    Nil\n}\naction build(n) {\n    var list = List.Nil\n    var i = 0\n    while i < n {\n        list = List.Cons(i, list)\n        i = i + 1\n    }\n    return list\n}\nvar deep = build(1000000)\nmatch deep {\n    Cons(head, _) { print(head) }\n    Nil { print(\"empty\") }\n}\ndeep = List.Nil\nprint(deep)\nlet a = build(100000)\nlet b = build(100000)\nprint(a == b)\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "999999\nList.Nil\ntrue\n");
+}
+
+#[test]
+fn payload_enum_in_array_and_action_overload() {
+    let out = run_native(
+        "payload_array",
+        &format!(
+            "{}var shapes = [Shape.Point, Shape.Circle(1.0)]\nappend(shapes, Shape.Label(\"end\"))\nprint(len(shapes))\nprint(shapes[1])\nprint(shapes[2])\nshapes[0] = Shape.Circle(9.0)\nprint(shapes[0])\nvar empty = []\nappend(empty, Shape.Circle(0.5))\nprint(empty[0])\naction show(shape) {{\n    print(\"shape\")\n}}\naction show(n) {{\n    print(n + 1)\n}}\nshow(Shape.Point)\nshow(41)\n",
+            SHAPE
+        ),
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "3\nShape.Circle(1.0)\nShape.Label(end)\nShape.Circle(9.0)\nShape.Circle(0.5)\nshape\n42\n"
+    );
+}
+
+#[test]
+fn array_payload_enum_match() {
+    // An enum may carry an array payload; it just cannot be printed
+    // or compared as a whole (see rejects_payload_shapes).
+    let out = run_native(
+        "payload_array_carrier",
+        "enum Bag {\n    Items([Int])\n    Empty\n}\nvar bag = Bag.Items([1, 2, 3])\nmatch bag {\n    Items(items) { print(len(items)) }\n    Empty { print(0) }\n}\nbag = Bag.Empty\nmatch bag {\n    Items(items) { print(len(items)) }\n    Empty { print(0) }\n}\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "3\n0\n");
+}
+
+#[test]
+fn ui_state_payload_enum() {
+    let out = run_headless(
+        "ui_payload",
+        &format!(
+            "{}app(\"Shapes\") {{\n    state shape = Shape.Point\n    Window {{\n        title(\"Shapes\")\n        size(400, 300)\n        Column {{\n            Button(\"Circle\") {{\n                on_click {{ shape = Shape.Circle(2.0) }}\n            }}\n            if shape == Shape.Point {{\n                Text(\"point\")\n            }} else {{\n                Text(\"not point\")\n            }}\n            Text(shape)\n        }}\n    }}\n}}\n",
+            SHAPE
+        ),
+        "click Circle\nquit\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains("Text point"), "initial:\n{}", text);
+    assert!(text.contains("Text Shape.Point"), "initial:\n{}", text);
+    assert!(text.contains("Text not point"), "after click:\n{}", text);
+    assert!(text.contains("Text Shape.Circle(2.0)"), "after click:\n{}", text);
+}
+
+#[test]
+fn import_payload_enum_from_another_file() {
+    let dir = PathBuf::from(format!(
+        "target/enum-tests/import-payload-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("shapes.nexa"),
+        "enum Shape {\n    Point\n    Circle(Float)\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.nexa"),
+        "import \"shapes.nexa\"\nvar shape = Shape.Circle(2.0)\nprint(shape)\nmatch shape {\n    Point { print(\"point\") }\n    Circle(r) { print(r) }\n}\n",
+    )
+    .unwrap();
+    let bin = dir.join("program");
+    compile_file_to_binary(
+        &dir.join("main.nexa"),
+        bin.to_str().unwrap(),
+        &ImportContext::empty(),
+    )
+    .unwrap_or_else(|e| panic!("compilation failed:\n{}", e));
+    let output = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("execute binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "Shape.Circle(2.0)\n2.0\n");
+}
+
+#[test]
+fn rc_cycle_leaks_but_does_not_crash() {
+    // Reference cycles are a documented leak-only limit: building
+    // one must not crash or double-free at exit.
+    let out = run_native(
+        "payload_cycle",
+        "enum Wrap {\n    Some(Node)\n    None\n}\nstruct Node {\n    next: Wrap\n}\nvar wrap = Wrap.None\nvar node = Node { next: wrap }\nwrap = Wrap.Some(node)\nnode.next = wrap\nprint(\"done\")\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "done\n");
+}
+
+#[test]
+fn rejects_payload_shapes() {
+    // Construction shape errors.
+    rejects(
+        &format!("{}print(Shape.Circle)\n", SHAPE),
+        "carries a payload; give it 1 argument(s)",
+    );
+    rejects(
+        &format!("{}print(Shape.Circle(1.0, 2.0))\n", SHAPE),
+        "expects 1 argument(s), but received 2",
+    );
+    rejects(
+        &format!("{}print(Shape.Point(1))\n", SHAPE),
+        "carries no payload, but 1 argument(s) were given",
+    );
+    rejects(
+        &format!("{}print(Shape.Circle(\"big\"))\n", SHAPE),
+        "Type mismatch",
+    );
+    // Pattern shape errors.
+    rejects(
+        &format!(
+            "{}var shape = Shape.Point\nmatch shape {{\n    Circle {{ print(1) }}\n    _ {{ print(2) }}\n}}\n",
+            SHAPE
+        ),
+        "carries a payload; bind it in the pattern",
+    );
+    rejects(
+        &format!(
+            "{}var shape = Shape.Point\nmatch shape {{\n    Rect(w) {{ print(w) }}\n    _ {{ print(2) }}\n}}\n",
+            SHAPE
+        ),
+        "carries 2 payload value(s), but the pattern binds 1",
+    );
+    rejects(
+        &format!(
+            "{}var shape = Shape.Point\nmatch shape {{\n    Rect(w, w) {{ print(w) }}\n    _ {{ print(2) }}\n}}\n",
+            SHAPE
+        ),
+        "Duplicate binding 'w'",
+    );
+    rejects(
+        &format!(
+            "{}var shape = Shape.Point\nmatch shape {{\n    Point {{ print(1) }}\n    Circle(r) {{ print(r) }}\n}}\n",
+            SHAPE
+        ),
+        "not exhaustive",
+    );
+    // Array-carrying enums cannot be printed or compared; the error
+    // names the offending variant.
+    rejects(
+        "enum Bag {\n    Items([Int])\n    Empty\n}\nprint(Bag.Empty)\n",
+        "variant 'Items' of enum 'Bag' carries an array",
+    );
+    rejects(
+        "enum Bag {\n    Items([Int])\n    Empty\n}\nprint(Bag.Empty == Bag.Empty)\n",
+        "variant 'Items' of enum 'Bag' carries an array",
+    );
+    // Struct array fields stay rejected (separate decision).
+    rejects(
+        "struct Bag {\n    items: [Int]\n}\nprint(1)\n",
+        "Array field types are not supported yet",
+    );
 }

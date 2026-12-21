@@ -1,4 +1,4 @@
-use crate::semantics::{AnalyzedProgram, SemanticAnalyzer};
+use crate::semantics::{reachable_types, AnalyzedProgram, SemanticAnalyzer};
 use crate::syntax::ast::*;
 use crate::types::Type;
 use std::collections::{HashMap, HashSet};
@@ -1388,23 +1388,23 @@ impl<'a> GenCtx<'a> {
                         self.gen_expr(value, 0, out);
                         out.push_str("    mov rcx, rax\n    call nexa_ui_text_bool\n");
                     }
-                    Type::Enum(ref name, _) => {
-                        // Render `Screen.List` as text, branching on
-                        // the tag (same as print_expr_value); the
-                        // default arm would print the pointer as int.
+                    Type::Enum(_, _) => {
+                        // Render `Shape.Circle(2.0)` as text through
+                        // the piecewise buffer (the default arm would
+                        // print the pointer as int). An owned
+                        // temporary is released after rendering.
+                        let enum_ty = self.expr_type(value);
                         self.gen_expr(value, 0, out);
-                        let def = self.analyzed.enums[name].clone();
-                        let done = self.label("ui_text_enum_done");
-                        for (tag, variant) in def.variants.iter().enumerate() {
-                            let next = self.label("ui_text_enum_next");
-                            let text =
-                                self.intern_string(&format!("{}.{}", name, variant));
-                            out.push_str(&format!(
-                                "    cmp qword ptr [rax], {}\n    jne {}\n    lea rcx, [rip + {}]\n    call nexa_ui_text_str\n    jmp {}\n{}:\n",
-                                tag, next, text, done, next
-                            ));
+                        out.push_str("    push rax\n    push rax\n");
+                        out.push_str("    call nexa_ui_text_begin\n");
+                        out.push_str("    mov rax, [rsp]\n");
+                        self.text_ui_enum_value(&enum_ty, out);
+                        out.push_str("    call nexa_ui_text_end\n");
+                        out.push_str("    pop rax\n    pop rax\n");
+                        if self.owned_heap_type(value).is_some() {
+                            out.push_str("    mov rcx, rax\n");
+                            self.emit_release_rcx(&enum_ty, out);
                         }
-                        out.push_str(&format!("{}:\n", done));
                     }
                     _ => {
                         self.gen_expr(value, 0, out);
@@ -1756,41 +1756,64 @@ impl<'a> GenCtx<'a> {
     /// needs the `Array(Int)` helpers), sorted by mangled name. Shared
     /// by the per-element release and append helpers.
     fn collect_array_elem_types(&self) -> Vec<Type> {
-        let mut worklist: Vec<Type> = Vec::new();
-        for ty in self.analyzed.expr_types.values() {
-            if let Type::Array(elem) = ty {
-                worklist.push((**elem).clone());
-            }
-        }
-        for ty in &self.analyzed.slot_types {
-            if let Type::Array(elem) = ty {
-                worklist.push((**elem).clone());
-            }
-        }
-        for sigs in self.analyzed.actions.values() {
-            for sig in sigs {
-                for ty in sig.params.iter().chain(std::iter::once(&sig.ret)) {
-                    if let Type::Array(elem) = ty {
-                        worklist.push((**elem).clone());
-                    }
-                }
-            }
-        }
-        let mut elems: Vec<Type> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        while let Some(ty) = worklist.pop() {
-            let key = Self::type_mangle(&ty);
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            if let Type::Array(inner) = &ty {
-                worklist.push((**inner).clone());
-            }
-            elems.push(ty);
-        }
+        let mut elems: Vec<Type> = reachable_types(self.analyzed)
+            .into_iter()
+            .filter_map(|ty| match ty {
+                Type::Array(elem) => Some(*elem),
+                _ => None,
+            })
+            .collect();
         elems.sort_by_key(|ty| Self::type_mangle(ty));
+        elems.dedup();
         elems
+    }
+
+    /// The enum types used anywhere in the program (the reachable
+    /// closure, so payload-nested enums are included), sorted by
+    /// mangled name. One release/print/equality helper set and one
+    /// singleton per payload-less variant is emitted per type.
+    fn enum_instantiations(&self) -> Vec<Type> {
+        let mut types: Vec<Type> = reachable_types(self.analyzed)
+            .into_iter()
+            .filter(|ty| matches!(ty, Type::Enum(_, _)))
+            .collect();
+        types.sort_by_key(|ty| Self::type_mangle(ty));
+        types.dedup();
+        types
+    }
+
+    /// The print helper label for an enum type. A non-generic enum
+    /// keeps the slice-1 label (`__nexa_print_enum_Screen`).
+    fn enum_print_label(ty: &Type) -> String {
+        match ty {
+            Type::Enum(name, args) if args.is_empty() => {
+                format!("__nexa_print_enum_{}", name)
+            }
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_print_enum_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label
+            }
+            _ => unreachable!("enum print label for a non-enum type"),
+        }
+    }
+
+    /// The equality helper label for an enum type.
+    fn enum_eq_label(ty: &Type) -> String {
+        match ty {
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_enum_eq_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label
+            }
+            _ => unreachable!("enum equality label for a non-enum type"),
+        }
     }
 
     /// Emit one element-aware release helper per array element type used
@@ -1823,6 +1846,21 @@ impl<'a> GenCtx<'a> {
                 // Heap elements: release each one, then free the block.
                 // rbx = data pointer, r12 = length, r13 = index; the
                 // element release preserves the callee-saved registers.
+                // A one-element array is a chain link (an enum payload
+                // holding `[List]`, say): free the block and tail-jump
+                // to the element's release, so a deep chain releases
+                // in constant stack instead of recursing per link. The
+                // element pointer waits above the shadow space.
+                out.push_str(&format!(
+                    "    cmp qword ptr [rcx - 24], 1\n    jne .Lrelarr_{}_many\n",
+                    name
+                ));
+                out.push_str("    mov rax, [rcx]\n");
+                out.push_str("    sub rsp, 40\n    mov [rsp + 32], rax\n");
+                out.push_str("    lea rcx, [rcx - 24]\n    call free\n");
+                out.push_str("    mov rcx, [rsp + 32]\n    add rsp, 40\n");
+                out.push_str(&format!("    jmp {}\n", label));
+                out.push_str(&format!(".Lrelarr_{}_many:\n", name));
                 out.push_str("    push rbx\n    push r12\n    push r13\n");
                 out.push_str("    mov rbx, rcx\n    sub rsp, 32\n");
                 out.push_str("    mov r12, [rbx - 24]\n");
@@ -2009,11 +2047,11 @@ impl<'a> GenCtx<'a> {
         self.store_slot(out, ty, slot);
     }
 
-    /// Store a borrowed heap value (an array element loaded by a
-    /// `for` loop) into a slot: retain the incoming value, release
-    /// the slot's previous value, then store. A plain
-    /// `store_replacing` without a source expression to inspect.
-    fn store_replacing_borrowed(&self, ty: &Type, slot: usize, out: &mut String) {
+    /// Store the value in `rax`/`xmm0` into a slot, always retaining
+    /// a heap value first and releasing the slot's old heap value.
+    /// Used for match payload bindings, whose value is borrowed from
+    /// the target block.
+    fn store_replacing_raw(&self, ty: &Type, slot: usize, out: &mut String) {
         if !ty.is_heap() {
             self.store_slot(out, ty, slot);
             return;
@@ -2055,6 +2093,21 @@ impl<'a> GenCtx<'a> {
             Some(Type::String)
         } else if let Expr::StructLit { name, .. } = expr {
             Some(Type::Struct(name.name.clone()))
+        } else if let Some((enum_name, variant)) = self.enum_value_of(expr) {
+            // A payload-carrying variant allocates a fresh block the
+            // caller owns; a payload-less variant is its immortal
+            // singleton, borrowed like a string literal.
+            let carries_payload = self
+                .analyzed
+                .enums
+                .get(&enum_name)
+                .and_then(|def| def.payload_of(&variant))
+                .is_some_and(|payload| !payload.is_empty());
+            if carries_payload {
+                Some(self.expr_type(expr))
+            } else {
+                None
+            }
         } else if matches!(expr, Expr::Array { .. })
             || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
             || matches!(expr, Expr::Call { callee, .. }
@@ -2147,6 +2200,24 @@ impl<'a> GenCtx<'a> {
                 }
                 Stmt::Match { arms, .. } => {
                     for arm in arms {
+                        // Payload bindings are owned slots: the arm
+                        // releases them at its end, and the function
+                        // exit releases them on a `return` path.
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for binding in bindings {
+                                if binding.name != "_" {
+                                    let slot = self.binding(binding.span);
+                                    if self
+                                        .analyzed
+                                        .slot_types
+                                        .get(slot)
+                                        .is_some_and(|ty| ty.is_heap())
+                                    {
+                                        slots.push(slot);
+                                    }
+                                }
+                            }
+                        }
                         slots.extend(self.owned_slots_in_stmts(&arm.body.statements));
                     }
                 }
@@ -2190,20 +2261,33 @@ impl<'a> GenCtx<'a> {
             out.push_str(&format!("    je .Lrel_{}_done\n", name));
             out.push_str("    dec qword ptr [rcx - 8]\n");
             out.push_str(&format!("    jnz .Lrel_{}_done\n", name));
-            // Save the struct pointer, then reserve the 32-byte shadow
-            // space the field-release and free calls need (the push
-            // leaves rsp aligned, and 32 is a multiple of 16).
-            out.push_str("    push rbx\n    mov rbx, rcx\n    sub rsp, 32\n");
-            for (i, (_, field_ty)) in def.fields.iter().enumerate() {
-                if let Some(label) = Self::release_label(field_ty) {
+            let heap_fields: Vec<(usize, String)> = def
+                .fields
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, field_ty))| {
+                    Self::release_label(field_ty).map(|label| (i, label))
+                })
+                .collect();
+            if heap_fields.is_empty() {
+                out.push_str("    sub rsp, 40\n    lea rcx, [rcx - 8]\n    call free\n    add rsp, 40\n");
+            } else {
+                out.push_str("    push rbx\n    push r12\n    mov rbx, rcx\n    sub rsp, 40\n");
+                let (last, rest) = heap_fields.split_last().unwrap();
+                for (i, label) in rest {
                     out.push_str(&format!(
                         "    mov rcx, [rbx + {}]\n    call {}\n",
                         8 * i,
                         label
                     ));
                 }
+                // Save the last heap field, free the block, then
+                // tail-jump to its release.
+                out.push_str(&format!("    mov r12, [rbx + {}]\n", 8 * last.0));
+                out.push_str("    lea rcx, [rbx - 8]\n    call free\n");
+                out.push_str("    mov rcx, r12\n    add rsp, 40\n    pop r12\n    pop rbx\n");
+                out.push_str(&format!("    jmp {}\n", last.1));
             }
-            out.push_str("    lea rcx, [rbx - 8]\n    call free\n    add rsp, 32\n    pop rbx\n");
             out.push_str(&format!(".Lrel_{}_done:\n    ret\n", name));
         }
     }
@@ -2281,10 +2365,11 @@ impl<'a> GenCtx<'a> {
                             8 * i, nested
                         ));
                     }
-                    Type::Enum(enum_name, _) => {
+                    Type::Enum(_, _) => {
                         out.push_str(&format!(
-                            "    mov rcx, [rbx + {}]\n    call __nexa_print_enum_{}\n",
-                            8 * i, enum_name
+                            "    mov rcx, [rbx + {}]\n    call {}\n",
+                            8 * i,
+                            Self::enum_print_label(field_ty)
                         ));
                     }
                     _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
@@ -2369,11 +2454,14 @@ impl<'a> GenCtx<'a> {
                         ));
                     }
                     Type::Enum(_, _) => {
-                        // Enum equality is by tag (payload comparison
-                        // joins in slice 2), never by pointer.
+                        // Enum equality is tag + payload, via the
+                        // enum's equality helper.
                         out.push_str(&format!(
-                            "    mov rax, [rbx + {}]\n    mov rax, [rax]\n    mov rcx, [r12 + {}]\n    cmp rax, [rcx]\n    jne .Leq_{}_false\n",
-                            8 * i, 8 * i, name
+                            "    mov rcx, [rbx + {}]\n    mov rdx, [r12 + {}]\n    call {}\n    test eax, eax\n    jz .Leq_{}_false\n",
+                            8 * i,
+                            8 * i,
+                            Self::enum_eq_label(field_ty),
+                            name
                         ));
                     }
                     _ => unreachable!("struct fields are Int/Float/String/Bool/struct/enum"),
@@ -2386,27 +2474,56 @@ impl<'a> GenCtx<'a> {
         }
     }
 
-    /// The singleton label for one payload-less variant. The block is
-    /// `[refcount = 0][tag]` in `.data`; the value points at the tag
-    /// (label + 8), so the refcount sits at [ptr - 8] like every other
-    /// heap value, and 0 makes it immortal.
-    fn enum_singleton_label(enum_name: &str, variant: &str) -> String {
-        format!("__nexa_enum_{}_{}", enum_name, variant)
+    /// The singleton label for one payload-less variant of an enum
+    /// type. The block is `[refcount = 0][tag][0...]` in `.data`
+    /// (sized like every value of the type); the value points at the
+    /// tag (label + 8), so the refcount sits at [ptr - 8] like every
+    /// other heap value, and 0 makes it immortal. A non-generic enum
+    /// keeps the slice-1 label (`__nexa_enum_Screen_List`).
+    fn enum_singleton_label(ty: &Type, variant: &str) -> String {
+        match ty {
+            Type::Enum(name, args) if args.is_empty() => {
+                format!("__nexa_enum_{}_{}", name, variant)
+            }
+            Type::Enum(name, args) => {
+                let mut label = format!("__nexa_enum_{}_{}", name, args.len());
+                for arg in args {
+                    label.push('_');
+                    label.push_str(&Self::type_mangle(arg));
+                }
+                label.push('_');
+                label.push_str(variant);
+                label
+            }
+            _ => unreachable!("enum singleton label for a non-enum type"),
+        }
     }
 
-    /// Emit the `.data` singletons for every payload-less variant.
+    /// Emit the `.data` singletons for every payload-less variant of
+    /// every enum type used in the program.
     fn emit_enum_data(analyzed: &AnalyzedProgram, data: &mut String) {
-        let mut names: Vec<&String> = analyzed.enums.keys().collect();
-        names.sort();
-        for name in names {
+        let mut types: Vec<Type> = reachable_types(analyzed)
+            .into_iter()
+            .filter(|ty| matches!(ty, Type::Enum(_, _)))
+            .collect();
+        types.sort_by_key(|ty| Self::type_mangle(ty));
+        types.dedup();
+        for ty in &types {
+            let Type::Enum(name, _) = ty else { unreachable!() };
             let def = &analyzed.enums[name];
             for (tag, variant) in def.variants.iter().enumerate() {
+                if !variant.payload.is_empty() {
+                    continue;
+                }
                 data.push_str("    .balign 8\n");
                 data.push_str(&format!(
                     "{}:\n    .quad 0\n    .quad {}\n",
-                    Self::enum_singleton_label(name, variant),
+                    Self::enum_singleton_label(ty, &variant.name),
                     tag
                 ));
+                for _ in 0..def.max_payload() {
+                    data.push_str("    .quad 0\n");
+                }
             }
         }
     }
@@ -2430,64 +2547,313 @@ impl<'a> GenCtx<'a> {
         }
     }
 
-    /// Emit one release helper and one print helper per enum type.
-    /// `__nexa_release_enum_<Name>_0` follows the struct shape: null
-    /// and immortal (refcount 0, the singletons) are no-ops, the count
-    /// decrements, and the block frees at 0. (Payload release joins
-    /// in slice 2.) `__nexa_print_enum_<Name>` prints `Screen.List`
-    /// with no trailing newline; a null pointer prints `null`.
-    ///
-    /// Windows calling convention: the pointer arrives in rcx, and
-    /// every call needs the 32-byte shadow space plus a 16-byte
-    /// aligned stack. The release helper reserves 40 bytes around
-    /// `free` (shadow space + alignment, like the struct print null
-    /// path). The print helper pushes rbx (leaving rsp aligned) and
-    /// reserves the 32-byte shadow space below it; its null path
-    /// reserves 40 bytes like the struct print null path.
-    fn emit_enum_helpers(&mut self, out: &mut String) {
-        let mut names: Vec<&String> = self.analyzed.enums.keys().collect();
-        names.sort();
-        for name in names {
-            let def = self.analyzed.enums[name].clone();
-            out.push_str(&format!(
-                ".globl __nexa_release_enum_{0}_0\n__nexa_release_enum_{0}_0:\n",
-                name
-            ));
-            out.push_str("    test rcx, rcx\n");
-            out.push_str(&format!("    jz .Lrelenum_{}_done\n", name));
-            out.push_str("    cmp qword ptr [rcx - 8], 0\n");
-            out.push_str(&format!("    je .Lrelenum_{}_done\n", name));
-            out.push_str("    dec qword ptr [rcx - 8]\n");
-            out.push_str(&format!("    jnz .Lrelenum_{}_done\n", name));
-            out.push_str("    sub rsp, 40\n    lea rcx, [rcx - 8]\n    call free\n    add rsp, 40\n");
-            out.push_str(&format!(".Lrelenum_{}_done:\n    ret\n", name));
+    /// A stack-overflow guard for the recursive enum helpers: a
+    /// skewed (branching) value recurses per level in print/== and
+    /// in the non-tail payload releases, so check the recorded stack
+    /// limit and trap cleanly instead of segfaulting. A straight
+    /// chain never recurses (tail jumps), so it never trips this.
+    /// Clobbers rax only; the argument registers survive.
+    fn emit_helper_stack_check(&mut self, out: &mut String) {
+        let ok = self.label("helper_stack_ok");
+        out.push_str("    lea rax, [rsp - 256]\n");
+        out.push_str("    cmp rax, [rip + __nexa_stack_limit]\n");
+        out.push_str(&format!("    jae {}\n", ok));
+        out.push_str("    sub rsp, 40\n");
+        out.push_str("    lea rcx, [rip + .Lerr_stack_overflow]\n");
+        out.push_str("    mov rdx, 36\n");
+        out.push_str("    call __nexa_runtime_error\n");
+        out.push_str(&format!("{}:\n", ok));
+    }
 
-            out.push_str(&format!(
-                ".globl __nexa_print_enum_{0}\n__nexa_print_enum_{0}:\n",
-                name
-            ));
+    /// Emit one release, print and equality helper per enum type
+    /// used in the program.
+    ///
+    /// Release (`__nexa_release_enum_<Name>_<argc>...`) follows the
+    /// struct shape — null and immortal (refcount 0, the singletons)
+    /// are no-ops, the count decrements, and at 0 the taken
+    /// variant's heap payloads are released and the block freed. The
+    /// last heap payload is released by a tail jump after the block
+    /// is freed, so releasing a deep `List` chain runs in constant
+    /// stack. Print (`__nexa_print_enum_<Name>...`) prints
+    /// `Shape.Circle(2.0)` / `Screen.List` with no trailing newline;
+    /// a null pointer prints `null`. Equality
+    /// (`__nexa_enum_eq_<Name>_<argc>...`) is tag + payload,
+    /// recursing into struct/enum/string payloads, with the last
+    /// recursive payload compared by a tail jump for the same
+    /// constant-stack reason.
+    fn emit_enum_helpers(&mut self, out: &mut String) {
+        for ty in self.enum_instantiations() {
+            let Type::Enum(name, _) = &ty else { unreachable!() };
+            let name = name.clone();
+            let def = self.analyzed.enums[&name].clone();
+            let release_label = Self::release_label(&ty).unwrap();
+            let print_label = Self::enum_print_label(&ty);
+            let eq_label = Self::enum_eq_label(&ty);
+            let suffix = Self::type_mangle(&ty);
+
+            // ---- release ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", release_label));
             out.push_str("    test rcx, rcx\n");
-            out.push_str(&format!("    jz .Lprintenum_{}_null\n", name));
-            out.push_str("    push rbx\n    mov rbx, rcx\n    sub rsp, 32\n");
+            out.push_str(&format!("    jz .Lrelenum_{}_done\n", suffix));
+            out.push_str("    cmp qword ptr [rcx - 8], 0\n");
+            out.push_str(&format!("    je .Lrelenum_{}_done\n", suffix));
+            out.push_str("    dec qword ptr [rcx - 8]\n");
+            out.push_str(&format!("    jnz .Lrelenum_{}_done\n", suffix));
+            let any_heap = def
+                .variants
+                .iter()
+                .any(|v| v.payload.iter().any(|t| t.is_heap()));
+            if !any_heap {
+                out.push_str("    sub rsp, 40\n    lea rcx, [rcx - 8]\n    call free\n    add rsp, 40\n");
+            } else {
+                self.emit_helper_stack_check(out);
+                out.push_str("    push rbx\n    push r12\n    mov rbx, rcx\n    sub rsp, 40\n");
+                for (tag, variant) in def.variants.iter().enumerate() {
+                    let heap_payloads: Vec<(usize, String)> = variant
+                        .payload
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, t)| {
+                            Self::release_label(t).map(|label| (i, label))
+                        })
+                        .collect();
+                    if heap_payloads.is_empty() {
+                        continue;
+                    }
+                    let next = format!(".Lrelenum_{}_v{}", suffix, tag);
+                    out.push_str(&format!(
+                        "    cmp qword ptr [rbx], {}\n    jne {}\n",
+                        tag, next
+                    ));
+                    let (last, rest) = heap_payloads.split_last().unwrap();
+                    for (i, label) in rest {
+                        out.push_str(&format!(
+                            "    mov rcx, [rbx + {}]\n    call {}\n",
+                            8 + 8 * i,
+                            label
+                        ));
+                    }
+                    out.push_str(&format!("    mov r12, [rbx + {}]\n", 8 + 8 * last.0));
+                    out.push_str("    lea rcx, [rbx - 8]\n    call free\n");
+                    out.push_str("    mov rcx, r12\n    add rsp, 40\n    pop r12\n    pop rbx\n");
+                    out.push_str(&format!("    jmp {}\n", last.1));
+                    out.push_str(&format!("{}:\n", next));
+                }
+                out.push_str("    lea rcx, [rbx - 8]\n    call free\n    add rsp, 40\n    pop r12\n    pop rbx\n");
+            }
+            out.push_str(&format!(".Lrelenum_{}_done:\n    ret\n", suffix));
+
+            // ---- print ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", print_label));
+            out.push_str("    test rcx, rcx\n");
+            out.push_str(&format!("    jz .Lprintenum_{}_null\n", suffix));
+            self.emit_helper_stack_check(out);
+            out.push_str("    push rbx\n    mov rbx, rcx\n    sub rsp, 80\n");
             for (tag, variant) in def.variants.iter().enumerate() {
-                let text = self.intern_string(&format!("{}.{}", name, variant));
                 out.push_str(&format!(
                     "    cmp qword ptr [rbx], {}\n    jne .Lprintenum_{}_v{}\n",
-                    tag, name, tag
+                    tag, suffix, tag
                 ));
+                let head = if variant.payload.is_empty() {
+                    format!("{}.{}", name, variant.name)
+                } else {
+                    format!("{}.{}(", name, variant.name)
+                };
+                let head_label = self.intern_string(&head);
                 out.push_str(&format!(
-                    "    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + {}]\n    call printf\n    jmp .Lprintenum_{}_done\n",
-                    text, name
+                    "    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                    head_label
                 ));
-                out.push_str(&format!(".Lprintenum_{}_v{}:\n", name, tag));
+                for (i, payload_ty) in variant.payload.iter().enumerate() {
+                    if i > 0 {
+                        let sep = self.intern_string(", ");
+                        out.push_str(&format!(
+                            "    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                            sep
+                        ));
+                    }
+                    let off = 8 + 8 * i;
+                    match payload_ty {
+                        Type::Int => {
+                            out.push_str(&format!(
+                                "    lea rcx, [rip + .LC_fmt_int_plain]\n    mov rdx, [rbx + {}]\n    xor eax, eax\n    call printf\n",
+                                off
+                            ));
+                        }
+                        Type::Bool => {
+                            out.push_str(&format!(
+                                "    mov rax, [rbx + {}]\n    test rax, rax\n    jz .Lprintenum_{}_v{}_p{}_false\n    lea rdx, [rip + .LC_bool_true]\n    jmp .Lprintenum_{}_v{}_p{}_done\n.Lprintenum_{}_v{}_p{}_false:\n    lea rdx, [rip + .LC_bool_false]\n.Lprintenum_{}_v{}_p{}_done:\n    lea rcx, [rip + .LC_fmt_str]\n    xor eax, eax\n    call printf\n",
+                                off, suffix, tag, i, suffix, tag, i, suffix, tag, i, suffix, tag, i
+                            ));
+                        }
+                        Type::Float => {
+                            out.push_str(&format!(
+                                "    movsd xmm0, [rbx + {}]\n    lea rcx, [rsp + 32]\n    call __nexa_format_float\n    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rsp + 32]\n    call printf\n",
+                                off
+                            ));
+                        }
+                        Type::String => {
+                            out.push_str(&format!(
+                                "    lea rcx, [rip + .LC_fmt_str]\n    mov rdx, [rbx + {}]\n    xor eax, eax\n    call printf\n",
+                                off
+                            ));
+                        }
+                        Type::Struct(nested) => {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbx + {}]\n    call __nexa_print_{}\n",
+                                off, nested
+                            ));
+                        }
+                        Type::Enum(_, _) => {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbx + {}]\n    call {}\n",
+                                off,
+                                Self::enum_print_label(payload_ty)
+                            ));
+                        }
+                        // An array payload cannot be printed (the
+                        // analyzer rejects printing such an enum), so
+                        // this arm is unreachable; it only keeps the
+                        // helper assemblable.
+                        _ => {
+                            let dots = self.intern_string("[...]");
+                            out.push_str(&format!(
+                                "    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                                dots
+                            ));
+                        }
+                    }
+                }
+                if !variant.payload.is_empty() {
+                    let close = self.intern_string(")");
+                    out.push_str(&format!(
+                        "    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + {}]\n    xor eax, eax\n    call printf\n",
+                        close
+                    ));
+                }
+                out.push_str(&format!("    jmp .Lprintenum_{}_done\n", suffix));
+                out.push_str(&format!(".Lprintenum_{}_v{}:\n", suffix, tag));
             }
             out.push_str(&format!(
-                ".Lprintenum_{}_done:\n    add rsp, 32\n    pop rbx\n    ret\n",
-                name
+                ".Lprintenum_{}_done:\n    add rsp, 80\n    pop rbx\n    ret\n",
+                suffix
             ));
             out.push_str(&format!(
                 ".Lprintenum_{}_null:\n    sub rsp, 40\n    lea rcx, [rip + .LC_fmt_str]\n    lea rdx, [rip + .LC_struct_null]\n    call printf\n    add rsp, 40\n    ret\n",
-                name
+                suffix
+            ));
+
+            // ---- equality ----
+            out.push_str(&format!(".globl {0}\n{0}:\n", eq_label));
+            out.push_str("    test rcx, rcx\n");
+            out.push_str(&format!("    jnz .Leqenum_{}_both\n", suffix));
+            out.push_str("    test rdx, rdx\n");
+            out.push_str(&format!("    jz .Leqenum_{}_bothnull\n", suffix));
+            out.push_str("    xor eax, eax\n    ret\n");
+            out.push_str(&format!(
+                ".Leqenum_{}_bothnull:\n    mov eax, 1\n    ret\n",
+                suffix
+            ));
+            out.push_str(&format!(".Leqenum_{}_both:\n", suffix));
+            out.push_str("    test rdx, rdx\n");
+            out.push_str(&format!("    jnz .Leqenum_{}_compare\n", suffix));
+            out.push_str("    xor eax, eax\n    ret\n");
+            out.push_str(&format!(".Leqenum_{}_compare:\n", suffix));
+            self.emit_helper_stack_check(out);
+            out.push_str("    push rbx\n    push r12\n    sub rsp, 40\n");
+            out.push_str("    mov rbx, rcx\n    mov r12, rdx\n");
+            out.push_str("    mov rax, [rbx]\n    cmp rax, [r12]\n");
+            out.push_str(&format!("    jne .Leqenum_{}_false\n", suffix));
+            for (tag, variant) in def.variants.iter().enumerate() {
+                if variant.payload.is_empty() {
+                    continue;
+                }
+                let next = format!(".Leqenum_{}_v{}", suffix, tag);
+                out.push_str(&format!(
+                    "    cmp qword ptr [rbx], {}\n    jne {}\n",
+                    tag, next
+                ));
+                // The last recursive payload (string/struct/enum) is
+                // compared by a tail jump once everything else is
+                // known equal, so a deep chain compares in constant
+                // stack. Payload comparisons are pure, so checking
+                // the later scalar payloads first is unobservable.
+                let tail_index = variant.payload.iter().rposition(|t| {
+                    matches!(t, Type::String | Type::Struct(_) | Type::Enum(_, _))
+                });
+                for (i, payload_ty) in variant.payload.iter().enumerate() {
+                    if Some(i) == tail_index {
+                        continue;
+                    }
+                    let off = 8 + 8 * i;
+                    match payload_ty {
+                        Type::Int | Type::Bool => {
+                            out.push_str(&format!(
+                                "    mov rax, [rbx + {}]\n    cmp rax, [r12 + {}]\n    jne .Leqenum_{}_false\n",
+                                off, off, suffix
+                            ));
+                        }
+                        Type::Float => {
+                            out.push_str(&format!(
+                                "    movsd xmm0, [rbx + {}]\n    ucomisd xmm0, [r12 + {}]\n    jp .Leqenum_{}_false\n    jne .Leqenum_{}_false\n",
+                                off, off, suffix, suffix
+                            ));
+                        }
+                        Type::String => {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbx + {}]\n    mov rdx, [r12 + {}]\n    call __nexa_str_eq\n    test eax, eax\n    jz .Leqenum_{}_false\n",
+                                off, off, suffix
+                            ));
+                        }
+                        Type::Struct(nested) => {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbx + {}]\n    mov rdx, [r12 + {}]\n    call __nexa_struct_eq_{}\n    test eax, eax\n    jz .Leqenum_{}_false\n",
+                                off, off, nested, suffix
+                            ));
+                        }
+                        Type::Enum(_, _) => {
+                            out.push_str(&format!(
+                                "    mov rcx, [rbx + {}]\n    mov rdx, [r12 + {}]\n    call {}\n    test eax, eax\n    jz .Leqenum_{}_false\n",
+                                off,
+                                off,
+                                Self::enum_eq_label(payload_ty),
+                                suffix
+                            ));
+                        }
+                        // Array payloads cannot be compared (the
+                        // analyzer rejects == on such an enum);
+                        // unreachable, kept assemblable.
+                        _ => {
+                            out.push_str(&format!("    jmp .Leqenum_{}_false\n", suffix));
+                        }
+                    }
+                }
+                if let Some(i) = tail_index {
+                    let off = 8 + 8 * i;
+                    let label = match &variant.payload[i] {
+                        Type::String => "__nexa_str_eq".to_string(),
+                        Type::Struct(nested) => format!("__nexa_struct_eq_{}", nested),
+                        Type::Enum(_, _) => Self::enum_eq_label(&variant.payload[i]),
+                        _ => unreachable!(),
+                    };
+                    out.push_str(&format!(
+                        "    mov rcx, [rbx + {}]\n    mov rdx, [r12 + {}]\n",
+                        off, off
+                    ));
+                    out.push_str("    add rsp, 40\n    pop r12\n    pop rbx\n");
+                    out.push_str(&format!("    jmp {}\n", label));
+                } else {
+                    out.push_str(&format!("    jmp .Leqenum_{}_true\n", suffix));
+                }
+                out.push_str(&format!("{}:\n", next));
+            }
+            out.push_str(&format!(
+                ".Leqenum_{}_true:\n    mov eax, 1\n    add rsp, 40\n    pop r12\n    pop rbx\n    ret\n",
+                suffix
+            ));
+            out.push_str(&format!(
+                ".Leqenum_{}_false:\n    xor eax, eax\n    add rsp, 40\n    pop r12\n    pop rbx\n    ret\n",
+                suffix
             ));
         }
     }
@@ -2618,6 +2984,13 @@ impl<'a> GenCtx<'a> {
                 Stmt::Match { target, arms, .. } => {
                     self.slots_in_expr(target, &mut slots);
                     for arm in arms {
+                        if let Pattern::Variant { bindings, .. } = &arm.pattern {
+                            for binding in bindings {
+                                if binding.name != "_" {
+                                    slots.insert(self.binding(binding.span));
+                                }
+                            }
+                        }
                         slots.extend(self.slots_in_stmts(&arm.body.statements));
                     }
                 }
@@ -3351,9 +3724,209 @@ impl<'a> GenCtx<'a> {
     /// matching its type (a no-op in the windowed backend, which prints
     /// nothing to stdout). A float result is already in xmm0, the first
     /// float argument register; other values move to rcx.
+    /// Print an enum value through the UI snapshot helpers
+    /// (`Shape.Circle(2.0)`, `Screen.List`), branching on the tag.
+    /// The value pointer is in `rax` on entry and restored on exit
+    /// (pushed twice, so rsp stays 16-byte aligned for the calls);
+    /// payloads print recursively (nested enums and structs too).
+    /// An array payload cannot reach here (the analyzer rejects
+    /// Text() of an array-carrying enum).
+    fn print_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
+        let Type::Enum(name, _) = ty else {
+            unreachable!("UI enum print of a non-enum type")
+        };
+        let name = name.clone();
+        let def = self.analyzed.enums[&name].clone();
+        out.push_str("    push rax\n    push rax\n");
+        let done = self.label("ui_enum_done");
+        for (tag, variant) in def.variants.iter().enumerate() {
+            let next = self.label("ui_enum_next");
+            out.push_str(&format!(
+                "    mov rax, [rsp]\n    cmp qword ptr [rax], {}\n    jne {}\n",
+                tag, next
+            ));
+            let head = if variant.payload.is_empty() {
+                format!("{}.{}", name, variant.name)
+            } else {
+                format!("{}.{}(", name, variant.name)
+            };
+            let head_label = self.intern_string(&head);
+            out.push_str(&format!(
+                "    lea rax, [rip + {}]\n    mov rcx, rax\n    call nexa_ui_print_str\n",
+                head_label
+            ));
+            for (i, payload_ty) in variant.payload.iter().enumerate() {
+                if i > 0 {
+                    self.print_static(", ", out);
+                }
+                out.push_str("    mov rax, [rsp]\n");
+                if *payload_ty == Type::Float {
+                    out.push_str(&format!("    movsd xmm0, [rax + {}]\n", 8 + 8 * i));
+                    out.push_str("    call nexa_ui_print_float\n");
+                } else {
+                    out.push_str(&format!("    mov rax, [rax + {}]\n", 8 + 8 * i));
+                    self.print_ui_payload_value(payload_ty, out);
+                }
+            }
+            if !variant.payload.is_empty() {
+                self.print_static(")", out);
+            }
+            out.push_str(&format!("    jmp {}\n{}:\n", done, next));
+        }
+        out.push_str(&format!("{}:\n    pop rax\n    pop rax\n", done));
+    }
+
+    /// Print one payload/field word (in `rax`, Float handled by the
+    /// caller) through the UI snapshot helpers.
+    fn print_ui_payload_value(&mut self, ty: &Type, out: &mut String) {
+        match ty {
+            Type::String => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_print_str\n")
+            }
+            Type::Bool => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_print_bool\n")
+            }
+            Type::Enum(_, _) => self.print_ui_enum_value(ty, out),
+            Type::Struct(name) => {
+                let def = self.analyzed.structs[name].clone();
+                out.push_str("    push rax\n    push rax\n");
+                self.print_static(&format!("{}{{", name), out);
+                for (i, (field, field_ty)) in def.fields.iter().enumerate() {
+                    if i > 0 {
+                        self.print_static(", ", out);
+                    }
+                    self.print_static(&format!("{}: ", field), out);
+                    out.push_str("    mov rax, [rsp]\n");
+                    if *field_ty == Type::Float {
+                        out.push_str(&format!("    movsd xmm0, [rax + {}]\n", 8 * i));
+                        out.push_str("    call nexa_ui_print_float\n");
+                    } else {
+                        out.push_str(&format!("    mov rax, [rax + {}]\n", 8 * i));
+                        self.print_ui_payload_value(field_ty, out);
+                    }
+                }
+                self.print_static("}", out);
+                out.push_str("    pop rax\n    pop rax\n");
+            }
+            _ => out.push_str("    mov rcx, rax\n    call nexa_ui_print_int\n"),
+        }
+    }
+
+    /// Evaluate an expression and print its value with the runtime helper
+    /// matching its type (a no-op in the windowed backend, which prints
+    /// nothing to stdout).
+    /// Append one enum value (pointer in `rax`, restored on exit) to
+    /// the piecewise Text buffer: `Shape.Circle(2.0)`, recursively
+    /// for nested enum/struct payloads. The pointer is pushed twice
+    /// so rsp stays 16-byte aligned for the calls.
+    fn text_ui_enum_value(&mut self, ty: &Type, out: &mut String) {
+        let Type::Enum(name, _) = ty else {
+            unreachable!("UI enum text of a non-enum type")
+        };
+        let name = name.clone();
+        let def = self.analyzed.enums[&name].clone();
+        out.push_str("    push rax\n    push rax\n");
+        let done = self.label("ui_text_enum_done");
+        for (tag, variant) in def.variants.iter().enumerate() {
+            let next = self.label("ui_text_enum_next");
+            out.push_str(&format!(
+                "    mov rax, [rsp]\n    cmp qword ptr [rax], {}\n    jne {}\n",
+                tag, next
+            ));
+            let head = if variant.payload.is_empty() {
+                format!("{}.{}", name, variant.name)
+            } else {
+                format!("{}.{}(", name, variant.name)
+            };
+            let head_label = self.intern_string(&head);
+            out.push_str(&format!(
+                "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                head_label
+            ));
+            for (i, payload_ty) in variant.payload.iter().enumerate() {
+                if i > 0 {
+                    let sep = self.intern_string(", ");
+                    out.push_str(&format!(
+                        "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                        sep
+                    ));
+                }
+                out.push_str("    mov rax, [rsp]\n");
+                if *payload_ty == Type::Float {
+                    out.push_str(&format!("    movsd xmm0, [rax + {}]\n", 8 + 8 * i));
+                    out.push_str("    call nexa_ui_text_append_float\n");
+                } else {
+                    out.push_str(&format!("    mov rax, [rax + {}]\n", 8 + 8 * i));
+                    self.text_ui_payload_value(payload_ty, out);
+                }
+            }
+            if !variant.payload.is_empty() {
+                let close = self.intern_string(")");
+                out.push_str(&format!(
+                    "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                    close
+                ));
+            }
+            out.push_str(&format!("    jmp {}\n{}:\n", done, next));
+        }
+        out.push_str(&format!("{}:\n    pop rax\n    pop rax\n", done));
+    }
+
+    /// Append one payload/field word (in `rax`, Float handled by the
+    /// caller) to the piecewise Text buffer.
+    fn text_ui_payload_value(&mut self, ty: &Type, out: &mut String) {
+        match ty {
+            Type::String => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_text_append_str\n")
+            }
+            Type::Bool => {
+                out.push_str("    mov rcx, rax\n    call nexa_ui_text_append_bool\n")
+            }
+            Type::Enum(_, _) => self.text_ui_enum_value(ty, out),
+            Type::Struct(name) => {
+                let def = self.analyzed.structs[name].clone();
+                out.push_str("    push rax\n    push rax\n");
+                let open = self.intern_string(&format!("{}{{", name));
+                out.push_str(&format!(
+                    "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                    open
+                ));
+                for (i, (field, field_ty)) in def.fields.iter().enumerate() {
+                    if i > 0 {
+                        let sep = self.intern_string(", ");
+                        out.push_str(&format!(
+                            "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                            sep
+                        ));
+                    }
+                    let field_label = self.intern_string(&format!("{}: ", field));
+                    out.push_str(&format!(
+                        "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                        field_label
+                    ));
+                    out.push_str("    mov rax, [rsp]\n");
+                    if *field_ty == Type::Float {
+                        out.push_str(&format!("    movsd xmm0, [rax + {}]\n", 8 * i));
+                        out.push_str("    call nexa_ui_text_append_float\n");
+                    } else {
+                        out.push_str(&format!("    mov rax, [rax + {}]\n", 8 * i));
+                        self.text_ui_payload_value(field_ty, out);
+                    }
+                }
+                let close = self.intern_string("}");
+                out.push_str(&format!(
+                    "    lea rcx, [rip + {}]\n    call nexa_ui_text_append_str\n",
+                    close
+                ));
+                out.push_str("    pop rax\n    pop rax\n");
+            }
+            _ => out.push_str("    mov rcx, rax\n    call nexa_ui_text_append_int\n"),
+        }
+    }
+
     fn print_expr_value(&mut self, expr: &Expr, out: &mut String) {
         let ty = self.gen_expr(expr, 0, out);
-        match ty {
+        match &ty {
             Type::Float => out.push_str("    call nexa_ui_print_float\n"),
             Type::String => {
                 out.push_str("    mov rcx, rax\n    call nexa_ui_print_str\n")
@@ -3361,20 +3934,17 @@ impl<'a> GenCtx<'a> {
             Type::Bool => {
                 out.push_str("    mov rcx, rax\n    call nexa_ui_print_bool\n")
             }
-            Type::Enum(ref name, _) => {
-                // Print `Screen.List` through the UI string helper,
-                // branching on the tag.
-                let def = self.analyzed.enums[name].clone();
-                let done = self.label("ui_enum_done");
-                for (tag, variant) in def.variants.iter().enumerate() {
-                    let next = self.label("ui_enum_next");
-                    let text = self.intern_string(&format!("{}.{}", name, variant));
-                    out.push_str(&format!(
-                        "    cmp qword ptr [rax], {}\n    jne {}\n    lea rcx, [rip + {}]\n    call nexa_ui_print_str\n    jmp {}\n{}:\n",
-                        tag, next, text, done, next
-                    ));
+            Type::Enum(_, _) => {
+                let enum_ty = ty.clone();
+                self.print_ui_enum_value(&enum_ty, out);
+                if self.owned_heap_type(expr).is_some() {
+                    // A fresh construction (or an action's return
+                    // value) rendered directly is a temporary:
+                    // release it after printing, or every render
+                    // leaks one block.
+                    out.push_str("    mov rcx, rax\n");
+                    self.emit_release_rcx(&enum_ty, out);
                 }
-                out.push_str(&format!("{}:\n", done));
             }
             _ => out.push_str("    mov rcx, rax\n    call nexa_ui_print_int\n"),
         }
@@ -3421,40 +3991,41 @@ impl<'a> GenCtx<'a> {
                 // variant singletons are emitted once per program).
             }
             Stmt::Match { target, arms, .. } => {
-                // Evaluate the target once, extract its tag, and
-                // branch to the matching arm. An owned target (an
-                // action's return value) is released once the tag is
-                // read, before any arm runs. The analyzer proved the
-                // arms exhaustive, so falling through the chain can
-                // only reach the wildcard arm (or nothing).
+                // Evaluate the target once and keep its pointer in a
+                // temp: the taken arm loads its payload bindings out
+                // of it. Bindings are retained into their own slots
+                // (store_replacing_raw), so the arm body may reassign
+                // the matched variable or mutate the container the
+                // target came from without dangling. An owned target
+                // (a fresh construction, an action's return value) is
+                // released in the taken arm, after the bindings are
+                // retained and before the body runs — so a `return`
+                // in the body cannot skip it, and the bindings'
+                // references keep the payloads alive. At the arm's
+                // end the bindings are released and zeroed; the
+                // function exit releases them again (a no-op after
+                // zeroing) on a `return` path. The analyzer proved
+                // the arms exhaustive, so falling through the tag
+                // chain can only reach the wildcard arm (or nothing).
                 let target_ty = self.gen_expr(target, depth, out);
-                if let Some(owned_ty) = self.owned_heap_type(target) {
-                    debug_assert_eq!(target_ty, owned_ty);
-                    // Stash the pointer and its tag above the 32-byte
-                    // shadow space (48 bytes keeps the stack aligned
-                    // for the release call), like the struct-equality
-                    // result stash.
-                    out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
-                    out.push_str("    mov rax, [rax]\n    mov [rsp + 40], rax\n");
-                    out.push_str("    mov rcx, [rsp + 32]\n");
-                    self.emit_release_rcx(&owned_ty, out);
-                    out.push_str("    mov rax, [rsp + 40]\n    add rsp, 48\n");
-                } else {
-                    out.push_str("    mov rax, [rax]\n");
-                }
+                let target_temp = self.temp_offset(depth);
+                out.push_str(&format!("    mov [rbp - {}], rax\n", target_temp));
+                out.push_str("    mov rax, [rax]\n");
+                let owned_ty = self.owned_heap_type(target);
                 let enum_name = match &target_ty {
                     Type::Enum(name, _) => name.clone(),
                     _ => unreachable!("match target is an enum (semantics)"),
                 };
+                let def = self.analyzed.enums[&enum_name].clone();
                 let end = self.label("match_end");
                 let mut arm_labels: Vec<Option<String>> = Vec::new();
                 for arm in arms {
                     match &arm.pattern {
                         Pattern::Variant { name: variant, .. } => {
-                            let tag = self.analyzed.enums[&enum_name]
+                            let tag = def
                                 .variants
                                 .iter()
-                                .position(|v| v == &variant.name)
+                                .position(|v| v.name == variant.name)
                                 .expect("the analyzer checked the variant exists");
                             let lbl = self.label("match_arm");
                             out.push_str(&format!(
@@ -3482,8 +4053,70 @@ impl<'a> GenCtx<'a> {
                     if let Some(lbl) = lbl {
                         out.push_str(&format!("{}:\n", lbl));
                     }
-                    for s in &arm.body.statements {
-                        self.gen_stmt(s, depth, out);
+                    let mut binding_slots: Vec<(usize, Type)> = Vec::new();
+                    if let Pattern::Variant { name, bindings, .. } = &arm.pattern {
+                        let payload = def
+                            .payload_of(&name.name)
+                            .expect("the analyzer checked the variant exists")
+                            .to_vec();
+                        for (i, (binding, payload_ty)) in
+                            bindings.iter().zip(payload.iter()).enumerate()
+                        {
+                            if binding.name == "_" {
+                                continue;
+                            }
+                            let slot = self.binding(binding.span);
+                            out.push_str(&format!(
+                                "    mov rax, [rbp - {}]\n",
+                                target_temp
+                            ));
+                            if *payload_ty == Type::Float {
+                                out.push_str(&format!(
+                                    "    movsd xmm0, [rax + {}]\n",
+                                    8 + 8 * i
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "    mov rax, [rax + {}]\n",
+                                    8 + 8 * i
+                                ));
+                            }
+                            self.store_replacing_raw(payload_ty, slot, out);
+                            binding_slots.push((slot, payload_ty.clone()));
+                        }
+                    }
+                    if let Some(owned_ty) = &owned_ty {
+                        out.push_str(&format!(
+                            "    mov rcx, [rbp - {}]\n",
+                            target_temp
+                        ));
+                        self.emit_release_rcx(owned_ty, out);
+                    }
+                    for stmt in &arm.body.statements {
+                        self.gen_stmt(stmt, depth, out);
+                    }
+                    for (slot, payload_ty) in &binding_slots {
+                        if payload_ty.is_heap() {
+                            let loc = self.slot_location(*slot);
+                            out.push_str(&format!("    mov rcx, {}\n", loc));
+                            self.emit_release_rcx(payload_ty, out);
+                            // Zero the slot so the function-exit
+                            // release is a null no-op (and a loop's
+                            // next match rebinds from null).
+                            if let Some(reg) = self.slot_reg(*slot) {
+                                out.push_str(&format!("    xor {}, {}\n", reg, reg));
+                            } else if self.is_state_slot(*slot) {
+                                out.push_str(&format!(
+                                    "    mov qword ptr [rip + __nexa_ui_state + {}], 0\n",
+                                    slot * 8
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "    mov qword ptr [rbp - {}], 0\n",
+                                    self.offset(*slot)
+                                ));
+                            }
+                        }
                     }
                     out.push_str(&format!("    jmp {}\n", end));
                 }
@@ -3645,7 +4278,7 @@ impl<'a> GenCtx<'a> {
                 // The element is borrowed from the array: retain it
                 // into the item slot, releasing the previous
                 // iteration's element.
-                self.store_replacing_borrowed(&elem_ty, item_slot, out);
+                self.store_replacing_raw(&elem_ty, item_slot, out);
                 if let Some(index) = index {
                     out.push_str(&format!(
                         "    mov rax, {}\n",
@@ -3956,21 +4589,22 @@ impl<'a> GenCtx<'a> {
                 }
 
                 if matches!(left_ty, Type::Enum(_, _)) {
-                    // Enum equality is by tag (payload comparison
-                    // joins in slice 2), never by pointer: two values
-                    // of the same variant compare equal however they
-                    // were produced. Left is in rax (its temp slot),
-                    // right in rbx; owned operands are released after.
+                    // Enum equality is tag + payload (see
+                    // __nexa_enum_eq_<Name>_<argc>), never by pointer:
+                    // two values of the same variant with equal
+                    // payloads compare equal however they were
+                    // produced. Left is in rax (its temp slot), right
+                    // in rbx; owned operands are released after.
                     let left_owns = self.owned_heap_type(left).is_some();
                     let right_owns = self.owned_heap_type(right).is_some();
-                    out.push_str(
-                        "    mov rax, [rax]\n    cmp rax, [rbx]\n    sete al\n    movzx rax, al\n",
-                    );
+                    self.spill_float_regs(out);
+                    out.push_str(&format!(
+                        "    mov rcx, rax\n    mov rdx, rbx\n    call {}\n",
+                        Self::enum_eq_label(&left_ty)
+                    ));
+                    self.reload_float_regs(out);
                     if left_owns || right_owns {
-                        // Stash the result above the 32-byte shadow
-                        // space (48 bytes keeps the stack aligned for
-                        // the release calls), like struct equality.
-                        out.push_str("    sub rsp, 48\n    mov [rsp + 32], rax\n");
+                        out.push_str("    sub rsp, 16\n    mov [rsp], rax\n");
                         if left_owns {
                             out.push_str(&format!("    mov rcx, [rbp - {}]\n", temp));
                             self.emit_release_rcx(&left_ty, out);
@@ -3979,7 +4613,7 @@ impl<'a> GenCtx<'a> {
                             out.push_str("    mov rcx, rbx\n");
                             self.emit_release_rcx(&left_ty, out);
                         }
-                        out.push_str("    mov rax, [rsp + 32]\n    add rsp, 48\n");
+                        out.push_str("    mov rax, [rsp]\n    add rsp, 16\n");
                     }
                     if *op == BinaryOp::NotEqual {
                         out.push_str("    xor eax, 1\n");
@@ -4104,23 +4738,21 @@ impl<'a> GenCtx<'a> {
                                 ));
                             }
                         }
-                        Type::Enum(name, _) => {
+                        Type::Enum(_, _) => {
                             // Like a struct: the helper prints with no
                             // trailing newline and the call site adds
                             // it; an owned temporary is released after.
-                            // The pointer is stashed above the 32-byte
-                            // shadow space (48 bytes keeps the stack
-                            // aligned for the calls), like the struct
-                            // arm.
+                            let enum_ty = ty.clone();
                             if self.owned_heap_type(&args[0]).is_some() {
                                 out.push_str(&format!(
-                                    "    sub rsp, 48\n    mov [rsp + 32], rax\n    mov rcx, rax\n    call __nexa_print_enum_{}\n    mov ecx, 10\n    call putchar\n    mov rcx, [rsp + 32]\n    add rsp, 48\n    call __nexa_release_enum_{}_0\n",
-                                    name, name
+                                    "    sub rsp, 16\n    mov [rsp], rax\n    mov rcx, rax\n    call {}\n    mov ecx, 10\n    call putchar\n    mov rcx, [rsp]\n    add rsp, 16\n    call {}\n",
+                                    Self::enum_print_label(&enum_ty),
+                                    Self::release_label(&enum_ty).unwrap()
                                 ));
                             } else {
                                 out.push_str(&format!(
-                                    "    mov rcx, rax\n    call __nexa_print_enum_{}\n    mov ecx, 10\n    call putchar\n",
-                                    name
+                                    "    mov rcx, rax\n    call {}\n    mov ecx, 10\n    call putchar\n",
+                                    Self::enum_print_label(&enum_ty)
                                 ));
                             }
                         }
@@ -4486,22 +5118,72 @@ impl<'a> GenCtx<'a> {
                 }
                 out.push_str(&format!("    mov rax, [rbp - {}]\n    add rax, 8\n", temp));
             }
-            Expr::EnumLit { .. } => {
-                // A payload-less variant is its immortal singleton;
-                // the value points at the tag (label + 8).
+            Expr::EnumLit { args, .. } => {
+                // A payload-less variant is its immortal singleton
+                // (the value points at the tag, label + 8). A
+                // payload-carrying variant allocates a fixed-size
+                // block `[refcount][tag][payload...]` (sized by the
+                // widest variant), like a struct literal: the block
+                // pointer sits in a temp at depth while the payload
+                // values are evaluated at depth + 1, a borrowed heap
+                // payload is retained, and the value is block + 8
+                // (pointing at the tag).
                 let (enum_name, variant) = self
                     .enum_value_of(expr)
                     .expect("EnumLit is an enum value");
-                out.push_str(&format!(
-                    "    lea rax, [rip + {} + 8]\n",
-                    Self::enum_singleton_label(&enum_name, &variant)
-                ));
-            }
-            Expr::Field { base, field, .. } => {
-                if let Some((enum_name, variant)) = self.enum_value_of(expr) {
+                let def = self.analyzed.enums[&enum_name].clone();
+                let tag = def
+                    .variants
+                    .iter()
+                    .position(|v| v.name == variant)
+                    .expect("the analyzer checked the variant exists");
+                if def.variants[tag].payload.is_empty() {
                     out.push_str(&format!(
                         "    lea rax, [rip + {} + 8]\n",
-                        Self::enum_singleton_label(&enum_name, &variant)
+                        Self::enum_singleton_label(&result_ty, &variant)
+                    ));
+                } else {
+                    let size = 8 + 8 * (1 + def.max_payload());
+                    self.spill_float_regs(out);
+                    out.push_str(&format!(
+                        "    mov ecx, {}\n    call __nexa_alloc_struct\n",
+                        size
+                    ));
+                    self.reload_float_regs(out);
+                    let temp = self.temp_offset(depth);
+                    out.push_str(&format!("    mov [rbp - {}], rax\n", temp));
+                    out.push_str(&format!(
+                        "    mov qword ptr [rax + 8], {}\n",
+                        tag
+                    ));
+                    for (i, arg) in args.iter().enumerate() {
+                        let arg_ty = self.gen_expr(arg, depth + 1, out);
+                        if arg_ty.is_heap() && self.owned_heap_type(arg).is_none() {
+                            self.spill_float_regs(out);
+                            out.push_str(
+                                "    push rax\n    mov rcx, rax\n    call __nexa_retain\n    pop rax\n",
+                            );
+                            self.reload_float_regs(out);
+                        }
+                        out.push_str(&format!("    mov rbx, [rbp - {}]\n", temp));
+                        let off = 16 + 8 * i;
+                        if arg_ty == Type::Float {
+                            out.push_str(&format!("    movsd [rbx + {}], xmm0\n", off));
+                        } else {
+                            out.push_str(&format!("    mov [rbx + {}], rax\n", off));
+                        }
+                    }
+                    out.push_str(&format!(
+                        "    mov rax, [rbp - {}]\n    add rax, 8\n",
+                        temp
+                    ));
+                }
+            }
+            Expr::Field { base, field, .. } => {
+                if let Some((_, variant)) = self.enum_value_of(expr) {
+                    out.push_str(&format!(
+                        "    lea rax, [rip + {} + 8]\n",
+                        Self::enum_singleton_label(&result_ty, &variant)
                     ));
                     return result_ty;
                 }
@@ -4947,11 +5629,11 @@ fn max_expr_depth(expr: &Expr) -> usize {
             // field value across the base's release.
             1 + max_expr_depth(base)
         }
-        Expr::EnumLit { args, .. } => args
-            .iter()
-            .map(max_expr_depth)
-            .max()
-            .unwrap_or(0),
+        Expr::EnumLit { args, .. } => {
+            // The block pointer sits in a temp at depth while the
+            // payload arguments are evaluated at depth + 1.
+            1 + args.iter().map(max_expr_depth).max().unwrap_or(0)
+        }
     }
 }
 
@@ -5176,6 +5858,7 @@ fn max_call_expr(expr: &Expr) -> usize {
             .map(|(_, v)| max_call_expr(v))
             .max()
             .unwrap_or(0),
+        Expr::EnumLit { args, .. } => args.iter().map(max_call_expr).max().unwrap_or(0),
         Expr::Field { base, .. } => max_call_expr(base),
         Expr::Index { base, index, .. } => {
             max_call_expr(base).max(max_call_expr(index))

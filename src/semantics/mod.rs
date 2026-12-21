@@ -49,10 +49,11 @@ pub struct StructDef {
     pub span: Span,
 }
 
-/// An enum declaration's variants, in declaration order.
+/// An enum declaration's variants, in declaration order (the tag of a
+/// variant is its index).
 #[derive(Debug, Clone)]
 pub struct EnumDef {
-    pub variants: Vec<String>,
+    pub variants: Vec<EnumVariantDef>,
     pub span: Span,
 }
 
@@ -64,6 +65,98 @@ pub struct ForLoopSlots {
     pub array: usize,
     /// The index of the next element to bind.
     pub counter: usize,
+}
+
+/// One variant of an enum declaration: its name and the resolved
+/// payload types (`Circle(Float)` is `[Float]`, `Point` is `[]`).
+#[derive(Debug, Clone)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub payload: Vec<Type>,
+}
+
+impl EnumDef {
+    /// The variant names in declaration order, for diagnostics.
+    pub fn variant_names(&self) -> Vec<String> {
+        self.variants.iter().map(|v| v.name.clone()).collect()
+    }
+
+    /// The payload types of one variant, by name.
+    pub fn payload_of(&self, variant: &str) -> Option<&[Type]> {
+        self.variants
+            .iter()
+            .find(|v| v.name == variant)
+            .map(|v| v.payload.as_slice())
+    }
+
+    /// The first variant's name, for "write a variant, e.g. X.Y" hints.
+    pub fn first_variant_name(&self) -> String {
+        self.variants
+            .first()
+            .map(|v| v.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// How many payload words the heap block holds: the widest
+    /// variant's payload count. Every payload-carrying value of the
+    /// enum allocates the same fixed-size block
+    /// (`[refcount][tag][payload...]`), whatever variant it is.
+    pub fn max_payload(&self) -> usize {
+        self.variants.iter().map(|v| v.payload.len()).max().unwrap_or(0)
+    }
+}
+
+/// Every type reachable from the analyzed program: expression types,
+/// slot types, action signatures, struct fields and declared enums,
+/// closed under array elements, enum payloads and struct fields. The
+/// backends use this to emit exactly the release/print/equality
+/// helpers the program needs — including helpers only reachable
+/// through a payload (an enum carrying `[Int]` needs the `[Int]`
+/// array release helper even when no `[Int]` value is written).
+pub fn reachable_types(analyzed: &AnalyzedProgram) -> Vec<Type> {
+    let mut worklist: Vec<Type> = Vec::new();
+    worklist.extend(analyzed.expr_types.values().cloned());
+    worklist.extend(analyzed.slot_types.iter().cloned());
+    for sigs in analyzed.actions.values() {
+        for sig in sigs {
+            worklist.extend(sig.params.iter().cloned());
+            worklist.push(sig.ret.clone());
+        }
+    }
+    for def in analyzed.structs.values() {
+        worklist.extend(def.fields.iter().map(|(_, ty)| ty.clone()));
+    }
+    for name in analyzed.enums.keys() {
+        worklist.push(Type::Enum(name.clone(), Vec::new()));
+    }
+    let mut seen: Vec<Type> = Vec::new();
+    while let Some(ty) = worklist.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        match &ty {
+            Type::Array(elem) => worklist.push((**elem).clone()),
+            Type::Enum(name, _) => {
+                if let Some(def) = analyzed.enums.get(name) {
+                    for variant in &def.variants {
+                        worklist.extend(variant.payload.iter().cloned());
+                    }
+                }
+            }
+            Type::Struct(name) => {
+                if let Some(def) = analyzed.structs.get(name) {
+                    worklist.extend(def.fields.iter().map(|(_, t)| t.clone()));
+                }
+            }
+            Type::Function { params, ret } => {
+                worklist.extend(params.iter().cloned());
+                worklist.push((**ret).clone());
+            }
+            _ => {}
+        }
+        seen.push(ty);
+    }
+    seen
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +223,20 @@ enum DeferredCheck {
         result: Type,
         span: Span,
     },
+    /// The type must be printable / comparable once its inference
+    /// variables are bound: a value that (transitively) contains an
+    /// array cannot be printed or compared with `==`, because arrays
+    /// themselves cannot. `what` names the operation for the message
+    /// ("print" or "compare with ==").
+    NoArrayInside {
+        ty: Type,
+        span: Span,
+        what: &'static str,
+    },
+    /// A `Text(...)` value whose type was still unknown: it must end
+    /// up Int, Float, String, Bool or an enum without an array
+    /// inside.
+    TextValue { ty: Type, span: Span },
 }
 
 pub struct SemanticAnalyzer {
@@ -580,20 +687,7 @@ impl SemanticAnalyzer {
                                     )),
                                 ));
                             }
-                            Some(_) => {
-                                return Err(self.error(
-                                    variant.name.span,
-                                    format!(
-                                        "Variants with payloads are not supported yet ('{}.{}').",
-                                        name.name, variant.name.name
-                                    ),
-                                    Some(
-                                        "Declare payload-less variants for now; payloads arrive in a later slice."
-                                            .into(),
-                                    ),
-                                ));
-                            }
-                            None => {}
+                            Some(_) | None => {}
                         }
                     }
                     enum_decls.push((name, type_params.as_slice(), variants.as_slice(), *span));
@@ -615,38 +709,79 @@ impl SemanticAnalyzer {
             self.enums.insert(
                 name.name.clone(),
                 EnumDef {
-                    variants: variants.iter().map(|v| v.name.name.clone()).collect(),
+                    variants: variants
+                        .iter()
+                        .map(|v| EnumVariantDef {
+                            name: v.name.name.clone(),
+                            payload: Vec::new(),
+                        })
+                        .collect(),
                     span: *span,
                 },
             );
         }
+        // Resolve field and payload types with every name registered,
+        // so declarations may refer to types declared later — and an
+        // enum may carry itself (`enum List { Cons(Int, List), Nil }`).
         for (i, stmt) in program.statements.iter().enumerate() {
-            if let Stmt::StructDecl { name, fields, .. } = stmt {
-                self.set_source_file(program, i);
-                let mut resolved = Vec::new();
-                for field in fields.iter() {
-                    let ty = self.resolve_type_expr(&field.ty)?;
-                    resolved.push((field.name.name.clone(), ty));
+            match stmt {
+                Stmt::StructDecl { name, fields, .. } => {
+                    self.set_source_file(program, i);
+                    let mut resolved = Vec::new();
+                    for field in fields.iter() {
+                        let ty = self.resolve_type_expr(&field.ty, false)?;
+                        resolved.push((field.name.name.clone(), ty));
+                    }
+                    self.structs.get_mut(&name.name).unwrap().fields = resolved;
                 }
-                self.structs.get_mut(&name.name).unwrap().fields = resolved;
+                Stmt::EnumDecl { name, variants, .. } => {
+                    self.set_source_file(program, i);
+                    let mut resolved = Vec::new();
+                    for variant in variants.iter() {
+                        let mut payload = Vec::new();
+                        if let Some(types) = &variant.payload {
+                            for ty in types {
+                                payload.push(self.resolve_type_expr(ty, true)?);
+                            }
+                        }
+                        resolved.push(EnumVariantDef {
+                            name: variant.name.name.clone(),
+                            payload,
+                        });
+                    }
+                    self.enums.get_mut(&name.name).unwrap().variants = resolved;
+                }
+                _ => {}
             }
         }
         Ok(())
     }
 
     /// A type as written in a declaration: `Int`, `Float`, `String`,
-    /// `Bool`, or a struct/enum name declared in this program. Array
-    /// field types and type arguments are parsed but rejected for
-    /// now: whether a struct may hold an array (which would open
-    /// reference cycles) is a separate decision, and generic types
-    /// arrive with Option/Result.
-    fn resolve_type_expr(&self, ty: &TypeExpr) -> Result<Type, Diagnostic> {
+    /// `Bool`, a struct/enum name declared in this program, or — in an
+    /// enum payload, where `allow_array` holds — an array type
+    /// (`[Int]`). A struct field may not be an array: whether a struct
+    /// may hold one (which would open reference cycles through field
+    /// assignment) is a separate decision. Type arguments are parsed
+    /// but rejected for now; generic types arrive with Option/Result.
+    fn resolve_type_expr(&self, ty: &TypeExpr, allow_array: bool) -> Result<Type, Diagnostic> {
         match ty {
-            TypeExpr::Array { span, .. } => Err(self.error(
-                *span,
-                "Array field types are not supported yet.".to_string(),
-                Some("Use a named type, e.g. Int, String, or a declared struct or enum.".into()),
-            )),
+            TypeExpr::Array { elem, span } => {
+                if allow_array {
+                    Ok(Type::Array(Box::new(
+                        self.resolve_type_expr(elem, true)?,
+                    )))
+                } else {
+                    Err(self.error(
+                        *span,
+                        "Array field types are not supported yet.".to_string(),
+                        Some(
+                            "Use a named type, e.g. Int, String, or a declared struct or enum."
+                                .into(),
+                        ),
+                    ))
+                }
+            }
             TypeExpr::Named { name, args } => {
                 if !args.is_empty() {
                     return Err(self.error(
@@ -690,6 +825,125 @@ impl SemanticAnalyzer {
             Type::Struct(name) => self.structs.get(name).map(|d| &d.fields),
             _ => None,
         }
+    }
+
+    /// Why a value of this type cannot be printed or compared with
+    /// `==`, when the reason is an array inside it: arrays themselves
+    /// support neither, so neither does a struct or enum that
+    /// (transitively) carries one. Returns a phrase naming the
+    /// offending field/variant, or None when the type is clean.
+    /// Recursive types are visited once per name, so
+    /// `enum List { Cons(Int, List), Nil }` terminates.
+    fn array_inside(&self, ty: &Type) -> Option<String> {
+        fn go(
+            analyzer: &SemanticAnalyzer,
+            ty: &Type,
+            visited: &mut Vec<String>,
+        ) -> Option<String> {
+            match ty {
+                Type::Array(_) => Some("it is an array".to_string()),
+                Type::Enum(name, args) => {
+                    for arg in args {
+                        if let Some(why) = go(analyzer, arg, visited) {
+                            return Some(why);
+                        }
+                    }
+                    if visited.contains(name) {
+                        return None;
+                    }
+                    visited.push(name.clone());
+                    let def = analyzer.enums.get(name)?;
+                    for variant in &def.variants {
+                        for payload_ty in &variant.payload {
+                            if go(analyzer, payload_ty, visited).is_some() {
+                                return Some(format!(
+                                    "variant '{}' of enum '{}' carries an array",
+                                    variant.name, name
+                                ));
+                            }
+                        }
+                    }
+                    None
+                }
+                Type::Struct(name) => {
+                    if visited.contains(name) {
+                        return None;
+                    }
+                    visited.push(name.clone());
+                    let def = analyzer.structs.get(name)?;
+                    for (field, field_ty) in &def.fields {
+                        if go(analyzer, field_ty, visited).is_some() {
+                            return Some(format!(
+                                "field '{}' of struct '{}' carries an array",
+                                field, name
+                            ));
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        go(self, ty, &mut Vec::new())
+    }
+
+    /// The diagnostic for printing / comparing / showing a value
+    /// whose (fully resolved) type carries an array, if it does.
+    fn no_array_inside_error(
+        &self,
+        resolved: &Type,
+        span: Span,
+        what: &'static str,
+    ) -> Option<Diagnostic> {
+        if matches!(resolved, Type::Array(_)) {
+            // The bare-array messages at the call sites are more
+            // specific; this only adds the nested case.
+            return None;
+        }
+        let why = self.array_inside(resolved)?;
+        let message = match what {
+            "compare" => format!(
+                "Values of type {:?} cannot be compared with ==: {}.",
+                resolved, why
+            ),
+            "text" => format!(
+                "Text() cannot show a value of type {:?}: {}.",
+                resolved, why
+            ),
+            _ => format!("Cannot print a value of type {:?}: {}.", resolved, why),
+        };
+        Some(self.error(
+            span,
+            message,
+            Some(
+                "Arrays cannot be printed or compared yet; use match to take the value apart and handle the array itself."
+                    .into(),
+            ),
+        ))
+    }
+
+    /// Reject printing / comparing a value whose type carries an
+    /// array (see `array_inside`), deferring the check while the
+    /// type still has unbound inference variables.
+    fn check_no_array_inside(
+        &mut self,
+        ty: &Type,
+        span: Span,
+        what: &'static str,
+    ) -> Result<(), Diagnostic> {
+        let resolved = self.apply(ty);
+        if Self::contains_unknown(&resolved) {
+            self.deferred_checks.push(DeferredCheck::NoArrayInside {
+                ty: ty.clone(),
+                span,
+                what,
+            });
+            return Ok(());
+        }
+        if let Some(diag) = self.no_array_inside_error(&resolved, span, what) {
+            return Err(diag);
+        }
+        Ok(())
     }
 
     fn infer_actions(
@@ -819,7 +1073,7 @@ impl SemanticAnalyzer {
                         Some(format!(
                             "Write a variant, e.g. {}.{}.",
                             callee,
-                            def.variants.first().cloned().unwrap_or_default()
+                            def.first_variant_name()
                         )),
                     )
                 } else if self.structs.contains_key(callee) {
@@ -1467,10 +1721,13 @@ impl SemanticAnalyzer {
 
     /// `match target { Variant { ... } _ { ... } }`: the target must
     /// be an enum value, every pattern must name a variant of that
-    /// enum, no arm may be duplicated or unreachable, and the arms
-    /// must cover every variant (or end with `_`). Checks run in
-    /// that order, so a typo'd variant is reported before a missing
-    /// one. Arm bodies are analyzed last, in their own scopes.
+    /// enum with the right number of payload bindings, no arm may be
+    /// duplicated or unreachable, and the arms must cover every
+    /// variant (or end with `_`). Checks run in that order, so a
+    /// typo'd variant is reported before a missing one. Arm bodies
+    /// are analyzed last, in their own scopes, with the pattern
+    /// bindings declared as immutable variables of the payload types
+    /// (`_` binds nothing).
     fn analyze_match(
         &mut self,
         target: &Expr,
@@ -1479,14 +1736,13 @@ impl SemanticAnalyzer {
     ) -> Result<(), Diagnostic> {
         let target_type = self.analyze_expr(target)?;
         let resolved = self.apply(&target_type);
-        let (enum_name, variants) = match &resolved {
+        let (enum_name, def) = match &resolved {
             Type::Enum(name, _) => {
-                let variants = self
-                    .enums
-                    .get(name)
-                    .map(|d| d.variants.clone())
-                    .unwrap_or_default();
-                (name.clone(), variants)
+                let def = self.enums.get(name).cloned().unwrap_or(EnumDef {
+                    variants: Vec::new(),
+                    span: target.span(),
+                });
+                (name.clone(), def)
             }
             Type::Unknown(_) => {
                 return Err(self.error(
@@ -1506,9 +1762,10 @@ impl SemanticAnalyzer {
                 ));
             }
         };
+        let variant_names = def.variant_names();
 
         // Pattern validity: qualifier, variant existence, and the
-        // payload-less shape (no bindings, no empty parentheses).
+        // payload shape (binding count, parentheses).
         for arm in arms {
             if let Pattern::Variant {
                 qualifier,
@@ -1533,36 +1790,90 @@ impl SemanticAnalyzer {
                         ));
                     }
                 }
-                if !variants.contains(&name.name) {
+                let Some(payload) = def.payload_of(&name.name) else {
                     return Err(self.error(
                         name.span,
                         format!("Enum '{}' has no variant '{}'.", enum_name, name.name),
                         Some(format!(
                             "Variants of {} are: {}.",
                             enum_name,
-                            variants.join(", ")
+                            variant_names.join(", ")
                         )),
                     ));
-                }
-                if !bindings.is_empty() {
-                    return Err(self.error(
-                        bindings[0].span,
-                        format!(
-                            "Variant '{}.{}' carries no payload to bind.",
-                            enum_name, name.name
-                        ),
-                        Some(format!("Write the pattern as `{}`.", name.name)),
-                    ));
-                }
-                if *has_parens {
-                    return Err(self.error(
-                        name.span,
-                        format!(
-                            "Variant '{}.{}' carries no payload; write the pattern without parentheses.",
-                            enum_name, name.name
-                        ),
-                        Some(format!("Write `{}` instead of `{}()`.", name.name, name.name)),
-                    ));
+                };
+                if payload.is_empty() {
+                    if !bindings.is_empty() {
+                        return Err(self.error(
+                            bindings[0].span,
+                            format!(
+                                "Variant '{}.{}' carries no payload to bind.",
+                                enum_name, name.name
+                            ),
+                            Some(format!("Write the pattern as `{}`.", name.name)),
+                        ));
+                    }
+                    if *has_parens {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "Variant '{}.{}' carries no payload; write the pattern without parentheses.",
+                                enum_name, name.name
+                            ),
+                            Some(format!("Write `{}` instead of `{}()`.", name.name, name.name)),
+                        ));
+                    }
+                } else {
+                    if !has_parens {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "Variant '{}.{}' carries a payload; bind it in the pattern.",
+                                enum_name, name.name
+                            ),
+                            Some(format!(
+                                "Write `{}({})`, or `{}({})` to discard it.",
+                                name.name,
+                                (0..payload.len())
+                                    .map(|i| format!("value{}", i + 1))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                name.name,
+                                vec!["_"; payload.len()].join(", ")
+                            )),
+                        ));
+                    }
+                    if bindings.len() != payload.len() {
+                        return Err(self.error(
+                            name.span,
+                            format!(
+                                "Variant '{}.{}' carries {} payload value(s), but the pattern binds {}.",
+                                enum_name,
+                                name.name,
+                                payload.len(),
+                                bindings.len()
+                            ),
+                            Some(format!(
+                                "Bind {} name(s), using '_' for values you do not need.",
+                                payload.len()
+                            )),
+                        ));
+                    }
+                    let mut seen: Vec<&str> = Vec::new();
+                    for binding in bindings {
+                        if binding.name != "_" {
+                            if seen.contains(&binding.name.as_str()) {
+                                return Err(self.error(
+                                    binding.span,
+                                    format!(
+                                        "Duplicate binding '{}' in this match pattern.",
+                                        binding.name
+                                    ),
+                                    Some("Give each payload value its own name.".into()),
+                                ));
+                            }
+                            seen.push(&binding.name);
+                        }
+                    }
                 }
             }
         }
@@ -1582,7 +1893,7 @@ impl SemanticAnalyzer {
             }
             match &arm.pattern {
                 Pattern::Wildcard { span } => {
-                    if covered.len() == variants.len() {
+                    if covered.len() == variant_names.len() {
                         return Err(self.error(
                             *span,
                             "This '_' arm is unreachable: every variant is already covered."
@@ -1607,7 +1918,7 @@ impl SemanticAnalyzer {
 
         // Exhaustiveness.
         if !seen_wildcard {
-            let missing: Vec<&String> = variants
+            let missing: Vec<&String> = variant_names
                 .iter()
                 .filter(|v| !covered.contains(v))
                 .collect();
@@ -1630,15 +1941,41 @@ impl SemanticAnalyzer {
         }
 
         for arm in arms {
-            self.analyze_block(&arm.body)?;
+            self.push_scope();
+            if let Pattern::Variant { name, bindings, .. } = &arm.pattern {
+                let payload = def.payload_of(&name.name).unwrap_or(&[]).to_vec();
+                for (binding, ty) in bindings.iter().zip(payload.iter()) {
+                    if binding.name != "_" {
+                        // Immutable, like `let`: the payload is part of
+                        // the enum value, not a variable to reassign.
+                        // `declare` also rejects shadowing and enum
+                        // names, as everywhere else.
+                        if let Err(diag) = self.declare(binding, ty.clone(), false, binding.span)
+                        {
+                            self.pop_scope();
+                            return Err(diag);
+                        }
+                    }
+                }
+            }
+            let mut result = Ok(());
+            for stmt in &arm.body.statements {
+                if let Err(diag) = self.analyze_stmt(stmt) {
+                    result = Err(diag);
+                    break;
+                }
+            }
+            self.pop_scope();
+            result?;
         }
         Ok(())
     }
 
-    /// An enum value `Screen.List` (or the parenthesized form, which
-    /// the parser reads as EnumLit): the enum and variant must exist,
-    /// and a payload-less variant takes no arguments and no empty
-    /// parentheses. Returns the enum type.
+    /// An enum value `Screen.List` / `Shape.Circle(2.0)` (or the
+    /// parenthesized form, which the parser reads as EnumLit): the
+    /// enum and variant must exist, the argument count must match
+    /// the variant's payload, and each argument must have the
+    /// payload type. Returns the enum type.
     fn analyze_enum_value(
         &mut self,
         enum_name: &Ident,
@@ -1709,7 +2046,7 @@ impl SemanticAnalyzer {
                 )),
             ));
         }
-        if !def.variants.contains(&variant.name) {
+        let Some(payload) = def.payload_of(&variant.name).map(|p| p.to_vec()) else {
             return Err(self.error(
                 variant.span,
                 format!(
@@ -1719,42 +2056,80 @@ impl SemanticAnalyzer {
                 Some(format!(
                     "Variants of {} are: {}.",
                     enum_name.name,
-                    def.variants.join(", ")
+                    def.variant_names().join(", ")
                 )),
             ));
+        };
+        // Analyze the arguments first so errors inside them are not
+        // masked by a shape error.
+        let mut arg_types = Vec::new();
+        for arg in args {
+            arg_types.push(self.analyze_expr(arg)?);
         }
-        if !args.is_empty() {
-            // Still analyze the arguments so errors inside them are
-            // not masked, then reject the shape.
-            for arg in args {
-                self.analyze_expr(arg)?;
+        if payload.is_empty() {
+            if !args.is_empty() {
+                return Err(self.error(
+                    variant.span,
+                    format!(
+                        "Variant '{}.{}' carries no payload, but {} argument(s) were given.",
+                        enum_name.name,
+                        variant.name,
+                        args.len()
+                    ),
+                    Some(format!(
+                        "Write {}.{} without arguments.",
+                        enum_name.name, variant.name
+                    )),
+                ));
             }
-            return Err(self.error(
-                variant.span,
-                format!(
-                    "Variant '{}.{}' carries no payload, but {} argument(s) were given.",
-                    enum_name.name,
-                    variant.name,
-                    args.len()
-                ),
-                Some(format!(
-                    "Write {}.{} without arguments.",
-                    enum_name.name, variant.name
-                )),
-            ));
-        }
-        if has_parens {
-            return Err(self.error(
-                variant.span,
-                format!(
-                    "Variant '{}.{}' carries no payload; write it without parentheses.",
-                    enum_name.name, variant.name
-                ),
-                Some(format!(
-                    "Write {}.{} instead of {}.{}().",
-                    enum_name.name, variant.name, enum_name.name, variant.name
-                )),
-            ));
+            if has_parens {
+                return Err(self.error(
+                    variant.span,
+                    format!(
+                        "Variant '{}.{}' carries no payload; write it without parentheses.",
+                        enum_name.name, variant.name
+                    ),
+                    Some(format!(
+                        "Write {}.{} instead of {}.{}().",
+                        enum_name.name, variant.name, enum_name.name, variant.name
+                    )),
+                ));
+            }
+        } else {
+            if !has_parens {
+                return Err(self.error(
+                    variant.span,
+                    format!(
+                        "Variant '{}.{}' carries a payload; give it {} argument(s).",
+                        enum_name.name,
+                        variant.name,
+                        payload.len()
+                    ),
+                    Some(format!(
+                        "Write {}.{}(...) with the payload value(s).",
+                        enum_name.name, variant.name
+                    )),
+                ));
+            }
+            if args.len() != payload.len() {
+                return Err(self.error(
+                    variant.span,
+                    format!(
+                        "Variant '{}.{}' expects {} argument(s), but received {}.",
+                        enum_name.name,
+                        variant.name,
+                        payload.len(),
+                        args.len()
+                    ),
+                    None,
+                ));
+            }
+            for (arg, (actual, expected)) in args.iter().zip(arg_types.iter().zip(payload.iter()))
+            {
+                if !self.unify(actual, expected) {
+                    return Err(self.type_error(arg.span(), expected, actual));
+                }
+            }
         }
         Ok(Type::Enum(enum_name.name.clone(), Vec::new()))
     }
@@ -1972,13 +2347,14 @@ impl SemanticAnalyzer {
             UiComponent::Text { value, props, .. } => {
                 let ty = self.analyze_expr(value)?;
                 match self.apply(&ty) {
-                    Type::Int | Type::Float | Type::String | Type::Bool | Type::Enum(_, _) => {}
+                    Type::Int | Type::Float | Type::String | Type::Bool => {}
+                    Type::Enum(_, _) => {
+                        self.check_no_array_inside(&ty, value.span(), "text")?;
+                    }
                     Type::Unknown(_) => {
-                        self.deferred_checks.push(DeferredCheck::OneOf {
+                        self.deferred_checks.push(DeferredCheck::TextValue {
                             ty,
-                            allowed: vec![Type::Int, Type::Float, Type::String, Type::Bool],
                             span: value.span(),
-                            message: "Text() expects Int, Float, String, Bool or an enum.".into(),
                         });
                     }
                     _ => {
@@ -2387,11 +2763,7 @@ impl SemanticAnalyzer {
                         Some(format!(
                             "Write a variant, e.g. {}.{}.",
                             name.name,
-                            self.enums[&name.name]
-                                .variants
-                                .first()
-                                .cloned()
-                                .unwrap_or_default()
+                            self.enums[&name.name].first_variant_name()
                         )),
                     ));
                 }
@@ -2510,9 +2882,11 @@ impl SemanticAnalyzer {
                                 Some("Compare their elements instead, e.g. a[0] == b[0].".into()),
                             ));
                         }
-                        if lt == rt && lt != Type::Void {
-                            Type::Bool
-                        } else if matches!(lt, Type::Unknown(_)) && matches!(rt, Type::Unknown(_)) {
+                        let matched = if lt == rt && lt != Type::Void {
+                            true
+                        } else if matches!(lt, Type::Unknown(_))
+                            && matches!(rt, Type::Unknown(_))
+                        {
                             self.unify(&left_type, &right_type);
                             self.deferred_checks.push(DeferredCheck::NotArrayOrVoid {
                                 ty: left_type.clone(),
@@ -2522,18 +2896,26 @@ impl SemanticAnalyzer {
                                     "Equality comparison requires matching non-void types.".into(),
                                 ),
                             });
-                            Type::Bool
-                        } else if (matches!(lt, Type::Unknown(_)) || matches!(rt, Type::Unknown(_)))
+                            true
+                        } else if (Self::contains_unknown(&lt)
+                            || Self::contains_unknown(&rt))
                             && self.unify(&left_type, &right_type)
                         {
-                            Type::Bool
+                            true
                         } else {
+                            false
+                        };
+                        if !matched {
                             return Err(self.error(
                                 *span,
                                 "Equality comparison requires matching non-void types.",
                                 None,
                             ));
                         }
+                        // A struct/enum carrying an array cannot be
+                        // compared either (arrays have no ==).
+                        self.check_no_array_inside(&left_type, *span, "compare")?;
+                        Type::Bool
                     }
                     BinaryOp::Less | BinaryOp::LessEq | BinaryOp::Greater | BinaryOp::GreaterEq => {
                         if lt == rt && numeric(&lt) {
@@ -2607,6 +2989,8 @@ impl SemanticAnalyzer {
                             Some("Print its elements instead, e.g. print(a[0]).".into()),
                         ));
                     }
+                    // Nor a struct/enum carrying an array inside.
+                    self.check_no_array_inside(&argument_type, args[0].span(), "print")?;
                     Type::Void
                 } else if callee.name == "append" {
                     // `append` grows an array in place (copy-on-write when
@@ -2895,11 +3279,7 @@ impl SemanticAnalyzer {
                                 Some(format!(
                                     "Write a variant, e.g. {}.{}.",
                                     callee.name,
-                                    self.enums[&callee.name]
-                                        .variants
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_default()
+                                    self.enums[&callee.name].first_variant_name()
                                 )),
                             )
                         } else {
@@ -2964,11 +3344,7 @@ impl SemanticAnalyzer {
                         Some(format!(
                             "Write a variant, e.g. {}.{}.",
                             name.name,
-                            self.enums[&name.name]
-                                .variants
-                                .first()
-                                .cloned()
-                                .unwrap_or_default()
+                            self.enums[&name.name].first_variant_name()
                         )),
                     ));
                 }
@@ -3430,6 +3806,39 @@ impl SemanticAnalyzer {
                         }
                     }
                 }
+                DeferredCheck::NoArrayInside { ty, span, what } => {
+                    let resolved = self.apply(ty);
+                    if !Self::contains_unknown(&resolved) {
+                        if let Some(diag) = self.no_array_inside_error(&resolved, *span, what) {
+                            return Err(diag);
+                        }
+                    }
+                }
+                DeferredCheck::TextValue { ty, span } => {
+                    let resolved = self.apply(ty);
+                    if !Self::contains_unknown(&resolved) {
+                        match &resolved {
+                            Type::Int | Type::Float | Type::String | Type::Bool => {}
+                            Type::Enum(_, _) => {
+                                if let Some(diag) =
+                                    self.no_array_inside_error(&resolved, *span, "text")
+                                {
+                                    return Err(diag);
+                                }
+                            }
+                            other => {
+                                return Err(self.error(
+                                    *span,
+                                    format!(
+                                        "Text() expects Int, Float, String, Bool or an enum, found {:?}.",
+                                        other
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         // Field/index bindings above may have settled OneOf checks
@@ -3469,6 +3878,39 @@ impl SemanticAnalyzer {
                         format!("len() requires an array or a string, found {:?}.", resolved),
                         None,
                     ));
+                }
+            }
+            if let DeferredCheck::NoArrayInside { ty, span, what } = check {
+                let resolved = self.apply(ty);
+                if !Self::contains_unknown(&resolved) {
+                    if let Some(diag) = self.no_array_inside_error(&resolved, *span, what) {
+                        return Err(diag);
+                    }
+                }
+            }
+            if let DeferredCheck::TextValue { ty, span } = check {
+                let resolved = self.apply(ty);
+                if !Self::contains_unknown(&resolved) {
+                    match &resolved {
+                        Type::Int | Type::Float | Type::String | Type::Bool => {}
+                        Type::Enum(_, _) => {
+                            if let Some(diag) =
+                                self.no_array_inside_error(&resolved, *span, "text")
+                            {
+                                return Err(diag);
+                            }
+                        }
+                        other => {
+                            return Err(self.error(
+                                *span,
+                                format!(
+                                    "Text() expects Int, Float, String, Bool or an enum, found {:?}.",
+                                    other
+                                ),
+                                None,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -3829,7 +4271,7 @@ impl<'a> InferCtx<'a> {
                                 qualifier
                                     .as_ref()
                                     .map_or(true, |q| &q.name == name)
-                                    && def.variants.contains(&variant.name)
+                                    && def.payload_of(&variant.name).is_some()
                             }
                         });
                         if fits {
@@ -3841,9 +4283,58 @@ impl<'a> InferCtx<'a> {
                         self.solver.constrain(id, ty, target.span());
                     }
                 }
+                // Payload bindings are in scope in their arm, with
+                // the payload types, so a call passing a binding (or
+                // arithmetic on it) infers from the right type. The
+                // target's enum comes from its simple type, or from
+                // the single candidate the patterns pinned above.
+                let target_enum = match self.simple_type(target) {
+                    Some(Type::Enum(name, _)) => Some(name),
+                    _ => {
+                        if let Some(id) =
+                            variable_param(target).and_then(|n| self.param_id(n))
+                        {
+                            match self.solver.current_type(id) {
+                                Some(Type::Enum(name, _)) => Some(name),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
                 for arm in arms {
+                    let mut inserted: Vec<(String, Option<Type>)> = Vec::new();
+                    if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                        (&target_enum, &arm.pattern)
+                    {
+                        if let Some(payload) = self
+                            .enums
+                            .get(enum_name)
+                            .and_then(|def| def.payload_of(&name.name))
+                            .map(|p| p.to_vec())
+                        {
+                            for (binding, ty) in bindings.iter().zip(payload.iter()) {
+                                if binding.name != "_" {
+                                    let old =
+                                        self.scope.insert(binding.name.clone(), ty.clone());
+                                    inserted.push((binding.name.clone(), old));
+                                }
+                            }
+                        }
+                    }
                     for s in &arm.body.statements {
                         self.walk_stmt(s);
+                    }
+                    for (name, old) in inserted {
+                        match old {
+                            Some(ty) => {
+                                self.scope.insert(name, ty);
+                            }
+                            None => {
+                                self.scope.remove(&name);
+                            }
+                        }
                     }
                 }
             }
@@ -4828,9 +5319,41 @@ fn simple_action_returns(
                         }
                         scan(&body.statements, scope, structs, enums, found, ok);
                     }
-                    Stmt::Match { arms, .. } => {
+                    Stmt::Match { target, arms, .. } => {
+                        let target_enum = match simple_expr_type(target, scope, structs, enums) {
+                            Some(Type::Enum(name, _)) => Some(name),
+                            _ => None,
+                        };
                         for arm in arms {
+                            let mut inserted: Vec<(String, Option<Type>)> = Vec::new();
+                            if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                                (&target_enum, &arm.pattern)
+                            {
+                                if let Some(payload) = enums
+                                    .get(enum_name)
+                                    .and_then(|def| def.payload_of(&name.name))
+                                    .map(|p| p.to_vec())
+                                {
+                                    for (binding, ty) in bindings.iter().zip(payload.iter()) {
+                                        if binding.name != "_" {
+                                            let old = scope
+                                                .insert(binding.name.clone(), ty.clone());
+                                            inserted.push((binding.name.clone(), old));
+                                        }
+                                    }
+                                }
+                            }
                             scan(&arm.body.statements, scope, structs, enums, found, ok);
+                            for (name, old) in inserted {
+                                match old {
+                                    Some(ty) => {
+                                        scope.insert(name, ty);
+                                    }
+                                    None => {
+                                        scope.remove(&name);
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -5366,11 +5889,50 @@ impl<'a> RetInferCtx<'a> {
                 }
             }
             Stmt::Break { .. } | Stmt::Continue { .. } => {}
-            Stmt::Match { arms, .. } => {
+            Stmt::Match { target, arms, .. } => {
+                let target_enum = match self.expr_type(target) {
+                    Some(Type::Enum(name, _)) => Some(name),
+                    _ => None,
+                };
                 for arm in arms {
-                    for s in &arm.body.statements {
-                        self.walk_stmt(s)?;
+                    let mut inserted: Vec<(String, Option<Option<Type>>)> = Vec::new();
+                    if let (Some(enum_name), Pattern::Variant { name, bindings, .. }) =
+                        (&target_enum, &arm.pattern)
+                    {
+                        if let Some(payload) = self
+                            .enums
+                            .get(enum_name)
+                            .and_then(|def| def.payload_of(&name.name))
+                            .map(|p| p.to_vec())
+                        {
+                            for (binding, ty) in bindings.iter().zip(payload.iter()) {
+                                if binding.name != "_" {
+                                    let old = self
+                                        .scope
+                                        .insert(binding.name.clone(), Some(ty.clone()));
+                                    inserted.push((binding.name.clone(), old));
+                                }
+                            }
+                        }
                     }
+                    let mut result = Ok(());
+                    for s in &arm.body.statements {
+                        if let Err(diag) = self.walk_stmt(s) {
+                            result = Err(diag);
+                            break;
+                        }
+                    }
+                    for (name, old) in inserted {
+                        match old {
+                            Some(ty) => {
+                                self.scope.insert(name, ty);
+                            }
+                            None => {
+                                self.scope.remove(&name);
+                            }
+                        }
+                    }
+                    result?;
                 }
             }
             Stmt::Action { .. } => {}

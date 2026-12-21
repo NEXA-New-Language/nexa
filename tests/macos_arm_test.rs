@@ -1304,3 +1304,19 @@ fn enum_singletons_and_helpers_emitted() {
         assert!(out.contains(want), "expected {}, got:\n{}", want, out);
     }
 }
+
+#[test]
+fn enum_payload_helpers_emitted() {
+    // Assembly shape only: no macOS machine here to link or run it.
+    let out = asm("enum Shape {\n    Point\n    Circle(Float)\n    Label(String)\n}\nvar shape = Shape.Circle(2.0)\nprint(shape)\nprint(shape == Shape.Circle(2.0))\nmatch shape {\n    Point { print(\"point\") }\n    Circle(r) { print(r) }\n    Label(text) { print(text) }\n}\n");
+    for want in [
+        "___nexa_enum_Shape_Point:",
+        "___nexa_print_enum_Shape:",
+        "___nexa_release_enum_Shape_0:",
+        "___nexa_enum_eq_Shape_0:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    // Payload variants are heap blocks, not singletons.
+    assert!(!out.contains("___nexa_enum_Shape_Circle:"));
+}
