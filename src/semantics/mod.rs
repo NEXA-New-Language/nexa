@@ -3516,8 +3516,18 @@ impl<'a> InferCtx<'a> {
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
                 self.walk_expr(value);
-                if let Some(t) = self.simple_type(value) {
-                    self.scope.insert(name.name.clone(), t);
+                match self.simple_type(value) {
+                    Some(t) => {
+                        self.scope.insert(name.name.clone(), t);
+                    }
+                    None => {
+                        // The local's type is not simple-known, but it
+                        // still shadows a top-level variable of the
+                        // same name: without this, `var s = delta /
+                        // maxv` inside an action read the top-level
+                        // `s` ([Int]) and poisoned overload choice.
+                        self.scope.remove(&name.name);
+                    }
                 }
             }
             Stmt::Assign { target, value, .. } => {
@@ -4674,7 +4684,17 @@ fn infer_top_scope_for_returns(
             _ => continue,
         };
         if let Some(ty) = infer_expr_type(
-            value, "__top", 0, &[], solver, &scope, &scope, ret, resolved, structs, enums,
+            value,
+            "__top",
+            0,
+            &[],
+            solver,
+            &HashMap::new(),
+            &scope,
+            ret,
+            resolved,
+            structs,
+            enums,
         ) {
             scope.insert(name.name.clone(), ty);
         }
@@ -4693,7 +4713,9 @@ fn infer_expr_type(
     overload: usize,
     params: &[Ident],
     solver: &Inference,
-    scope: &HashMap<String, Type>,
+    // Local scope: a name maps to None when a local shadows a
+    // top-level variable but its type is not known yet.
+    scope: &HashMap<String, Option<Type>>,
     top_scope: &HashMap<String, Type>,
     ret: &HashMap<(String, usize), Option<Type>>,
     resolved: &HashMap<Span, usize>,
@@ -4711,10 +4733,10 @@ fn infer_expr_type(
             if let Some(index) = params.iter().position(|p| p.name == name.name) {
                 return Some(solver.param_type(action, overload, index));
             }
-            scope
-                .get(&name.name)
-                .or_else(|| top_scope.get(&name.name))
-                .cloned()
+            match scope.get(&name.name) {
+                Some(local) => local.clone(),
+                None => top_scope.get(&name.name).cloned(),
+            }
         }
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => Some(Type::Bool),
@@ -4855,7 +4877,7 @@ struct RetInferCtx<'a> {
     structs: &'a HashMap<String, StructDef>,
     enums: &'a HashMap<String, EnumDef>,
     top_scope: &'a HashMap<String, Type>,
-    scope: HashMap<String, Type>,
+    scope: HashMap<String, Option<Type>>,
     changed: bool,
 }
 
@@ -4865,9 +4887,11 @@ impl<'a> RetInferCtx<'a> {
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
-                if let Some(ty) = self.expr_type(value) {
-                    self.scope.insert(name.name.clone(), ty);
-                }
+                // Record the local even when its type is unknown
+                // (None): it shadows a top-level variable of the
+                // same name for return-type inference.
+                let ty = self.expr_type(value);
+                self.scope.insert(name.name.clone(), ty);
             }
             Stmt::Assign { .. } => {
                 // An assignment cannot change a variable's type (the

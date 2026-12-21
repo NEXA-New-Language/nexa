@@ -2804,6 +2804,24 @@ impl<'a> GenCtx<'a> {
                         self.gen_expr(value, 0, out);
                         out.push_str("    bl nexa_ui_text_bool\n");
                     }
+                    Type::Enum(name, _) => {
+                        // Render `Screen.List` as text, branching on
+                        // the tag (same as print_expr_value); the
+                        // default arm would print the pointer as int.
+                        self.gen_expr(value, 0, out);
+                        let def = self.analyzed.enums[&name].clone();
+                        let done = self.label("ui_text_enum_done");
+                        for (tag, variant) in def.variants.iter().enumerate() {
+                            let next = self.label("ui_text_enum_next");
+                            let text =
+                                self.intern_string(&format!("{}.{}", name, variant));
+                            out.push_str(&format!(
+                                "    ldr x9, [x0]\n    cmp x9, #{}\n    b.ne {}\n    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_str\n    b {}\n{}:\n",
+                                tag, next, text, text, done, next
+                            ));
+                        }
+                        out.push_str(&format!("{}:\n", done));
+                    }
                     _ => {
                         self.gen_expr(value, 0, out);
                         out.push_str("    bl nexa_ui_text_int\n");
