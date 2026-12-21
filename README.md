@@ -376,7 +376,7 @@ given exactly once in a literal.
 
 An array literal holds elements of one type, and elements are read and
 written by index. Indexing is bounds-checked: a negative or out-of-range
-index traps with "index out of bounds" and exits 1. `len()` returns the
+index traps with `file:line:col: index out of bounds` and exits 1. `len()` returns the
 length of an array or a string.
 
 ```nexa
@@ -560,6 +560,12 @@ and emits runtime helpers for:
 - String concatenation and equality.
 - Checked integer division/modulo (divide-by-zero and signed overflow report a
   runtime error and exit with status 1).
+
+Runtime errors (divide by zero, index out of bounds, integer overflow,
+assertion failure, stack overflow, a failed `save_text`, ...) name the
+source location that trapped, in the same style as compile errors:
+`main.nexa:3:7: integer divide by zero`. Only the file's base name is
+embedded, never the build machine's paths.
 - Floating-point remainder via `fmod`.
 - Printing integers, floats, strings, and booleans.
 
