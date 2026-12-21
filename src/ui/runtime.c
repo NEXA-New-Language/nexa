@@ -1058,6 +1058,83 @@ void nexa_ui_text_bool(int v) {
 #endif
 }
 
+/* Piecewise text building for Text(enum-with-payload): the generated
+ * code appends the variant name and each payload piece, then end()
+ * sets the label once. Headless mode is a no-op (the snapshot prints
+ * the pieces itself). */
+static char *g_text_buf = NULL;
+static size_t g_text_len = 0;
+static size_t g_text_cap = 0;
+
+static void text_append(const char *s) {
+    if (!s) {
+        return;
+    }
+    size_t add = strlen(s);
+    if (g_text_len + add + 1 > g_text_cap) {
+        size_t cap = g_text_cap ? g_text_cap : 64;
+        while (cap < g_text_len + add + 1) {
+            cap *= 2;
+        }
+        char *next = realloc(g_text_buf, cap);
+        if (!next) {
+            return;
+        }
+        g_text_buf = next;
+        g_text_cap = cap;
+    }
+    memcpy(g_text_buf + g_text_len, s, add + 1);
+    g_text_len += add;
+}
+
+void nexa_ui_text_begin(void) {
+    g_text_len = 0;
+    if (g_text_buf) {
+        g_text_buf[0] = '\0';
+    }
+}
+
+void nexa_ui_text_append_str(const char *s) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+    text_append(s);
+}
+
+void nexa_ui_text_append_int(long long v) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+    char buf[64];
+    snprintf(buf, sizeof buf, "%lld", v);
+    text_append(buf);
+}
+
+void nexa_ui_text_append_float(double v) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+    char buf[64];
+    format_float(buf, sizeof buf, v);
+    text_append(buf);
+}
+
+void nexa_ui_text_append_bool(int v) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+    text_append(v ? "true" : "false");
+}
+
+void nexa_ui_text_end(void) {
+    if (g_mode != MODE_GTK) {
+        return;
+    }
+#ifndef NEXA_UI_NO_GTK
+    ui_text_value(g_text_buf ? g_text_buf : "");
+#endif
+}
+
 void nexa_ui_button(const char *label, void (*handler)(void)) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK

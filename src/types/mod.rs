@@ -26,6 +26,11 @@ pub enum Type {
     /// immortal singleton block (refcount 0), like a string literal, so
     /// a payload-less enum allocates nothing.
     Enum(String, Vec<Type>),
+    /// A generic enum's type parameter (`T` in `enum Option<T>`),
+    /// appearing only inside that enum's declaration until a use
+    /// site substitutes concrete type arguments. Never reaches
+    /// code generation.
+    Param(String),
     Function {
         params: Vec<Type>,
         ret: Box<Type>,
@@ -86,6 +91,7 @@ impl fmt::Debug for Type {
             Type::Function { params, ret } => {
                 write!(f, "Function {{ params: {:?}, ret: {:?} }}", params, ret)
             }
+            Type::Param(name) => write!(f, "{}", name),
             Type::Unknown(_) => write!(f, "unknown"),
         }
     }
