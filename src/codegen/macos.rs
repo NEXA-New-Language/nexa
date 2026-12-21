@@ -1588,7 +1588,10 @@ impl<'a> GenCtx<'a> {
             return self.try_gen_float_self_assign(slot, &loc, is_add, other, out);
         }
         match const_eval(other) {
-            Some(ConstVal::Int(c)) => {
+            // x86 add/sub immediates are imm32 (sign-extended): a
+            // constant outside i32 (e.g. 2147483648) must take the
+            // generic register path below.
+            Some(ConstVal::Int(c)) if i32::try_from(c).is_ok() => {
                 // `x = x + 0` is a no-op; anything else is one instruction.
                 if c != 0 {
                     let instr = if is_add { "add" } else { "sub" };
@@ -1820,7 +1823,9 @@ impl<'a> GenCtx<'a> {
         out: &mut String,
     ) -> BinaryOp {
         if let Expr::Variable { name } = left {
-            if let Some(ConstVal::Int(c)) = const_eval(right) {
+            if let Some(ConstVal::Int(c)) = const_eval(right)
+                .filter(|v| matches!(v, ConstVal::Int(c) if i32::try_from(*c).is_ok()))
+            {
                 let slot = self.binding(name.span);
                 let loc = self.slot_location(slot);
                 out.push_str(&format!(
@@ -1833,7 +1838,9 @@ impl<'a> GenCtx<'a> {
             }
         }
         if let Expr::Variable { name } = right {
-            if let Some(ConstVal::Int(c)) = const_eval(left) {
+            if let Some(ConstVal::Int(c)) = const_eval(left)
+                .filter(|v| matches!(v, ConstVal::Int(c) if i32::try_from(*c).is_ok()))
+            {
                 let slot = self.binding(name.span);
                 let loc = self.slot_location(slot);
                 out.push_str(&format!(

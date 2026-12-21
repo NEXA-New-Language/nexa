@@ -302,3 +302,61 @@ print(f(100000))
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "100000\n");
 }
+
+// --- 2026-12-21 small bugs ---
+
+#[test]
+fn ui_text_enum_renders_variant_name_not_pointer() {
+    // Text(enum) in the windowed backend fell into the Int arm and
+    // showed the singleton pointer as a number; headless was fine.
+    let source = "enum Screen {\n    List\n    Detail\n}\napp(\"Screens\") {\n    state screen = Screen.List\n    Window {\n        title(\"Screens\")\n        size(400, 300)\n        Column {\n            Text(screen)\n        }\n    }\n}\n";
+    for target in [
+        Target::X86_64,
+        Target::Aarch64,
+        Target::Win64,
+        Target::MacosArm,
+    ] {
+        let asm = compile_to_assembly_for_target("test.nexa", source, target)
+            .expect("should compile");
+        assert!(
+            asm.contains("nexa_ui_text_str"),
+            "{:?} should render the variant name as text:\n{}",
+            target,
+            asm
+        );
+        assert!(
+            !asm.contains("nexa_ui_text_int"),
+            "{:?} must not render an enum through the int path:\n{}",
+            target,
+            asm
+        );
+    }
+}
+
+#[test]
+fn int_literal_beyond_i32_in_add_and_cmp() {
+    // 2147483648 does not fit an x86 imm32; the self-assign and
+    // compare peepholes emitted it raw and the assembler rejected it.
+    let out = run_native(
+        "big_literal",
+        "var x = 2147483647 + 1\nprint(x)\nx = x + 2147483648\nprint(x)\nx = x - 2147483648\nif x == 2147483648 {\n    print(\"eq\")\n}\nif 2147483648 == x {\n    print(\"eq2\")\n}\nvar y = 0\ny = y - 2147483649\nprint(y)\nif y < -2147483648 {\n    print(\"lt\")\n}\n",
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "2147483648\n4294967296\neq\neq2\n-2147483649\nlt\n"
+    );
+}
+
+#[test]
+fn local_with_unknown_type_shadows_top_level_name() {
+    // `var s = delta / maxv` has no simple-known type, so inference
+    // kept the top-level `s` ([Int]) in scope and rejected the
+    // clamp01(s) call as Array(Int). Found via the color package.
+    let out = run_native(
+        "shadow_top",
+        "action clamp01(x) {\n    var v = x + 0.0\n    if v < 0.0 {\n        return 0.0\n    }\n    return v\n}\naction maxf(a, b) {\n    if a > b {\n        return a + 0.0\n    }\n    return b + 0.0\n}\naction convert(c) {\n    var maxv = maxf(c, 1.0)\n    var delta = maxv - 0.5\n    var s = delta / maxv\n    return clamp01(s)\n}\nvar s = [1]\nprint(s[0])\nprint(convert(1.0))\n",
+    );
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert_eq!(stdout(&out), "1\n0.5\n");
+}

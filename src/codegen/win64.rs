@@ -1295,6 +1295,24 @@ impl<'a> GenCtx<'a> {
                         self.gen_expr(value, 0, out);
                         out.push_str("    mov rcx, rax\n    call nexa_ui_text_bool\n");
                     }
+                    Type::Enum(ref name, _) => {
+                        // Render `Screen.List` as text, branching on
+                        // the tag (same as print_expr_value); the
+                        // default arm would print the pointer as int.
+                        self.gen_expr(value, 0, out);
+                        let def = self.analyzed.enums[name].clone();
+                        let done = self.label("ui_text_enum_done");
+                        for (tag, variant) in def.variants.iter().enumerate() {
+                            let next = self.label("ui_text_enum_next");
+                            let text =
+                                self.intern_string(&format!("{}.{}", name, variant));
+                            out.push_str(&format!(
+                                "    cmp qword ptr [rax], {}\n    jne {}\n    lea rcx, [rip + {}]\n    call nexa_ui_text_str\n    jmp {}\n{}:\n",
+                                tag, next, text, done, next
+                            ));
+                        }
+                        out.push_str(&format!("{}:\n", done));
+                    }
                     _ => {
                         self.gen_expr(value, 0, out);
                         out.push_str("    mov rcx, rax\n    call nexa_ui_text_int\n");
@@ -2754,7 +2772,10 @@ impl<'a> GenCtx<'a> {
             return self.try_gen_float_self_assign(slot, &loc, is_add, other, out);
         }
         match const_eval(other) {
-            Some(ConstVal::Int(c)) => {
+            // x86 add/sub immediates are imm32 (sign-extended): a
+            // constant outside i32 (e.g. 2147483648) must take the
+            // generic register path below.
+            Some(ConstVal::Int(c)) if i32::try_from(c).is_ok() => {
                 // `x = x + 0` is a no-op; anything else is one instruction.
                 if c != 0 {
                     let instr = if is_add { "add" } else { "sub" };
@@ -2988,7 +3009,9 @@ impl<'a> GenCtx<'a> {
         out: &mut String,
     ) -> BinaryOp {
         if let Expr::Variable { name } = left {
-            if let Some(ConstVal::Int(c)) = const_eval(right) {
+            if let Some(ConstVal::Int(c)) = const_eval(right)
+                .filter(|v| matches!(v, ConstVal::Int(c) if i32::try_from(*c).is_ok()))
+            {
                 let slot = self.binding(name.span);
                 let loc = self.slot_location(slot);
                 out.push_str(&format!(
@@ -3001,7 +3024,9 @@ impl<'a> GenCtx<'a> {
             }
         }
         if let Expr::Variable { name } = right {
-            if let Some(ConstVal::Int(c)) = const_eval(left) {
+            if let Some(ConstVal::Int(c)) = const_eval(left)
+                .filter(|v| matches!(v, ConstVal::Int(c) if i32::try_from(*c).is_ok()))
+            {
                 let slot = self.binding(name.span);
                 let loc = self.slot_location(slot);
                 out.push_str(&format!(
