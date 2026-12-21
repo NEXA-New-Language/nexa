@@ -904,3 +904,22 @@ fn enum_payloads_bindings_and_deep_list_under_qemu() {
     };
     assert_eq!(out, "Shape.Circle(2.0)\ntrue\nhi!\n99999\nList.Nil\n");
 }
+
+#[test]
+fn generic_option_result_under_qemu() {
+    let source = "action load(ok) {\n    if ok {\n        return Result.Ok(\"data\")\n    }\n    return Result.Err(\"missing\")\n}\nprint(load(true))\nprint(load(false))\nvar a = Option.Some(1)\na = Option.None\nprint(a)\nprint(Option.Some(Option.Some(\"x\")))\nprint(Option.Some(1) == Option.Some(1))\nmatch load(true) {\n    Ok(text) { print(text) }\n    Err(msg) { print(msg) }\n}\n";
+    let out = asm(source);
+    for want in [
+        "__nexa_enum_Option_1_Int_None:",
+        "__nexa_print_enum_Option_1_Int:",
+        "__nexa_release_enum_Result_2_String_String:",
+        "__nexa_enum_eq_Option_1_Int:",
+    ] {
+        assert!(out.contains(want), "expected {}, got:\n{}", want, out);
+    }
+    let Some(out) = stdout("arm_generic_option_result", source) else {
+        eprintln!("no ARM toolchain; skipping");
+        return;
+    };
+    assert_eq!(out, "Result.Ok(data)\nResult.Err(missing)\nOption.None\nOption.Some(Option.Some(x))\ntrue\ndata\n");
+}

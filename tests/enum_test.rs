@@ -374,15 +374,11 @@ fn rejects_empty_parens_forms() {
 }
 
 #[test]
-fn rejects_generic_declarations_for_now() {
-    // Payloads landed in slice 2; generic enums (and with them
-    // Option/Result) are the next slice.
+fn generic_declarations_accepted() {
+    // Generics and Option/Result landed in slice 3.
     accepts("enum Shape {\n    Point\n    Circle(Float)\n}\nprint(Shape.Point)\n");
-    rejects(
-        "enum Box<T> {\n    Full\n    Empty\n}\nprint(Box.Full)\n",
-        "not supported yet",
-    );
-    rejects("print(Option.Some(1))\n", "reserved");
+    accepts("enum Box<T> {\n    Full(T)\n    Empty\n}\nprint(Box.Full(1))\n");
+    accepts("print(Option.Some(1))\n");
 }
 
 #[test]
@@ -730,4 +726,246 @@ fn rejects_payload_shapes() {
         "struct Bag {\n    items: [Int]\n}\nprint(1)\n",
         "Array field types are not supported yet",
     );
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: generic enums and the Option/Result prelude.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn option_and_result_construction_print_match() {
+    let out = run_native(
+        "option_result",
+        "var a = Option.Some(1)\nprint(a)\nprint(Option.Some(\"x\"))\nprint(Option.Some(Option.Some(2)))\nmatch a {\n    Some(n) { print(n + 1) }\n    None { print(\"none\") }\n}\nvar r = Result.Ok(\"data\")\nr = Result.Err(\"oops\")\nr = Result.Ok(\"data\")\nprint(r)\nmatch r {\n    Ok(text) { print(text) }\n    Err(msg) { print(msg) }\n}\nprint(Option.Some(1) == Option.Some(1))\nprint(Option.Some(1) == Option.None)\nprint(Result.Err(\"e\") != Result.Ok(\"e\"))\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "Option.Some(1)\nOption.Some(x)\nOption.Some(Option.Some(2))\n2\nResult.Ok(data)\ndata\ntrue\nfalse\ntrue\n"
+    );
+}
+
+#[test]
+fn result_both_paths_merge_partial_types() {
+    // Ok on one path, Err on the other: the return type merges
+    // Result<String, ?> with Result<?, String>.
+    let out = run_native(
+        "result_both_paths",
+        "action load(ok) {\n    if ok {\n        return Result.Ok(\"data\")\n    }\n    return Result.Err(\"missing\")\n}\nprint(load(true))\nprint(load(false))\nmatch load(false) {\n    Ok(text) { print(text) }\n    Err(msg) { print(msg) }\n}\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "Result.Ok(data)\nResult.Err(missing)\nmissing\n");
+}
+
+#[test]
+fn partial_types_pinned_by_context() {
+    // Assignment, array element, append, struct field, equality,
+    // argument and match contexts all pin a bare None/Ok.
+    let out = run_native(
+        "partial_contexts",
+        "var a = Option.Some(1)\na = Option.None\nprint(a)\nvar xs = [Option.Some(1), Option.None]\nappend(xs, Option.None)\nprint(xs[1])\nprint(xs[2])\nstruct Holder {\n    value: Option<Int>\n}\nvar h = Holder { value: Option.None }\nprint(h)\nprint(a == Option.None)\naction show(x) {\n    print(x)\n}\nshow(Option.Some(1))\nshow(Option.None)\nmatch a {\n    Some(n) { print(n) }\n    None { print(\"matched none\") }\n}\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "Option.None\nOption.None\nOption.None\nHolder{value: Option.None}\ntrue\nOption.Some(1)\nOption.None\nmatched none\n"
+    );
+}
+
+#[test]
+fn explicit_type_arguments() {
+    let out = run_native(
+        "explicit_type_args",
+        "print(Option<Int>.None)\nprint(Result<String, String>.Err(\"bad\"))\nvar a = Option<[Int]>.Some([1, 2])\nmatch a {\n    Some(xs) { print(len(xs)) }\n    None { print(0) }\n}\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "Option.None\nResult.Err(bad)\n2\n");
+    rejects("print(Option<Int, Int>.None)\n", "takes 1 type argument(s), got 2");
+    rejects("print(Option<Int>.Some(\"x\"))\n", "Type mismatch");
+    rejects(
+        "enum Screen {\n    List\n}\nprint(Screen<Int>.List)\n",
+        "takes 0 type argument(s), got 1",
+    );
+}
+
+#[test]
+fn user_generic_enum() {
+    let out = run_native(
+        "user_generic",
+        "enum Pair<A, B> {\n    Both(A, B)\n    OnlyA(A)\n    Neither\n}\nvar p = Pair.Both(1, \"x\")\nprint(p)\nmatch p {\n    Both(n, s) { print(s) }\n    OnlyA(n) { print(n) }\n    Neither { print(\"neither\") }\n}\nvar q = Pair.Both(2, \"y\")\nq = Pair.OnlyA(2)\nq = Pair.Neither\nprint(q)\nprint(Pair.Both(1, \"x\") == Pair.Both(1, \"x\"))\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "Pair.Both(1, x)\nx\nPair.Neither\ntrue\n");
+}
+
+#[test]
+fn generic_recursive_and_mutual() {
+    // Equal-size recursion, a parameter swap, and mutual recursion
+    // are all fine; only expanding recursion is rejected.
+    accepts(
+        "enum Chain<T> {\n    Link(T, Chain<T>)\n    End\n}\nvar c = Chain.Link(1, Chain.Link(2, Chain.End))\nprint(c)\n",
+    );
+    accepts(
+        "enum Flip<A, B> {\n    F(A, Flip<B, A>)\n    Done\n}\nvar f = Flip.F(1, Flip.F(\"x\", Flip.Done))\nprint(f)\n",
+    );
+    accepts(
+        "enum Ping<T> {\n    P(T, Pong<T>)\n    Stop\n}\nenum Pong<T> {\n    Q(T, Ping<T>)\n    Halt\n}\nvar p = Ping.P(1, Pong.Q(2, Ping.Stop))\nprint(p)\n",
+    );
+    rejects(
+        "enum Bad<T> {\n    Wrap(Bad<Option<T>>)\n    Leaf(T)\n}\nprint(1)\n",
+        "larger instantiation of itself",
+    );
+    rejects(
+        "enum A<T> {\n    Wrap(B<Option<T>>)\n    Leaf(T)\n}\nenum B<T> {\n    Wrap(A<T>)\n    Leaf(T)\n}\nprint(1)\n",
+        "larger instantiation of itself",
+    );
+}
+
+#[test]
+fn rejects_generic_declaration_errors() {
+    rejects(
+        "enum Phantom<T> {\n    A(Int)\n}\nprint(1)\n",
+        "never used in a variant payload",
+    );
+    rejects(
+        "enum Dup<T, T> {\n    A(T)\n}\nprint(1)\n",
+        "declares the type parameter 'T' twice",
+    );
+    rejects(
+        "enum Many<A, B, C, D, E> {\n    V(A, B, C, D, E)\n}\nprint(1)\n",
+        "at most 4 are supported",
+    );
+    rejects(
+        "enum Collide<Int> {\n    A(Int)\n}\nprint(1)\n",
+        "same name as a type",
+    );
+    rejects(
+        "enum Collide<Option> {\n    A(Option)\n}\nprint(1)\n",
+        "same name as a type",
+    );
+    rejects(
+        "struct Thing {\n    x: Int\n}\nenum Collide<Thing> {\n    A(Thing)\n}\nprint(1)\n",
+        "same name as a type",
+    );
+    // Wrong type-argument counts in declarations.
+    rejects(
+        "struct Holder {\n    value: Option\n}\nprint(1)\n",
+        "needs 1 type argument(s), got 0",
+    );
+    rejects(
+        "struct Holder {\n    value: Option<Int, Int>\n}\nprint(1)\n",
+        "needs 1 type argument(s), got 2",
+    );
+    rejects(
+        "struct Holder {\n    value: Int<String>\n}\nprint(1)\n",
+        "does not take type arguments",
+    );
+    // A struct field may not hide an array inside type arguments.
+    rejects(
+        "struct Holder {\n    value: Option<[Int]>\n}\nprint(1)\n",
+        "Array field types are not supported yet",
+    );
+    // But an enum payload may.
+    accepts(
+        "enum Holder {\n    Value(Option<[Int]>)\n    Empty\n}\nvar h = Holder.Value(Option.Some([1]))\nmatch h {\n    Value(v) { print(1) }\n    Empty { print(0) }\n}\n",
+    );
+}
+
+#[test]
+fn rejects_unpinned_generic_values() {
+    rejects(
+        "let a = Option.None\nprint(a)\n",
+        "Cannot infer the type argument of this Option value",
+    );
+    rejects(
+        "print(Option.None)\n",
+        "Cannot infer the type argument of this Option value",
+    );
+    rejects(
+        "action only_ok() {\n    return Result.Ok(1)\n}\nprint(only_ok())\n",
+        "Cannot infer the type argument",
+    );
+    rejects(
+        "action describe(x) {\n    if x == Option.Some(1) { print(1) }\n}\naction describe(x) {\n    if x == Option.Some(\"a\") { print(2) }\n}\ndescribe(Option.None)\n",
+        "Cannot determine which overload",
+    );
+    // The same action is fine when the caller pins the error type.
+    accepts(
+        "action only_ok() {\n    return Result.Ok(1)\n}\nvar r = Result.Err(\"e\")\nr = only_ok()\nprint(r)\n",
+    );
+}
+
+#[test]
+fn generic_in_array_struct_global_and_overload() {
+    let out = run_native(
+        "generic_containers",
+        "var current = Option.Some(\"ready\")\nstruct Holder {\n    value: Result<Int, String>\n}\nvar h = Holder { value: Result.Ok(3) }\nprint(h)\nvar xs = [Option.Some(1), Option.Some(2)]\nprint(xs[0])\naction describe(x) {\n    if x == Option.Some(1) {\n        print(\"int one\")\n    } else {\n        print(\"int other\")\n    }\n}\naction describe(x) {\n    if x == Option.Some(\"a\") {\n        print(\"string a\")\n    } else {\n        print(\"string other\")\n    }\n}\ndescribe(Option.Some(1))\ndescribe(Option.Some(\"a\"))\nprint(current)\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        stdout(&out),
+        "Holder{value: Result.Ok(3)}\nOption.Some(1)\nint one\nstring a\nOption.Some(ready)\n"
+    );
+}
+
+#[test]
+fn generic_heap_payload_rc() {
+    // Heap payloads through generic instantiations: strings and
+    // nested options retained/released without leak or double-free
+    // (a crash or corrupted output would show here).
+    let out = run_native(
+        "generic_rc",
+        "var i = 0\nvar total = 0\nwhile i < 200000 {\n    var r = Result<String, String>.Ok(\"value\")\n    match r {\n        Ok(text) { total = total + len(text) }\n        Err(msg) { total = total + len(msg) }\n    }\n    var n = Option.Some(Option.Some(\"x\"))\n    match n {\n        Some(inner) {\n            match inner {\n                Some(s) { total = total + len(s) }\n                None { total = total + 100 }\n            }\n        }\n        None { total = total + 100 }\n    }\n    i = i + 1\n}\nprint(total)\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(stdout(&out), "1200000\n");
+}
+
+#[test]
+fn ui_state_generic_enum() {
+    let out = run_headless(
+        "ui_generic",
+        "app(\"Loader\") {\n    state result = Result.Err(\"not loaded\")\n    Window {\n        title(\"Loader\")\n        size(400, 300)\n        Column {\n            Button(\"Load\") {\n                on_click { result = Result.Ok(\"data\") }\n            }\n            Text(result)\n        }\n    }\n}\n",
+        "click Load\nquit\n",
+    );
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let text = stdout(&out);
+    assert!(text.contains("Text Result.Err(not loaded)"), "initial:\n{}", text);
+    assert!(text.contains("Text Result.Ok(data)"), "after click:\n{}", text);
+}
+
+#[test]
+fn import_generic_enum_from_another_file() {
+    let dir = PathBuf::from(format!(
+        "target/enum-tests/import-generic-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("box.nexa"),
+        "enum Box<T> {\n    Full(T)\n    Empty\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.nexa"),
+        "import \"box.nexa\"\nvar b = Box.Full(\"gift\")\nprint(b)\nmatch b {\n    Full(v) { print(v) }\n    Empty { print(\"empty\") }\n}\nprint(Option.Some(1))\n",
+    )
+    .unwrap();
+    let bin = dir.join("program");
+    compile_file_to_binary(
+        &dir.join("main.nexa"),
+        bin.to_str().unwrap(),
+        &ImportContext::empty(),
+    )
+    .unwrap_or_else(|e| panic!("compilation failed:\n{}", e));
+    let output = Command::new(&bin)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("execute binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(output.status.success());
+    assert_eq!(stdout(&output), "Box.Full(gift)\ngift\nOption.Some(1)\n");
 }
