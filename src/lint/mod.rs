@@ -262,6 +262,25 @@ impl Linter {
                 self.walk_expr(count);
                 self.walk_block(body);
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_expr(iterable);
+                self.push_scope();
+                self.declare(item, DeclKind::Variable);
+                if let Some(index) = index {
+                    self.declare(index, DeclKind::Variable);
+                }
+                for stmt in &body.statements {
+                    self.walk_stmt(stmt);
+                }
+                self.pop_scope();
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 // A variable returned by an action counts as used.
                 if let Some(expr) = value {
