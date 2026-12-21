@@ -2053,6 +2053,115 @@ impl SemanticAnalyzer {
             })
     }
 
+    /// Foundation builtins: substring/char_at/to_string/parse_int/
+    /// parse_float. Kept out of `analyze_expr` on purpose: that
+    /// function recurses once per syntax-tree level, so locals added
+    /// there grow every frame of a deep expression and overflow the
+    /// compiler stack on a few-thousand-term chain (the
+    /// five_thousand_term_expression regression test).
+    #[inline(never)]
+    fn analyze_foundation_builtin(
+        &mut self,
+        callee: &Ident,
+        args: &[Expr],
+        span: &Span,
+    ) -> Result<Type, Diagnostic> {
+        // Foundation builtins (src/file_runtime.c).
+        // substring(s, start, length) and char_at(s, i) work
+        // in bytes, like len(s): indices count bytes, so a
+        // multibyte character is several positions and a
+        // slice can split it. Both clamp instead of
+        // trapping: an out-of-range start/index or a
+        // non-positive length reads as "" (absence is a
+        // value, like load_text/json_get_*), and a length
+        // running past the end is truncated. Negative
+        // indices do not count from the end.
+        // to_string(x) renders Int/Float/Bool exactly as
+        // print does (Float keeps its ".0").
+        // parse_int/parse_float accept surrounding
+        // whitespace and a sign, and require the whole
+        // remaining text to be one number: anything else
+        // (empty, trailing garbage, "inf"/"nan") reads as
+        // 0 / 0.0, again like json_get_*. An Int overflow
+        // clamps to the Int range. There is no Option yet
+        // to report failure with; that arrives with enum
+        // slice 2.
+        let (params, ret, example): (Vec<Type>, Type, &str) =
+            match callee.name.as_str() {
+                "substring" => (
+                    vec![Type::String, Type::Int, Type::Int],
+                    Type::String,
+                    "substring(text, 0, 3)",
+                ),
+                "char_at" => (
+                    vec![Type::String, Type::Int],
+                    Type::String,
+                    "char_at(text, 0)",
+                ),
+                "parse_int" => {
+                    (vec![Type::String], Type::Int, "parse_int(text)")
+                }
+                "parse_float" => {
+                    (vec![Type::String], Type::Float, "parse_float(text)")
+                }
+                // to_string: checked separately below.
+                _ => (vec![], Type::String, "to_string(42)"),
+            };
+        Ok(
+            if callee.name == "to_string" {
+                if args.len() != 1 {
+                    return Err(self.error(
+                        *span,
+                        "to_string() requires exactly one argument.",
+                        Some("Example: to_string(42)".into()),
+                    ));
+                }
+                let argument_type = self.analyze_expr(&args[0])?;
+                match self.apply(&argument_type) {
+                    Type::Int | Type::Float | Type::Bool => {}
+                    Type::Unknown(_) => {
+                        self.deferred_checks.push(DeferredCheck::OneOf {
+                            ty: argument_type.clone(),
+                            allowed: vec![Type::Int, Type::Float, Type::Bool],
+                            span: args[0].span(),
+                            message: "to_string() requires an Int, Float or Bool."
+                                .into(),
+                        });
+                    }
+                    other => {
+                        return Err(self.error(
+                            args[0].span(),
+                            format!(
+                                "to_string() requires an Int, Float or Bool, found {:?}.",
+                                other
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                Type::String
+            } else {
+                if args.len() != params.len() {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "{}() requires exactly {} argument{}.",
+                            callee.name,
+                            params.len(),
+                            if params.len() == 1 { "" } else { "s" }
+                        ),
+                        Some(format!("Example: {}", example)),
+                    ));
+                }
+                for (arg, ty) in args.iter().zip(params.iter()) {
+                    let arg_type = self.analyze_expr(arg)?;
+                    self.require_type(&arg_type, ty, arg.span())?;
+                }
+                ret
+            },
+        )
+    }
+
     fn analyze_expr(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
         let ty = match expr {
             Expr::Literal { lit, .. } => match lit {
@@ -2469,98 +2578,7 @@ impl SemanticAnalyzer {
                     callee.name.as_str(),
                     "substring" | "char_at" | "to_string" | "parse_int" | "parse_float"
                 ) {
-                    // Foundation builtins (src/file_runtime.c).
-                    // substring(s, start, length) and char_at(s, i) work
-                    // in bytes, like len(s): indices count bytes, so a
-                    // multibyte character is several positions and a
-                    // slice can split it. Both clamp instead of
-                    // trapping: an out-of-range start/index or a
-                    // non-positive length reads as "" (absence is a
-                    // value, like load_text/json_get_*), and a length
-                    // running past the end is truncated. Negative
-                    // indices do not count from the end.
-                    // to_string(x) renders Int/Float/Bool exactly as
-                    // print does (Float keeps its ".0").
-                    // parse_int/parse_float accept surrounding
-                    // whitespace and a sign, and require the whole
-                    // remaining text to be one number: anything else
-                    // (empty, trailing garbage, "inf"/"nan") reads as
-                    // 0 / 0.0, again like json_get_*. An Int overflow
-                    // clamps to the Int range. There is no Option yet
-                    // to report failure with; that arrives with enum
-                    // slice 2.
-                    let (params, ret, example): (Vec<Type>, Type, &str) =
-                        match callee.name.as_str() {
-                            "substring" => (
-                                vec![Type::String, Type::Int, Type::Int],
-                                Type::String,
-                                "substring(text, 0, 3)",
-                            ),
-                            "char_at" => (
-                                vec![Type::String, Type::Int],
-                                Type::String,
-                                "char_at(text, 0)",
-                            ),
-                            "parse_int" => {
-                                (vec![Type::String], Type::Int, "parse_int(text)")
-                            }
-                            "parse_float" => {
-                                (vec![Type::String], Type::Float, "parse_float(text)")
-                            }
-                            // to_string: checked separately below.
-                            _ => (vec![], Type::String, "to_string(42)"),
-                        };
-                    if callee.name == "to_string" {
-                        if args.len() != 1 {
-                            return Err(self.error(
-                                *span,
-                                "to_string() requires exactly one argument.",
-                                Some("Example: to_string(42)".into()),
-                            ));
-                        }
-                        let argument_type = self.analyze_expr(&args[0])?;
-                        match self.apply(&argument_type) {
-                            Type::Int | Type::Float | Type::Bool => {}
-                            Type::Unknown(_) => {
-                                self.deferred_checks.push(DeferredCheck::OneOf {
-                                    ty: argument_type.clone(),
-                                    allowed: vec![Type::Int, Type::Float, Type::Bool],
-                                    span: args[0].span(),
-                                    message: "to_string() requires an Int, Float or Bool."
-                                        .into(),
-                                });
-                            }
-                            other => {
-                                return Err(self.error(
-                                    args[0].span(),
-                                    format!(
-                                        "to_string() requires an Int, Float or Bool, found {:?}.",
-                                        other
-                                    ),
-                                    None,
-                                ));
-                            }
-                        }
-                        Type::String
-                    } else {
-                        if args.len() != params.len() {
-                            return Err(self.error(
-                                *span,
-                                format!(
-                                    "{}() requires exactly {} argument{}.",
-                                    callee.name,
-                                    params.len(),
-                                    if params.len() == 1 { "" } else { "s" }
-                                ),
-                                Some(format!("Example: {}", example)),
-                            ));
-                        }
-                        for (arg, ty) in args.iter().zip(params.iter()) {
-                            let arg_type = self.analyze_expr(arg)?;
-                            self.require_type(&arg_type, ty, arg.span())?;
-                        }
-                        ret
-                    }
+                    self.analyze_foundation_builtin(callee, args, span)?
                 } else if matches!(
                     callee.name.as_str(),
                     "now"
