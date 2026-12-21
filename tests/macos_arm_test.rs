@@ -835,8 +835,8 @@ fn append_grows_int_array_links() {
         out
     );
     assert!(
-        helper.contains("    mov x1, #22\n"),
-        "expected the 22-byte overflow length, got:\n{}",
+        helper.contains("    mov x1, x25\n"),
+        "expected the trap location passed to runtime_error, got:\n{}",
         out
     );
     // LLVM's Mach-O assembler rejects a `#` comment line starting

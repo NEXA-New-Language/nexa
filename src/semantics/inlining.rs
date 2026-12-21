@@ -279,7 +279,18 @@ impl<'a> Inliner<'a> {
                 let target = self.call_targets.get(span).copied();
                 target
                     .and_then(|t| self.candidates.get(&(callee.name.clone(), t)))
-                    .map(|cand| substitute(&cand.body, &cand.params, args))
+                    .map(|cand| {
+                        // The inlined body has no frame of its own, so
+                        // its nodes take the call site's span: a runtime
+                        // error inside it then reports the line (and
+                        // file) the user actually called from, instead
+                        // of the definition's line paired with the
+                        // caller's file. Substituted arguments keep
+                        // their own spans.
+                        let mut body = cand.body.clone();
+                        restamp(&mut body, *span);
+                        substitute(&body, &cand.params, args)
+                    })
             }
             _ => None,
         };
@@ -462,5 +473,101 @@ pub fn inline_small_actions(analyzed: &AnalyzedProgram) -> Option<Program> {
         Some(program)
     } else {
         None
+    }
+}
+
+/// Give every node of an inlined body expression the call site's line
+/// and column (see the call replacement above). Only line/col move: the
+/// byte offsets stay the definition's, so each node keeps a distinct
+/// span for the span-keyed type/binding maps (two nested nodes stamped
+/// with the identical span would overwrite each other's recorded type).
+/// Parameter references are restamped too; they are substituted away
+/// immediately afterwards.
+fn restamp(expr: &mut Expr, span: Span) {
+    fn at(s: &mut Span, span: Span) {
+        s.line = span.line;
+        s.col = span.col;
+    }
+    match expr {
+        Expr::Literal { span: s, .. } => *s = span,
+        Expr::Variable { name } => name.span = span,
+        Expr::Unary { expr, span: s, .. } => {
+            at(s, span);
+            restamp(expr, span);
+        }
+        Expr::Binary {
+            left,
+            right,
+            span: s,
+            ..
+        } => {
+            at(s, span);
+            restamp(left, span);
+            restamp(right, span);
+        }
+        Expr::Call {
+            callee,
+            args,
+            span: s,
+        } => {
+            at(s, span);
+            at(&mut callee.span, span);
+            for arg in args {
+                restamp(arg, span);
+            }
+        }
+        Expr::StructLit {
+            name,
+            fields,
+            span: s,
+        } => {
+            at(s, span);
+            at(&mut name.span, span);
+            for (field, value) in fields {
+                at(&mut field.span, span);
+                restamp(value, span);
+            }
+        }
+        Expr::EnumLit {
+            enum_name,
+            variant,
+            args,
+            span: s,
+            ..
+        } => {
+            at(s, span);
+            at(&mut enum_name.span, span);
+            at(&mut variant.span, span);
+            for arg in args {
+                restamp(arg, span);
+            }
+        }
+        Expr::Field {
+            base,
+            field,
+            span: s,
+        } => {
+            at(s, span);
+            at(&mut field.span, span);
+            restamp(base, span);
+        }
+        Expr::Array {
+            elements,
+            span: s,
+        } => {
+            at(s, span);
+            for element in elements {
+                restamp(element, span);
+            }
+        }
+        Expr::Index {
+            base,
+            index,
+            span: s,
+        } => {
+            at(s, span);
+            restamp(base, span);
+            restamp(index, span);
+        }
     }
 }

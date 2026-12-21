@@ -715,6 +715,13 @@ impl SemanticAnalyzer {
                 if let Stmt::Action { body, .. } = stmt {
                     let mut ctx = InferCtx {
                         action: name,
+                        file: program
+                            .statements
+                            .iter()
+                            .position(|s| std::ptr::eq(s, *stmt))
+                            .and_then(|i| program.sources.get(i))
+                            .cloned()
+                            .unwrap_or_else(|| self.file_name.clone()),
                         overload: *oi,
                         params,
                         scope: top_scope.clone(),
@@ -728,10 +735,15 @@ impl SemanticAnalyzer {
                     }
                 }
             }
-            for stmt in &program.statements {
+            for (i, stmt) in program.statements.iter().enumerate() {
                 if !matches!(stmt, Stmt::Action { .. }) {
                     let mut ctx = InferCtx {
                         action: "__top",
+                        file: program
+                            .sources
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| self.file_name.clone()),
                         overload: 0,
                         params: &[],
                         scope: top_scope.clone(),
@@ -757,7 +769,7 @@ impl SemanticAnalyzer {
                     && resolver
                         .calls
                         .iter()
-                        .any(|(s, _, _)| !resolver.resolved.contains_key(s))
+                        .any(|(s, _, _, _, _)| !resolver.resolved.contains_key(s))
                 {
                     resolver.tie_break = true;
                     continue;
@@ -768,18 +780,79 @@ impl SemanticAnalyzer {
         if let Some(err) = resolver.error.take() {
             return Err(err);
         }
-        for (span, callee, _) in &resolver.calls {
-            if !resolver.resolved.contains_key(span) {
+        for (span, callee, _, file, is_variable) in &resolver.calls {
+            if resolver.resolved.contains_key(span) {
+                continue;
+            }
+            // A call that never resolved is not always an ambiguous
+            // overload: most often the action simply does not exist.
+            // Say so (with the closest known name when there is one)
+            // instead of blaming overloads that were never defined.
+            if !resolver.overloads.contains_key(callee) {
+                let (message, hint) = if let Some(def) = self.enums.get(callee) {
+                    (
+                        format!("'{}' is an enum, not an action.", callee),
+                        Some(format!(
+                            "Write a variant, e.g. {}.{}.",
+                            callee,
+                            def.variants.first().cloned().unwrap_or_default()
+                        )),
+                    )
+                } else if self.structs.contains_key(callee) {
+                    (
+                        format!("'{}' is a struct, not an action.", callee),
+                        Some(format!(
+                            "Write a struct literal, e.g. {} {{ ... }}.",
+                            callee
+                        )),
+                    )
+                } else if *is_variable {
+                    (
+                        format!("'{}' is a variable, not an action.", callee),
+                        Some(
+                            "Only actions and builtins can be called; a variable holds a value."
+                                .into(),
+                        ),
+                    )
+                } else {
+                    (
+                        format!("Undefined action '{}'.", callee),
+                        Some(
+                            match did_you_mean(
+                                callee,
+                                resolver
+                                    .overloads
+                                    .keys()
+                                    .map(|k| k.as_str())
+                                    .chain(BUILTIN_ACTIONS.iter().copied()),
+                            ) {
+                                Some(name) => format!("Did you mean '{}'?", name),
+                                None => format!(
+                                    "Define it first, e.g. action {}() {{ ... }}.",
+                                    callee
+                                ),
+                            },
+                        ),
+                    )
+                };
                 return Err(Diagnostic::error(
                     "Semantic Error",
-                    "<inference>",
+                    file,
                     *span,
-                    format!(
-                        "Cannot determine which overload of '{}' to call: several overloads match, and nothing pins the argument types.",
-                        callee
-                    ),
-                    Some("Make the overloads' parameter types differ, or pass arguments of a known type.".into()),
-                ));            }
+                    message,
+                    hint,
+                ));
+            }
+            return Err(Diagnostic::error(
+                "Semantic Error",
+                file,
+                *span,
+                format!(
+                    "Cannot determine which overload of '{}' to call: several overloads match, and nothing pins the argument types.",
+                    callee
+                ),
+                Some("Make the overloads' parameter types differ, or pass arguments of a known type.".into()),
+            ));
         }
 
         solver.solve()?;
@@ -2588,7 +2661,21 @@ impl SemanticAnalyzer {
                             self.error(
                                 callee.span,
                                 format!("Undefined action '{}'.", callee.name),
-                                None,
+                                Some(
+                                    match did_you_mean(
+                                        &callee.name,
+                                        self.actions
+                                            .keys()
+                                            .map(|k| k.as_str())
+                                            .chain(BUILTIN_ACTIONS.iter().copied()),
+                                    ) {
+                                        Some(name) => format!("Did you mean '{}'?", name),
+                                        None => format!(
+                                            "Define it first, e.g. action {}() {{ ... }}.",
+                                            callee.name
+                                        ),
+                                    },
+                                ),
                             )
                         }
                     })?;
@@ -3444,6 +3531,9 @@ impl Inference {
 
 struct InferCtx<'a> {
     action: &'a str,
+    /// The file the walked statement came from, so a call-site error
+    /// names the real file instead of `<inference>`.
+    file: String,
     /// Which overload of the action is being walked (0 for the top level).
     overload: usize,
     params: &'a [Ident],
@@ -3881,10 +3971,16 @@ impl<'a> InferCtx<'a> {
                     return;
                 }
                 // Record the call site (once) for the unresolved check.
-                if !self.resolver.calls.iter().any(|(s, _, _)| s == span) {
-                    self.resolver
-                        .calls
-                        .push((*span, callee.name.clone(), args.len()));
+                if !self.resolver.calls.iter().any(|(s, _, _, _, _)| s == span) {
+                    let is_variable = self.scope.contains_key(&callee.name)
+                        || self.params.iter().any(|p| p.name == callee.name);
+                    self.resolver.calls.push((
+                        *span,
+                        callee.name.clone(),
+                        args.len(),
+                        self.file.clone(),
+                        is_variable,
+                    ));
                 }
                 // Already resolved in an earlier pass, or an earlier
                 // resolution already failed: nothing more to do here.
@@ -3930,7 +4026,7 @@ impl<'a> InferCtx<'a> {
                 if !arity_matches {
                     self.resolver.error = Some(Diagnostic::error(
                         "Semantic Error",
-                        "<inference>",
+                        &self.file,
                         *span,
                         format!(
                             "Action '{}' has no overload taking {} argument(s).",
@@ -3951,7 +4047,7 @@ impl<'a> InferCtx<'a> {
                 if candidates.is_empty() {
                     self.resolver.error = Some(Diagnostic::error(
                         "Semantic Error",
-                        "<inference>",
+                        &self.file,
                         *span,
                         format!(
                             "No overload of '{}' matches the argument types ({}).",
@@ -4527,9 +4623,12 @@ struct OverloadResolver {
     overloads: HashMap<String, Vec<Vec<usize>>>,
     /// Resolved call sites: call span -> overload index.
     resolved: HashMap<Span, usize>,
-    /// Every call site seen (span, callee, argument count), for the
-    /// unresolved check after the walk passes.
-    calls: Vec<(Span, String, usize)>,
+    /// Every call site seen (span, callee, argument count, file, whether
+    /// the callee name is a variable in scope there), for the unresolved
+    /// check after the walk passes. The file and the variable flag let
+    /// that check tell an undefined action (or a variable being called)
+    /// apart from a genuinely ambiguous overload.
+    calls: Vec<(Span, String, usize, String, bool)>,
     /// The first resolution error (reported after the walks).
     error: Option<Diagnostic>,
     /// Set once the fixpoint stalls: tied calls may then be broken by
@@ -4991,4 +5090,67 @@ fn stmt_definitely_returns(stmt: &Stmt) -> bool {
             }),
         _ => false,
     }
+}
+
+/// The builtin actions, for "did you mean" suggestions on an undefined
+/// action call. Keep in step with the reserved-name list above.
+const BUILTIN_ACTIONS: &[&str] = &[
+    "print",
+    "assert",
+    "len",
+    "append",
+    "remove_at",
+    "save_text",
+    "load_text",
+    "split",
+    "now",
+    "today",
+    "format_datetime",
+    "json_escape",
+    "json_has",
+    "json_get_string",
+    "json_get_int",
+    "json_get_float",
+    "json_get_bool",
+    "http_get",
+    "http_post",
+    "http_get_headers",
+    "http_post_headers",
+    "http_status",
+];
+
+/// The known name closest to `name` by edit distance, when it is close
+/// enough to plausibly be a typo (distance at most 2). Ties break by
+/// name so the suggestion is deterministic.
+fn did_you_mean<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in known {
+        if candidate == name {
+            continue;
+        }
+        let distance = edit_distance(name, candidate);
+        if distance > 2 {
+            continue;
+        }
+        if best.is_none_or(|(d, c)| distance < d || (distance == d && candidate < c)) {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate.to_string())
+}
+
+/// Levenshtein distance over characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == cb { 0 } else { 1 };
+            cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
