@@ -266,28 +266,49 @@ fn compile_program_inner(
     file_name: &str,
     target: Target,
 ) -> Result<String, Diagnostic> {
-    let mut analyzer = SemanticAnalyzer::new(file_name);
-    let analyzed = analyzer.analyze_program(program)?;
+    let analyzed = analyze_program(program, file_name)?;
+    Ok(generate_assembly(&analyzed, target))
+}
+
+/// Semantic analysis of an already-loaded program, split out from
+/// code generation so the project builder can log the Check and
+/// Codegen stages (and the inferred signatures) separately.
+pub fn analyze_program(
+    program: &Program,
+    file_name: &str,
+) -> Result<semantics::AnalyzedProgram, Diagnostic> {
+    with_compiler_stack(|| {
+        let mut analyzer = SemanticAnalyzer::new(file_name);
+        analyzer.analyze_program(program)
+    })
+}
+
+/// Generate assembly from an analyzed program for `target`.
+pub fn generate_assembly(analyzed: &semantics::AnalyzedProgram, target: Target) -> String {
+    with_compiler_stack(|| generate_assembly_inner(analyzed, target))
+}
+
+fn generate_assembly_inner(analyzed: &semantics::AnalyzedProgram, target: Target) -> String {
     match target {
         Target::X86_64 => {
             let codegen = X86_64CodeGen::new();
-            Ok(codegen.generate_analyzed(&analyzed))
+            codegen.generate_analyzed(analyzed)
         }
         Target::Aarch64 => {
             let codegen = AArch64CodeGen::new();
-            Ok(codegen.generate_analyzed(&analyzed))
+            codegen.generate_analyzed(analyzed)
         }
         Target::Win64 => {
             let codegen = Win64CodeGen::new();
-            Ok(codegen.generate_analyzed(&analyzed))
+            codegen.generate_analyzed(analyzed)
         }
         Target::Macos => {
             let codegen = MacosCodeGen::new();
-            Ok(codegen.generate_analyzed(&analyzed))
+            codegen.generate_analyzed(analyzed)
         }
         Target::MacosArm => {
             let codegen = MacosArmCodeGen::new();
-            Ok(codegen.generate_analyzed(&analyzed))
+            codegen.generate_analyzed(analyzed)
         }
     }
 }
@@ -458,18 +479,76 @@ pub fn link_native_binary_for_target(
     extra_cc_args: &[&str],
     target: Target,
 ) -> Result<(), String> {
+    link_native_binary_staged(asm_path, output_path, ui, extra_cc_args, target, &mut |_| {})
+        .map(|_| ())
+        .map_err(|failure| failure.message)
+}
+
+/// Which phase of assembling/linking failed, so the build log can
+/// mark the right stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkStage {
+    Assemble,
+    Link,
+}
+
+/// The commands that actually ran to assemble and link, in order.
+/// The verbose build log prints them verbatim.
+#[derive(Debug, Clone, Default)]
+pub struct LinkReport {
+    pub assemble_commands: Vec<String>,
+    pub link_commands: Vec<String>,
+}
+
+/// A failed assemble/link, with the commands attempted up to the
+/// failure (including a GTK fallback retry when one happened).
+#[derive(Debug)]
+pub struct LinkFailure {
+    pub stage: LinkStage,
+    pub message: String,
+    pub report: LinkReport,
+}
+
+/// Assemble then link as two real phases: each input (generated
+/// assembly, file runtime, UI runtime) is compiled to an object file
+/// with `cc -c`, then the objects are linked. `on_assembled` runs
+/// between the phases with the assemble commands, so the build log
+/// can print its Assemble stage before linking starts. The GTK
+/// fallback recompiles only the UI runtime headless and relinks.
+pub fn link_native_binary_staged(
+    asm_path: &Path,
+    output_path: &Path,
+    ui: bool,
+    extra_cc_args: &[&str],
+    target: Target,
+    on_assembled: &mut dyn FnMut(&[String]),
+) -> Result<LinkReport, LinkFailure> {
+    let mut report = LinkReport::default();
     let runtime_path: Option<PathBuf> = if ui {
         let path = PathBuf::from(format!("{}.nexa-ui-runtime.c", output_path.display()));
-        fs::write(&path, ui::RUNTIME_C)
-            .map_err(|e| format!("Cannot write UI runtime source: {}", e))?;
+        if let Err(e) = fs::write(&path, ui::RUNTIME_C) {
+            return Err(LinkFailure {
+                stage: LinkStage::Assemble,
+                message: format!("Cannot write UI runtime source: {}", e),
+                report,
+            });
+        }
         Some(path)
     } else {
         None
     };
     let file_runtime_path =
         PathBuf::from(format!("{}.nexa-file-runtime.c", output_path.display()));
-    fs::write(&file_runtime_path, FILE_RUNTIME_C)
-        .map_err(|e| format!("Cannot write file runtime source: {}", e))?;
+    if let Err(e) = fs::write(&file_runtime_path, FILE_RUNTIME_C) {
+        if let Some(path) = &runtime_path {
+            let _ = fs::remove_file(path);
+        }
+        return Err(LinkFailure {
+            stage: LinkStage::Assemble,
+            message: format!("Cannot write file runtime source: {}", e),
+            report,
+        });
+    }
 
     let result = link_attempt(
         asm_path,
@@ -477,15 +556,38 @@ pub fn link_native_binary_for_target(
         &file_runtime_path,
         output_path,
         extra_cc_args,
-        true,
         target,
+        &mut report,
+        on_assembled,
     );
 
     if let Some(path) = &runtime_path {
         let _ = fs::remove_file(path);
     }
     let _ = fs::remove_file(&file_runtime_path);
-    result
+    result.map(|_| report)
+}
+
+/// Object file path for an input: `<input>.o` next to the input, so
+/// the generated assembly `name.s` assembles to `name.s.o` and the
+/// runtime sources to `<output>.nexa-*-runtime.c.o`. All are removed
+/// after linking.
+fn object_path(input: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.o", input.display()))
+}
+
+/// Render a command the way it was invoked, quoting arguments that
+/// contain whitespace so the line can be pasted into a shell.
+fn render_command(prog: &str, args: &[String]) -> String {
+    let mut parts = vec![prog.to_string()];
+    for arg in args {
+        if arg.chars().any(char::is_whitespace) {
+            parts.push(format!("'{}'", arg.replace('\'', "'\\''")));
+        } else {
+            parts.push(arg.clone());
+        }
+    }
+    parts.join(" ")
 }
 
 fn link_attempt(
@@ -494,9 +596,10 @@ fn link_attempt(
     file_runtime_path: &Path,
     output_path: &Path,
     extra_cc_args: &[&str],
-    with_gtk: bool,
     target: Target,
-) -> Result<(), String> {
+    report: &mut LinkReport,
+    on_assembled: &mut dyn FnMut(&[String]),
+) -> Result<(), LinkFailure> {
     // The C compiler that assembles and links. For AArch64 this is the
     // cross-compiler (plus its sysroot); for Win64 the MinGW cross-compiler;
     // for Macos it is the Zig driver command (program plus arguments, e.g.
@@ -529,78 +632,202 @@ fn link_attempt(
     let cc_parts: Vec<String> = cc.split_whitespace().map(|w| w.to_string()).collect();
     let cc_prog = cc_parts.first().cloned().unwrap_or_else(|| "cc".to_string());
     let cc_args: Vec<String> = cc_parts.iter().skip(1).cloned().collect();
-    // The Linux-only hardening flags (PIE, full RELRO, noexecstack) do not
-    // apply to a Windows PE link or a macOS Mach-O link; MinGW and Zig
-    // handle their executables.
-    let mut args: Vec<String> = if target == Target::Win64 {
-        vec![]
-    } else if target == Target::Macos || target == Target::MacosArm {
-        cc_args
-    } else {
-        vec![
-            // Position-independent executable with full RELRO and an
-            // immediate binding of lazy symbols (hardening; see README).
-            "-pie".to_string(),
-            "-fPIE".to_string(),
-            "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
-        ]
-    };
-    if let Some(root) = &sysroot {
-        args.push(format!("--sysroot={}", root));
-    }
-    args.extend(extra_cc_args.iter().map(|a| a.to_string()));
-    if let Some(runtime) = runtime_path {
-        if !with_gtk {
-            args.push("-DNEXA_UI_NO_GTK".to_string());
-        }
-        args.push(runtime.to_string_lossy().into_owned());
-    }
-    args.push(file_runtime_path.to_string_lossy().into_owned());
-    args.push(asm_path.to_string_lossy().into_owned());
-    args.push("-o".to_string());
-    args.push(output_path.to_string_lossy().into_owned());
-    args.push("-lm".to_string());
-    if with_gtk && runtime_path.is_some() {
-        args.extend(gtk_link_args());
-    }
 
-    let output = Command::new(&cc_prog)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("Failed to invoke linker '{}': {}", cc, e))?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    // GTK is optional: a link failure mentioning GTK means this machine
-    // cannot link the windowed backend, so retry headless-only.
-    if with_gtk
-        && runtime_path.is_some()
-        && (stderr.contains("gtk")
-            || stderr.contains("gdk")
-            || stderr.contains("pango")
-            || stderr.contains("cannot find -l"))
-    {
-        return link_attempt(
-            asm_path,
-            runtime_path,
-            file_runtime_path,
-            output_path,
-            extra_cc_args,
-            false,
-            target,
-        );
-    }
-    Err(format!(
-        "Linker failed to generate native binary.{}",
-        if stderr.trim().is_empty() {
-            String::new()
+    // Leading arguments for compiling one input to an object. The
+    // macOS driver arguments (`cc -target ...`) are required here;
+    // the other targets historically pass none. `-s` (strip) is a
+    // link-only flag and is filtered out of the compile phase.
+    let compile_prefix: Vec<String> = {
+        let mut prefix: Vec<String> = if target == Target::Macos || target == Target::MacosArm {
+            cc_args.clone()
         } else {
-            format!("\n{}", stderr.trim())
+            vec![]
+        };
+        if let Some(root) = &sysroot {
+            prefix.push(format!("--sysroot={}", root));
         }
-    ))
+        prefix.extend(
+            extra_cc_args
+                .iter()
+                .filter(|a| **a != "-s")
+                .map(|a| a.to_string()),
+        );
+        prefix
+    };
+    // Leading arguments for the link itself. The Linux-only hardening
+    // flags (PIE, full RELRO, noexecstack) do not apply to a Windows
+    // PE link or a macOS Mach-O link; MinGW and Zig handle their
+    // executables.
+    let link_prefix: Vec<String> = {
+        let mut prefix: Vec<String> = if target == Target::Win64 {
+            vec![]
+        } else if target == Target::Macos || target == Target::MacosArm {
+            cc_args.clone()
+        } else {
+            vec![
+                // Position-independent executable with full RELRO and an
+                // immediate binding of lazy symbols (hardening; see README).
+                "-pie".to_string(),
+                "-fPIE".to_string(),
+                "-Wl,-z,relro,-z,now,-z,noexecstack".to_string(),
+            ]
+        };
+        if let Some(root) = &sysroot {
+            prefix.push(format!("--sysroot={}", root));
+        }
+        prefix.extend(extra_cc_args.iter().map(|a| a.to_string()));
+        prefix
+    };
+
+    let run = |args: &[String]| -> Result<std::process::Output, String> {
+        Command::new(&cc_prog)
+            .args(args)
+            .output()
+            .map_err(|e| format!("Failed to invoke linker '{}': {}", cc, e))
+    };
+
+    // Assemble phase: one `cc -c` per input, in link order.
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    if let Some(runtime) = runtime_path {
+        inputs.push(runtime.to_path_buf());
+    }
+    inputs.push(file_runtime_path.to_path_buf());
+    inputs.push(asm_path.to_path_buf());
+    let objects: Vec<PathBuf> = inputs.iter().map(|input| object_path(input)).collect();
+    let cleanup_objects = |objects: &[PathBuf]| {
+        for object in objects {
+            let _ = fs::remove_file(object);
+        }
+    };
+
+    for (input, object) in inputs.iter().zip(&objects) {
+        let mut args = compile_prefix.clone();
+        args.push("-c".to_string());
+        args.push(input.to_string_lossy().into_owned());
+        args.push("-o".to_string());
+        args.push(object.to_string_lossy().into_owned());
+        report.assemble_commands.push(render_command(&cc_prog, &args));
+        match run(&args) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                cleanup_objects(&objects);
+                return Err(LinkFailure {
+                    stage: LinkStage::Assemble,
+                    message: format!(
+                        "Assembler failed to generate object file.{}",
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{}", stderr.trim())
+                        }
+                    ),
+                    report: std::mem::take(report),
+                });
+            }
+            Err(message) => {
+                cleanup_objects(&objects);
+                return Err(LinkFailure {
+                    stage: LinkStage::Assemble,
+                    message,
+                    report: std::mem::take(report),
+                });
+            }
+        }
+    }
+    on_assembled(&report.assemble_commands);
+
+    // Link phase, with the GTK fallback: a link failure mentioning
+    // GTK means this machine cannot link the windowed backend, so
+    // recompile the UI runtime headless and relink without GTK.
+    let mut with_gtk = runtime_path.is_some();
+    loop {
+        let mut args = link_prefix.clone();
+        args.extend(objects.iter().map(|o| o.to_string_lossy().into_owned()));
+        args.push("-o".to_string());
+        args.push(output_path.to_string_lossy().into_owned());
+        args.push("-lm".to_string());
+        if with_gtk {
+            args.extend(gtk_link_args());
+        }
+        report.link_commands.push(render_command(&cc_prog, &args));
+        match run(&args) {
+            Ok(output) if output.status.success() => {
+                cleanup_objects(&objects);
+                return Ok(());
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                if with_gtk
+                    && (stderr.contains("gtk")
+                        || stderr.contains("gdk")
+                        || stderr.contains("pango")
+                        || stderr.contains("cannot find -l"))
+                {
+                    with_gtk = false;
+                    // Recompile only the UI runtime, headless.
+                    let runtime = runtime_path.expect("with_gtk implies a UI runtime");
+                    let object = object_path(runtime);
+                    let mut args = compile_prefix.clone();
+                    args.push("-DNEXA_UI_NO_GTK".to_string());
+                    args.push("-c".to_string());
+                    args.push(runtime.to_string_lossy().into_owned());
+                    args.push("-o".to_string());
+                    args.push(object.to_string_lossy().into_owned());
+                    report.assemble_commands.push(render_command(&cc_prog, &args));
+                    match run(&args) {
+                        Ok(output) if output.status.success() => continue,
+                        Ok(output) => {
+                            let stderr =
+                                String::from_utf8_lossy(&output.stderr).into_owned();
+                            cleanup_objects(&objects);
+                            return Err(LinkFailure {
+                                stage: LinkStage::Assemble,
+                                message: format!(
+                                    "Assembler failed to generate object file.{}",
+                                    if stderr.trim().is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!("\n{}", stderr.trim())
+                                    }
+                                ),
+                                report: std::mem::take(report),
+                            });
+                        }
+                        Err(message) => {
+                            cleanup_objects(&objects);
+                            return Err(LinkFailure {
+                                stage: LinkStage::Assemble,
+                                message,
+                                report: std::mem::take(report),
+                            });
+                        }
+                    }
+                }
+                cleanup_objects(&objects);
+                return Err(LinkFailure {
+                    stage: LinkStage::Link,
+                    message: format!(
+                        "Linker failed to generate native binary.{}",
+                        if stderr.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{}", stderr.trim())
+                        }
+                    ),
+                    report: std::mem::take(report),
+                });
+            }
+            Err(message) => {
+                cleanup_objects(&objects);
+                return Err(LinkFailure {
+                    stage: LinkStage::Link,
+                    message,
+                    report: std::mem::take(report),
+                });
+            }
+        }
+    }
 }
 
 /// Link arguments for GTK 3. The runtime library is usually present

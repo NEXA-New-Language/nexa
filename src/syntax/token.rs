@@ -21,6 +21,9 @@ pub enum TokenKind {
     Else,
     While,
     Repeat,
+    For,
+    Break,
+    Continue,
     Return,
 
     // NEXA UI 1.0 (see NEXA UI Language Specification 1.0, section 7).

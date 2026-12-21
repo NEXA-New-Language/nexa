@@ -13,9 +13,12 @@ fn print_usage() {
     println!("  build            Compile NEXA project into native machine code (debug)");
     println!("  build --release  Compile with full optimizations (release)");
     println!("  build --target <triple>  Cross-compile for another target");
+    println!("  build --verbose  Show everything the build does (signatures, imports,");
+    println!("                   instruction counts, retain/release, link commands)");
     println!("  run              Build and execute native binary");
     println!("  run --release    Build and execute release binary");
     println!("  run --target <triple>    Build for another target (foreign binaries cannot run here)");
+    println!("  run --verbose    Build with the full build log, then execute");
     println!("  check            Analyze syntax and semantics without building binary");
     println!("  lint             Report advisory warnings (unused code, shadowing)");
     println!("  test             Execute all tests in tests/");
@@ -56,7 +59,7 @@ fn strip_target_flag(args: &[String]) -> Vec<String> {
     while i < args.len() {
         if args[i] == "--target" {
             i += 2;
-        } else if args[i].starts_with("--target=") {
+        } else if args[i].starts_with("--target=") || args[i] == "--verbose" {
             i += 1;
         } else {
             out.push(args[i].clone());
@@ -143,14 +146,14 @@ fn main() {
         "init" => CliHandler::handle_init(),
         "build" => {
             let release = args.iter().any(|a| a == "--release");
-            CliHandler::handle_build(release, target_flag(&args))
+            CliHandler::handle_build(release, target_flag(&args), args.iter().any(|a| a == "--verbose"))
         }
         "run" => {
             let release = args.iter().any(|a| a == "--release");
             if args.len() >= 3 && args[2].ends_with(".nexa") {
                 run_single_file(&args[2], &args[3..], target_flag(&args));
             }
-            CliHandler::handle_run(release, target_flag(&args))
+            CliHandler::handle_run(release, target_flag(&args), args.iter().any(|a| a == "--verbose"))
         }
         "check" => CliHandler::handle_check(),
         "lint" => CliHandler::handle_lint(),

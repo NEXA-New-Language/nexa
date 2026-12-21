@@ -262,6 +262,25 @@ impl Linter {
                 self.walk_expr(count);
                 self.walk_block(body);
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_expr(iterable);
+                self.push_scope();
+                self.declare(item, DeclKind::Variable);
+                if let Some(index) = index {
+                    self.declare(index, DeclKind::Variable);
+                }
+                for stmt in &body.statements {
+                    self.walk_stmt(stmt);
+                }
+                self.pop_scope();
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 // A variable returned by an action counts as used.
                 if let Some(expr) = value {
@@ -283,7 +302,7 @@ impl Linter {
                 self.walk_expr(right);
             }
             Expr::Call { callee, args, .. } => {
-                if callee.name != "print" && callee.name != "assert" && callee.name != "len" && callee.name != "append" && callee.name != "remove_at" && callee.name != "save_text" && callee.name != "load_text" && callee.name != "split" && callee.name != "now" && callee.name != "today" && callee.name != "format_datetime" && callee.name != "json_escape" && callee.name != "json_has" && callee.name != "json_get_string" && callee.name != "json_get_int" && callee.name != "json_get_float" && callee.name != "json_get_bool" && callee.name != "http_get" && callee.name != "http_post" && callee.name != "http_get_headers" && callee.name != "http_post_headers" && callee.name != "http_status" {
+                if callee.name != "print" && callee.name != "assert" && callee.name != "len" && callee.name != "append" && callee.name != "remove_at" && callee.name != "save_text" && callee.name != "load_text" && callee.name != "split" && callee.name != "now" && callee.name != "today" && callee.name != "format_datetime" && callee.name != "json_escape" && callee.name != "json_has" && callee.name != "json_get_string" && callee.name != "json_get_int" && callee.name != "json_get_float" && callee.name != "json_get_bool" && callee.name != "http_get" && callee.name != "http_post" && callee.name != "http_get_headers" && callee.name != "http_post_headers" && callee.name != "http_status" && callee.name != "substring" && callee.name != "char_at" && callee.name != "to_string" && callee.name != "parse_int" && callee.name != "parse_float" {
                     if let Some(action) = self.actions.get_mut(&callee.name) {
                         action.used = true;
                     }

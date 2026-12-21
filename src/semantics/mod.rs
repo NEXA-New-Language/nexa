@@ -15,6 +15,11 @@ pub struct AnalyzedProgram {
     pub bindings: HashMap<Span, usize>,
     pub slot_types: Vec<Type>,
     pub repeat_counters: HashMap<Span, usize>,
+    /// Hidden slots of each `for` loop, keyed by the loop's span:
+    /// the retained array being iterated and the iteration counter.
+    /// The item (and index) are ordinary bindings, found through
+    /// `bindings` like any other variable.
+    pub for_loops: HashMap<Span, ForLoopSlots>,
     /// One signature per overload of each action name, in definition order.
     pub actions: HashMap<String, Vec<ActionSignature>>,
     /// Which overload each call site resolved to (call span -> overload index).
@@ -49,6 +54,16 @@ pub struct StructDef {
 pub struct EnumDef {
     pub variants: Vec<String>,
     pub span: Span,
+}
+
+/// The hidden slots a `for` loop iterates with (see
+/// `AnalyzedProgram::for_loops`).
+#[derive(Debug, Clone, Copy)]
+pub struct ForLoopSlots {
+    /// The array being iterated, retained for the loop's duration.
+    pub array: usize,
+    /// The index of the next element to bind.
+    pub counter: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +153,11 @@ pub struct SemanticAnalyzer {
     /// is what makes `Screen.List` unambiguous next to field access.
     enums: HashMap<String, EnumDef>,
     ret_context: RetContext,
+    /// How many loops enclose the statement being analyzed. `break`
+    /// and `continue` are errors at depth 0; entering an action or a
+    /// UI handler resets it, so a loop can never be broken out of
+    /// from inside a nested function.
+    loop_depth: usize,
     /// Bindings for inference variables (`Type::Unknown(id)`), created
     /// for empty array literals and bound by unification during the
     /// main pass. Applied to every recorded type before the analyzed
@@ -165,6 +185,7 @@ impl SemanticAnalyzer {
             structs: HashMap::new(),
             enums: HashMap::new(),
             ret_context: RetContext::TopLevel,
+            loop_depth: 0,
             substitutions: HashMap::new(),
             next_unknown: 0,
             unknown_origins: Vec::new(),
@@ -280,7 +301,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" || name.name == "substring" || name.name == "char_at" || name.name == "to_string" || name.name == "parse_int" || name.name == "parse_float" {
                     return (
                         None,
                         vec![self.error(
@@ -323,6 +344,7 @@ impl SemanticAnalyzer {
             bindings: HashMap::new(),
             slot_types: Vec::new(),
             repeat_counters: HashMap::new(),
+            for_loops: HashMap::new(),
             actions: self.actions.clone(),
             call_targets: self.call_targets.clone(),
             state_slots: HashSet::new(),
@@ -336,10 +358,12 @@ impl SemanticAnalyzer {
             self.set_source_file(program, i);
             let scope_depth = self.scopes.len();
             let ret_context = self.ret_context.clone();
+            let loop_depth = self.loop_depth;
             if let Err(diag) = self.analyze_stmt(stmt) {
                 errors.push(diag);
                 self.scopes.truncate(scope_depth);
                 self.ret_context = ret_context;
+                self.loop_depth = loop_depth;
             }
         }
 
@@ -1204,6 +1228,7 @@ impl SemanticAnalyzer {
                     &mut self.ret_context,
                     RetContext::Action(signature.ret.clone()),
                 );
+                let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                 self.push_scope();
                 for (param, ty) in params.iter().zip(signature.params.iter()) {
                     self.declare(param, ty.clone(), true, param.span)?;
@@ -1213,6 +1238,7 @@ impl SemanticAnalyzer {
                 }
                 self.pop_scope();
                 self.ret_context = prev_context;
+                self.loop_depth = prev_loop_depth;
                 if signature.ret != Type::Void && !block_definitely_returns(body) {
                     return Err(self.error(
                         name.span,
@@ -1304,7 +1330,10 @@ impl SemanticAnalyzer {
             } => {
                 let condition_type = self.analyze_expr(condition)?;
                 self.require_type(&condition_type, &Type::Bool, condition.span())?;
-                self.analyze_block(body)?;
+                self.loop_depth += 1;
+                let result = self.analyze_block(body);
+                self.loop_depth -= 1;
+                result?;
             }
             Stmt::Repeat { count, body, span } => {
                 let count_type = self.analyze_expr(count)?;
@@ -1315,7 +1344,107 @@ impl SemanticAnalyzer {
                     .unwrap()
                     .repeat_counters
                     .insert(*span, slot);
-                self.analyze_block(body)?;
+                self.loop_depth += 1;
+                let result = self.analyze_block(body);
+                self.loop_depth -= 1;
+                result?;
+            }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                span,
+            } => {
+                // The iterable is evaluated once and retained by the
+                // loop, so appending to (or rebinding) the array
+                // variable inside the body does not change what is
+                // iterated: `append` is copy-on-write on a shared
+                // array, and the loop holds a share. Element writes
+                // and `remove_at` act on the shared array itself and
+                // are visible to later iterations.
+                let iterable_type = self.analyze_expr(iterable)?;
+                let elem_ty = match self.apply(&iterable_type) {
+                    Type::Array(elem) => *elem,
+                    Type::Unknown(_) => {
+                        // A still-empty array literal: defer the
+                        // element check like indexing does, so a
+                        // later append can pin the element type.
+                        let result = self.fresh_derived_unknown();
+                        self.deferred_checks.push(DeferredCheck::Index {
+                            base: iterable_type.clone(),
+                            result: result.clone(),
+                            span: iterable.span(),
+                        });
+                        result
+                    }
+                    Type::String => {
+                        return Err(self.error(
+                            iterable.span(),
+                            "for cannot iterate over a String.",
+                            Some(
+                                "Iterate over an array, e.g. for x in xs { ... }. For text, split it into parts first, or walk it with a while loop."
+                                    .into(),
+                            ),
+                        ));
+                    }
+                    other => {
+                        return Err(self.error(
+                            iterable.span(),
+                            format!("for expects an array, found {:?}.", other),
+                            Some("Write for item in items { ... } with an array after 'in'.".into()),
+                        ));
+                    }
+                };
+                let array_slot = self.new_slot(iterable_type);
+                let counter_slot = self.new_slot(Type::Int);
+                self.analyzed.as_mut().unwrap().for_loops.insert(
+                    *span,
+                    ForLoopSlots {
+                        array: array_slot,
+                        counter: counter_slot,
+                    },
+                );
+                // The item (and index) live in the body scope and are
+                // immutable, like `let`: assigning to them does not
+                // write back into the array. Like every NEXA binding
+                // they cannot shadow an existing name.
+                self.push_scope();
+                let declared = self.declare(item, elem_ty, false, item.span).and_then(|()| {
+                    match index {
+                        Some(index) => self.declare(index, Type::Int, false, index.span),
+                        None => Ok(()),
+                    }
+                });
+                let result = declared.and_then(|()| {
+                    self.loop_depth += 1;
+                    let result = body
+                        .statements
+                        .iter()
+                        .try_for_each(|stmt| self.analyze_stmt(stmt));
+                    self.loop_depth -= 1;
+                    result
+                });
+                self.pop_scope();
+                result?;
+            }
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    return Err(self.error(
+                        *span,
+                        "break outside of a loop.",
+                        Some("break only works inside a while, repeat or for loop.".into()),
+                    ));
+                }
+            }
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    return Err(self.error(
+                        *span,
+                        "continue outside of a loop.",
+                        Some("continue only works inside a while, repeat or for loop.".into()),
+                    ));
+                }
             }
             Stmt::UiApp { app, .. } => {
                 self.analyze_ui_app(app)?;
@@ -2058,6 +2187,7 @@ impl SemanticAnalyzer {
         param: Option<(&Ident, Type)>,
     ) -> Result<(), Diagnostic> {
         let prev_context = std::mem::replace(&mut self.ret_context, RetContext::Handler);
+        let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         self.push_scope();
         if let Some((name, ty)) = param {
             self.declare(name, ty, true, name.span)?;
@@ -2067,6 +2197,7 @@ impl SemanticAnalyzer {
         }
         self.pop_scope();
         self.ret_context = prev_context;
+        self.loop_depth = prev_loop_depth;
         Ok(())
     }
 
@@ -2124,6 +2255,115 @@ impl SemanticAnalyzer {
                     None,
                 )
             })
+    }
+
+    /// Foundation builtins: substring/char_at/to_string/parse_int/
+    /// parse_float. Kept out of `analyze_expr` on purpose: that
+    /// function recurses once per syntax-tree level, so locals added
+    /// there grow every frame of a deep expression and overflow the
+    /// compiler stack on a few-thousand-term chain (the
+    /// five_thousand_term_expression regression test).
+    #[inline(never)]
+    fn analyze_foundation_builtin(
+        &mut self,
+        callee: &Ident,
+        args: &[Expr],
+        span: &Span,
+    ) -> Result<Type, Diagnostic> {
+        // Foundation builtins (src/file_runtime.c).
+        // substring(s, start, length) and char_at(s, i) work
+        // in bytes, like len(s): indices count bytes, so a
+        // multibyte character is several positions and a
+        // slice can split it. Both clamp instead of
+        // trapping: an out-of-range start/index or a
+        // non-positive length reads as "" (absence is a
+        // value, like load_text/json_get_*), and a length
+        // running past the end is truncated. Negative
+        // indices do not count from the end.
+        // to_string(x) renders Int/Float/Bool exactly as
+        // print does (Float keeps its ".0").
+        // parse_int/parse_float accept surrounding
+        // whitespace and a sign, and require the whole
+        // remaining text to be one number: anything else
+        // (empty, trailing garbage, "inf"/"nan") reads as
+        // 0 / 0.0, again like json_get_*. An Int overflow
+        // clamps to the Int range. There is no Option yet
+        // to report failure with; that arrives with enum
+        // slice 2.
+        let (params, ret, example): (Vec<Type>, Type, &str) =
+            match callee.name.as_str() {
+                "substring" => (
+                    vec![Type::String, Type::Int, Type::Int],
+                    Type::String,
+                    "substring(text, 0, 3)",
+                ),
+                "char_at" => (
+                    vec![Type::String, Type::Int],
+                    Type::String,
+                    "char_at(text, 0)",
+                ),
+                "parse_int" => {
+                    (vec![Type::String], Type::Int, "parse_int(text)")
+                }
+                "parse_float" => {
+                    (vec![Type::String], Type::Float, "parse_float(text)")
+                }
+                // to_string: checked separately below.
+                _ => (vec![], Type::String, "to_string(42)"),
+            };
+        Ok(
+            if callee.name == "to_string" {
+                if args.len() != 1 {
+                    return Err(self.error(
+                        *span,
+                        "to_string() requires exactly one argument.",
+                        Some("Example: to_string(42)".into()),
+                    ));
+                }
+                let argument_type = self.analyze_expr(&args[0])?;
+                match self.apply(&argument_type) {
+                    Type::Int | Type::Float | Type::Bool => {}
+                    Type::Unknown(_) => {
+                        self.deferred_checks.push(DeferredCheck::OneOf {
+                            ty: argument_type.clone(),
+                            allowed: vec![Type::Int, Type::Float, Type::Bool],
+                            span: args[0].span(),
+                            message: "to_string() requires an Int, Float or Bool."
+                                .into(),
+                        });
+                    }
+                    other => {
+                        return Err(self.error(
+                            args[0].span(),
+                            format!(
+                                "to_string() requires an Int, Float or Bool, found {:?}.",
+                                other
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                Type::String
+            } else {
+                if args.len() != params.len() {
+                    return Err(self.error(
+                        *span,
+                        format!(
+                            "{}() requires exactly {} argument{}.",
+                            callee.name,
+                            params.len(),
+                            if params.len() == 1 { "" } else { "s" }
+                        ),
+                        Some(format!("Example: {}", example)),
+                    ));
+                }
+                for (arg, ty) in args.iter().zip(params.iter()) {
+                    let arg_type = self.analyze_expr(arg)?;
+                    self.require_type(&arg_type, ty, arg.span())?;
+                }
+                ret
+            },
+        )
     }
 
     fn analyze_expr(&mut self, expr: &Expr) -> Result<Type, Diagnostic> {
@@ -2538,6 +2778,11 @@ impl SemanticAnalyzer {
                     let sep_type = self.analyze_expr(&args[1])?;
                     self.require_type(&sep_type, &Type::String, args[1].span())?;
                     Type::Array(Box::new(Type::String))
+                } else if matches!(
+                    callee.name.as_str(),
+                    "substring" | "char_at" | "to_string" | "parse_int" | "parse_float"
+                ) {
+                    self.analyze_foundation_builtin(callee, args, span)?
                 } else if matches!(
                     callee.name.as_str(),
                     "now"
@@ -3606,8 +3851,18 @@ impl<'a> InferCtx<'a> {
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
                 self.walk_expr(value);
-                if let Some(t) = self.simple_type(value) {
-                    self.scope.insert(name.name.clone(), t);
+                match self.simple_type(value) {
+                    Some(t) => {
+                        self.scope.insert(name.name.clone(), t);
+                    }
+                    None => {
+                        // The local's type is not simple-known, but it
+                        // still shadows a top-level variable of the
+                        // same name: without this, `var s = delta /
+                        // maxv` inside an action read the top-level
+                        // `s` ([Int]) and poisoned overload choice.
+                        self.scope.remove(&name.name);
+                    }
                 }
             }
             Stmt::Assign { target, value, .. } => {
@@ -3691,6 +3946,33 @@ impl<'a> InferCtx<'a> {
                     self.walk_stmt(s);
                 }
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                self.walk_expr(iterable);
+                // Iterating a parameter pins it as an array, like
+                // indexing it does; the item then has the element
+                // type when that is already known.
+                if let Expr::Variable { name } = iterable {
+                    if let Some(id) = self.param_id(&name.name) {
+                        self.solver.mark_array(id);
+                    }
+                }
+                if let Some(Type::Array(elem)) = self.simple_type(iterable) {
+                    self.scope.insert(item.name.clone(), *elem);
+                }
+                if let Some(index) = index {
+                    self.scope.insert(index.name.clone(), Type::Int);
+                }
+                for s in &body.statements {
+                    self.walk_stmt(s);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value, .. } => {
                 // A return expression constrains the parameters it uses, just
                 // like any other expression (e.g. `return a + b`).
@@ -3924,7 +4206,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
                     // append/remove_at on a parameter pin it as an
                     // array (of the appended value's type), so an
                     // action that only appends to its parameter still
@@ -3951,6 +4233,27 @@ impl<'a> InferCtx<'a> {
                                     Type::String
                                 };
                                 self.solver.constrain(id, ty, arg.span());
+                            }
+                        }
+                    }
+                    // The fixed-signature foundation builtins pin a
+                    // parameter passed straight to them (substring's
+                    // text is a String, its start/length are Ints, and
+                    // so on), so a wrapper action still gets a
+                    // signature. to_string accepts Int/Float/Bool, so
+                    // it pins nothing.
+                    let foundation_params: &[Type] = match callee.name.as_str() {
+                        "substring" => &[Type::String, Type::Int, Type::Int],
+                        "char_at" => &[Type::String, Type::Int],
+                        "parse_int" | "parse_float" => &[Type::String],
+                        _ => &[],
+                    };
+                    for (i, ty) in foundation_params.iter().enumerate() {
+                        if let Some(arg) = args.get(i) {
+                            if let Some(id) =
+                                variable_param(arg).and_then(|n| self.param_id(n))
+                            {
+                                self.solver.constrain(id, ty.clone(), arg.span());
                             }
                         }
                     }
@@ -4386,13 +4689,14 @@ impl<'a> InferCtx<'a> {
                 _ => None,
             },
             Expr::Call { callee, .. } => match callee.name.as_str() {
-                "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+                "len" | "now" | "json_get_int" | "http_status" | "parse_int" => Some(Type::Int),
                 "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
-                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers"
+                | "substring" | "char_at" | "to_string" => {
                     Some(Type::String)
                 }
                 "json_has" | "json_get_bool" => Some(Type::Bool),
-                "json_get_float" => Some(Type::Float),
+                "json_get_float" | "parse_float" => Some(Type::Float),
                 "split" => Some(Type::Array(Box::new(Type::String))),
                 _ => None,
             },
@@ -4507,6 +4811,23 @@ fn simple_action_returns(
                     Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
                         scan(&body.statements, scope, structs, enums, found, ok);
                     }
+                    Stmt::For {
+                        item,
+                        index,
+                        iterable,
+                        body,
+                        ..
+                    } => {
+                        if let Some(Type::Array(elem)) =
+                            simple_expr_type(iterable, scope, structs, enums)
+                        {
+                            scope.insert(item.name.clone(), *elem);
+                        }
+                        if let Some(index) = index {
+                            scope.insert(index.name.clone(), Type::Int);
+                        }
+                        scan(&body.statements, scope, structs, enums, found, ok);
+                    }
                     Stmt::Match { arms, .. } => {
                         for arm in arms {
                             scan(&arm.body.statements, scope, structs, enums, found, ok);
@@ -4601,13 +4922,14 @@ fn simple_expr_type(
             _ => None,
         },
         Expr::Call { callee, .. } => match callee.name.as_str() {
-            "len" | "now" | "json_get_int" | "http_status" => Some(Type::Int),
+            "len" | "now" | "json_get_int" | "http_status" | "parse_int" => Some(Type::Int),
             "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string"
-                | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => {
+            | "http_get" | "http_post" | "http_get_headers" | "http_post_headers"
+            | "substring" | "char_at" | "to_string" => {
                 Some(Type::String)
             }
             "json_has" | "json_get_bool" => Some(Type::Bool),
-            "json_get_float" => Some(Type::Float),
+            "json_get_float" | "parse_float" => Some(Type::Float),
             "split" => Some(Type::Array(Box::new(Type::String))),
             _ => None,
         },
@@ -4676,6 +4998,11 @@ fn is_builtin_action(name: &str) -> bool {
             | "http_get_headers"
             | "http_post_headers"
             | "http_status"
+            | "substring"
+            | "char_at"
+            | "to_string"
+            | "parse_int"
+            | "parse_float"
     )
 }
 
@@ -4773,7 +5100,17 @@ fn infer_top_scope_for_returns(
             _ => continue,
         };
         if let Some(ty) = infer_expr_type(
-            value, "__top", 0, &[], solver, &scope, &scope, ret, resolved, structs, enums,
+            value,
+            "__top",
+            0,
+            &[],
+            solver,
+            &HashMap::new(),
+            &scope,
+            ret,
+            resolved,
+            structs,
+            enums,
         ) {
             scope.insert(name.name.clone(), ty);
         }
@@ -4792,7 +5129,9 @@ fn infer_expr_type(
     overload: usize,
     params: &[Ident],
     solver: &Inference,
-    scope: &HashMap<String, Type>,
+    // Local scope: a name maps to None when a local shadows a
+    // top-level variable but its type is not known yet.
+    scope: &HashMap<String, Option<Type>>,
     top_scope: &HashMap<String, Type>,
     ret: &HashMap<(String, usize), Option<Type>>,
     resolved: &HashMap<Span, usize>,
@@ -4810,10 +5149,10 @@ fn infer_expr_type(
             if let Some(index) = params.iter().position(|p| p.name == name.name) {
                 return Some(solver.param_type(action, overload, index));
             }
-            scope
-                .get(&name.name)
-                .or_else(|| top_scope.get(&name.name))
-                .cloned()
+            match scope.get(&name.name) {
+                Some(local) => local.clone(),
+                None => top_scope.get(&name.name).cloned(),
+            }
         }
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => Some(Type::Bool),
@@ -4852,7 +5191,7 @@ fn infer_expr_type(
             if callee.name == "print" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" {
                 return Some(Type::Void);
             }
-            if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" {
+            if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" || callee.name == "parse_int" {
                 return Some(Type::Int);
             }
             if callee.name == "load_text"
@@ -4864,13 +5203,16 @@ fn infer_expr_type(
                 || callee.name == "http_post"
                 || callee.name == "http_get_headers"
                 || callee.name == "http_post_headers"
+                || callee.name == "substring"
+                || callee.name == "char_at"
+                || callee.name == "to_string"
             {
                 return Some(Type::String);
             }
             if callee.name == "json_has" || callee.name == "json_get_bool" {
                 return Some(Type::Bool);
             }
-            if callee.name == "json_get_float" {
+            if callee.name == "json_get_float" || callee.name == "parse_float" {
                 return Some(Type::Float);
             }
             if callee.name == "split" {
@@ -4954,7 +5296,7 @@ struct RetInferCtx<'a> {
     structs: &'a HashMap<String, StructDef>,
     enums: &'a HashMap<String, EnumDef>,
     top_scope: &'a HashMap<String, Type>,
-    scope: HashMap<String, Type>,
+    scope: HashMap<String, Option<Type>>,
     changed: bool,
 }
 
@@ -4964,9 +5306,11 @@ impl<'a> RetInferCtx<'a> {
             Stmt::Let { name, value, .. }
             | Stmt::Var { name, value, .. }
             | Stmt::Const { name, value, .. } => {
-                if let Some(ty) = self.expr_type(value) {
-                    self.scope.insert(name.name.clone(), ty);
-                }
+                // Record the local even when its type is unknown
+                // (None): it shadows a top-level variable of the
+                // same name for return-type inference.
+                let ty = self.expr_type(value);
+                self.scope.insert(name.name.clone(), ty);
             }
             Stmt::Assign { .. } => {
                 // An assignment cannot change a variable's type (the
@@ -5004,6 +5348,24 @@ impl<'a> RetInferCtx<'a> {
                     self.walk_stmt(s)?;
                 }
             }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                ..
+            } => {
+                if let Some(Type::Array(elem)) = self.expr_type(iterable) {
+                    self.scope.insert(item.name.clone(), Some(*elem));
+                }
+                if let Some(index) = index {
+                    self.scope.insert(index.name.clone(), Some(Type::Int));
+                }
+                for s in &body.statements {
+                    self.walk_stmt(s)?;
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Match { arms, .. } => {
                 for arm in arms {
                     for s in &arm.body.statements {
@@ -5117,6 +5479,11 @@ const BUILTIN_ACTIONS: &[&str] = &[
     "http_get_headers",
     "http_post_headers",
     "http_status",
+    "substring",
+    "char_at",
+    "to_string",
+    "parse_int",
+    "parse_float",
 ];
 
 /// The known name closest to `name` by edit distance, when it is close

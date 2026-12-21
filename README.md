@@ -110,6 +110,7 @@ nexa lint
 nexa build
 nexa build --release
 nexa build --target aarch64-apple-darwin
+nexa build --verbose   # show everything the build does, stage by stage
 nexa run
 nexa test
 nexa add math
@@ -144,8 +145,10 @@ The native backend supports the existing NEXA grammar:
 - Boolean logic: `and`, `or`, `not` (the lexer also accepts `&&`, `||`, `!`).
 - String concatenation with `+` and content-based string equality.
 - `if` / `else` / `else if`.
-- `while` loops.
+- `while` loops, with `break` / `continue` in any loop.
 - `repeat <integer-expression> { ... }` loops.
+- `for item in items { ... }` loops over an array, with an optional
+  index: `for item, i in items { ... }`.
 - Top-level `action name(params) { ... }` declarations and calls.
 - Built-in `print(value)` for integers, floats, strings, and booleans.
 - Built-in `assert(condition)`; a failed assertion prints
@@ -394,6 +397,15 @@ action sum(arr) {
 print(sum(scores))  // 149
 ```
 
+`for` iterates an array (not a string): the iterable is evaluated
+once, and the item (and optional index) are immutable bindings scoped
+to the body. Appending to or rebinding the array variable inside the
+body does not change what is iterated; element writes and
+`remove_at` act on the shared array and are visible to later
+iterations. `break` leaves the innermost loop and `continue` jumps
+to its next iteration; both work in `while`, `repeat` and `for`, and
+are compile errors outside a loop.
+
 An array is a heap value with a length header, so `let b = a` aliases the
 same elements (like a struct): writing through one name is visible
 through the other. Arrays cannot be printed or compared with `==`; print
@@ -493,6 +505,16 @@ native UI runtime (`src/ui/runtime.c`), not HTML/CSS/JS and not a browser:
 
 Beyond `print` / `assert` / `len` / `append` / `split`:
 
+- **Strings and conversions:** `substring(s, start, length)` and
+  `char_at(s, i)` (a 1-byte `String`; there is no Char type) index
+  bytes, like `len(s)`, and clamp instead of trapping — out of range
+  reads as `""`, a length past the end is truncated, and negative
+  indices do not count from the end. `to_string(x)` renders an
+  `Int` / `Float` / `Bool` exactly as `print` does.
+  `parse_int(s)` / `parse_float(s)` accept surrounding whitespace
+  and a sign and require the whole text to be one number; anything
+  else reads as `0` / `0.0` (there is no `Option` yet), and an `Int`
+  overflow clamps to the `Int` range.
 - **Files:** `save_text(path, text)`, `load_text(path)` (missing file
   reads as `""`; paths are not sandboxed).
 - **datetime:** `now()` (Unix seconds), `today()` and
@@ -526,7 +548,7 @@ Beyond `print` / `assert` / `len` / `append` / `split`:
 - Packages need `git` on your machine, exact versions only, and index
   trust rests on PR review. `save_text` / `load_text` paths are not
   sandboxed.
-- No enums/pattern matching, generics, break/continue, or map type yet
+- No generics or map type yet
   — see the [roadmap](https://github.com/orgs/NEXA-New-Language/projects/1).
 
 ## Native runtime behavior

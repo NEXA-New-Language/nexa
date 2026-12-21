@@ -1,3 +1,4 @@
+pub mod build_log;
 pub mod builder;
 pub mod git;
 pub mod index;

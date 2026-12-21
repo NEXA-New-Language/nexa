@@ -1,4 +1,5 @@
-/* NEXA file runtime: save_text / load_text / split builtins (UI 1.6).
+/* NEXA file runtime: save_text / load_text / split and the other
+ * language-level builtins (datetime, JSON, HTTP, foundation).
  *
  * Linked into every generated program (UI or not), because these are
  * language-level builtins. Paths are used exactly as the program gives
@@ -178,6 +179,167 @@ char **__nexa_split(const char *text, const char *sep) {
     }
     items[i] = nexa_make_string(start, strlen(start));
     return items;
+}
+
+/* ------------------------------------------------------------------ */
+/* foundation builtins: substring / char_at / to_string / parse_int /  */
+/* parse_float                                                         */
+/*                                                                     */
+/* Strings are byte strings (len(s) counts bytes, NUL-terminated), so  */
+/* substring/char_at index bytes: a multibyte UTF-8 character is       */
+/* several positions and a slice can split it. Both clamp instead of   */
+/* trapping -- out of range reads as "", a length past the end is      */
+/* truncated, negative indices do not count from the end -- the same   */
+/* "absence is a value" rule as load_text/json_get_*.                  */
+/*                                                                     */
+/* to_string renders Int/Float/Bool exactly as print does. The Float   */
+/* variant takes the double's bits in an int64 (the code generators    */
+/* pass every builtin argument in an integer register), mirroring      */
+/* json_get_float returning its bits the same way.                     */
+/*                                                                     */
+/* parse_int/parse_float accept surrounding whitespace and a sign and  */
+/* require the whole remaining text to be one number; anything else    */
+/* (empty, trailing garbage, "inf"/"nan") reads as 0 / 0.0. There is   */
+/* no Option yet to report failure with. An Int overflow clamps to     */
+/* the Int range; a Float overflow is inf, underflow is 0.0.           */
+/* ------------------------------------------------------------------ */
+
+char *__nexa_substring(const char *s, int64_t start, int64_t length) {
+    int64_t len = (int64_t)strlen(s);
+    if (start < 0) start = 0;
+    if (start > len) start = len;
+    if (length < 0) length = 0;
+    if (length > len - start) length = len - start;
+    return nexa_make_string(s + start, (size_t)length);
+}
+
+/* char_at(s, i) -> String: the single byte at i as a 1-byte string,
+ * or "" when i is out of range. There is no Char type. */
+char *__nexa_char_at(const char *s, int64_t index) {
+    int64_t len = (int64_t)strlen(s);
+    if (index < 0 || index >= len) {
+        return nexa_make_string("", 0);
+    }
+    return nexa_make_string(s + index, 1);
+}
+
+char *__nexa_to_string_int(int64_t value) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%lld", (long long)value);
+    if (n < 0) return nexa_make_string("", 0);
+    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    return nexa_make_string(buf, (size_t)n);
+}
+
+char *__nexa_to_string_bool(int64_t value) {
+    return value ? nexa_make_string("true", 4) : nexa_make_string("false", 5);
+}
+
+char *__nexa_to_string_float(int64_t bits) {
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    /* Same formatting as __nexa_format_float in the code generators
+     * (which print uses): %.17g, then ".0" when the text has no '.',
+     * exponent or nan/inf marker, so 4.0 reads as "4.0" not "4". */
+    char buf[40];
+    int n = snprintf(buf, sizeof(buf), "%.17g", value);
+    if (n < 0) return nexa_make_string("", 0);
+    if (n > 37) n = 37;
+    int has_marker = 0;
+    for (int i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'i') {
+            has_marker = 1;
+            break;
+        }
+    }
+    if (!has_marker) {
+        buf[n] = '.';
+        buf[n + 1] = '0';
+        n += 2;
+    }
+    return nexa_make_string(buf, (size_t)n);
+}
+
+static int nexa_is_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' ||
+           c == '\f';
+}
+
+int64_t __nexa_parse_int(const char *s) {
+    const char *p = s;
+    while (nexa_is_space(*p)) p++;
+    int negative = 0;
+    if (*p == '+' || *p == '-') {
+        negative = (*p == '-');
+        p++;
+    }
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t limit = negative ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX;
+    uint64_t acc = 0;
+    int overflow = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (!overflow) {
+            if (acc > (limit - digit) / 10) {
+                overflow = 1;
+            } else {
+                acc = acc * 10 + digit;
+            }
+        }
+        p++;
+    }
+    while (nexa_is_space(*p)) p++;
+    if (*p != '\0') return 0;
+    if (overflow) return negative ? INT64_MIN : INT64_MAX;
+    if (negative) {
+        if (acc == (uint64_t)INT64_MAX + 1) return INT64_MIN;
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+/* Returns the double's bits in an int64, like __nexa_json_get_float. */
+int64_t __nexa_parse_float(const char *s) {
+    const char *p = s;
+    while (nexa_is_space(*p)) p++;
+    const char *start = p;
+    if (*p == '+' || *p == '-') p++;
+    int digits = 0;
+    while (*p >= '0' && *p <= '9') {
+        p++;
+        digits++;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            p++;
+            digits++;
+        }
+    }
+    if (digits == 0) return 0;
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        int exp_digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            p++;
+            exp_digits++;
+        }
+        if (exp_digits == 0) return 0;
+    }
+    const char *end = p;
+    while (nexa_is_space(*p)) p++;
+    if (*p != '\0') return 0;
+    /* The text is one validated decimal number; strtod converts it.
+     * (No setlocale call ever happens, so the decimal point is '.'
+     * in the C locale.) Overflow yields inf, underflow 0.0. */
+    char *conv_end = NULL;
+    double value = strtod(start, &conv_end);
+    if (conv_end != end) return 0;
+    int64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return bits;
 }
 
 /* ------------------------------------------------------------------ */

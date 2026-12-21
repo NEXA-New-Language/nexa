@@ -82,6 +82,7 @@ impl AArch64CodeGen {
             current_file: String::new(),
             frame_size: 0,
             return_label: None,
+            loop_stack: Vec::new(),
             reg_alloc: &reg_alloc,
             current_int_regs: Vec::new(),
             current_float_regs: Vec::new(),
@@ -238,6 +239,7 @@ impl AArch64CodeGen {
             current_file: String::new(),
             frame_size: 0,
             return_label: None,
+            loop_stack: Vec::new(),
             reg_alloc: &reg_alloc,
             current_int_regs: Vec::new(),
             current_float_regs: Vec::new(),
@@ -620,6 +622,10 @@ struct GenCtx<'a> {
     /// (an action or a UI handler). `return` jumps here; None at the top
     /// level, where `return` is rejected by semantic analysis.
     return_label: Option<String>,
+    /// (continue label, break label) of each enclosing loop,
+    /// innermost last. `break`/`continue` jump to the top entry;
+    /// semantic analysis guarantees one exists.
+    loop_stack: Vec<(String, String)>,
     /// Register allocation for this program (slot -> register).
     reg_alloc: &'a RegAlloc,
     /// Callee-saved integer registers this function uses, in push order
@@ -1047,6 +1053,23 @@ impl<'a> GenCtx<'a> {
         self.store_slot(out, ty, slot);
     }
 
+    /// Store a borrowed heap value (an array element loaded by a
+    /// `for` loop) into a slot: retain the incoming value, release
+    /// the slot's previous value, then store. A plain
+    /// `store_replacing` without a source expression to inspect.
+    fn store_replacing_borrowed(&self, ty: &Type, slot: usize, out: &mut String) {
+        if !ty.is_heap() {
+            self.store_slot(out, ty, slot);
+            return;
+        }
+        out.push_str("    str x0, [sp, #-16]!\n");
+        out.push_str("    ldr x0, [sp]\n    bl __nexa_retain\n");
+        self.load_ptr_slot(slot, out);
+        self.emit_release_x0(ty, out);
+        out.push_str("    ldr x0, [sp], #16\n");
+        self.store_slot(out, ty, slot);
+    }
+
     /// Whether evaluating `expr` produces a fresh heap string the caller
     /// owns (a concatenation). Literals are immortal, variables are
     /// borrowed, and a wholly constant concatenation is folded to a
@@ -1057,7 +1080,7 @@ impl<'a> GenCtx<'a> {
         }
         (matches!(expr, Expr::Binary { op: BinaryOp::Add, .. })
             && self.expr_type(expr) == Type::String)
-            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_get_string" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers")
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "load_text" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_get_string" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string")
     }
 
     /// The fresh heap value evaluating `expr` produces, if it is one the
@@ -1142,6 +1165,25 @@ impl<'a> GenCtx<'a> {
                     }
                 }
                 Stmt::While { body, .. } | Stmt::Repeat { body, .. } => {
+                    slots.extend(self.owned_slots_in_stmts(&body.statements));
+                }
+                Stmt::For {
+                    item, body, span, ..
+                } => {
+                    // The retained array and the current element are
+                    // released at function exit, like heap locals;
+                    // each iteration's store already released the
+                    // previous element.
+                    slots.push(self.analyzed.for_loops[span].array);
+                    let item_slot = self.binding(item.span);
+                    if self
+                        .analyzed
+                        .slot_types
+                        .get(item_slot)
+                        .is_some_and(|ty| ty.is_heap())
+                    {
+                        slots.push(item_slot);
+                    }
                     slots.extend(self.owned_slots_in_stmts(&body.statements));
                 }
                 Stmt::Match { arms, .. } => {
@@ -1800,6 +1842,23 @@ impl<'a> GenCtx<'a> {
                     self.slots_in_expr(count, &mut slots);
                     slots.extend(self.slots_in_stmts(&body.statements));
                 }
+                Stmt::For {
+                    item,
+                    index,
+                    iterable,
+                    body,
+                    span,
+                } => {
+                    let loop_slots = self.analyzed.for_loops[span];
+                    slots.insert(loop_slots.array);
+                    slots.insert(loop_slots.counter);
+                    slots.insert(self.binding(item.span));
+                    if let Some(index) = index {
+                        slots.insert(self.binding(index.span));
+                    }
+                    self.slots_in_expr(iterable, &mut slots);
+                    slots.extend(self.slots_in_stmts(&body.statements));
+                }
                 Stmt::Match { target, arms, .. } => {
                     self.slots_in_expr(target, &mut slots);
                     for arm in arms {
@@ -1810,6 +1869,8 @@ impl<'a> GenCtx<'a> {
                 Stmt::Import { .. }
                 | Stmt::StructDecl { .. }
                 | Stmt::EnumDecl { .. }
+                | Stmt::Break { .. }
+                | Stmt::Continue { .. }
                 | Stmt::Return { value: None, .. } => {}
             }
         }
@@ -2892,6 +2953,24 @@ impl<'a> GenCtx<'a> {
                         self.gen_expr(value, 0, out);
                         out.push_str("    bl nexa_ui_text_bool\n");
                     }
+                    Type::Enum(name, _) => {
+                        // Render `Screen.List` as text, branching on
+                        // the tag (same as print_expr_value); the
+                        // default arm would print the pointer as int.
+                        self.gen_expr(value, 0, out);
+                        let def = self.analyzed.enums[&name].clone();
+                        let done = self.label("ui_text_enum_done");
+                        for (tag, variant) in def.variants.iter().enumerate() {
+                            let next = self.label("ui_text_enum_next");
+                            let text =
+                                self.intern_string(&format!("{}.{}", name, variant));
+                            out.push_str(&format!(
+                                "    ldr x9, [x0]\n    cmp x9, #{}\n    b.ne {}\n    adrp x0, {}\n    add x0, x0, #:lo12:{}\n    bl nexa_ui_text_str\n    b {}\n{}:\n",
+                                tag, next, text, text, done, next
+                            ));
+                        }
+                        out.push_str(&format!("{}:\n", done));
+                    }
                     _ => {
                         self.gen_expr(value, 0, out);
                         out.push_str("    bl nexa_ui_text_int\n");
@@ -3295,13 +3374,16 @@ impl<'a> GenCtx<'a> {
                 let end = self.label("while_end");
                 out.push_str(&format!("{}:\n", start));
                 self.gen_branch(condition, &end, false, depth, out);
+                self.loop_stack.push((start.clone(), end.clone()));
                 for s in &body.statements {
                     self.gen_stmt(s, depth, out);
                 }
+                self.loop_stack.pop();
                 out.push_str(&format!("    b {}\n{}:\n", start, end));
             }
             Stmt::Repeat { count, body, span } => {
                 let start = self.label("repeat_start");
+                let next = self.label("repeat_next");
                 let end = self.label("repeat_end");
                 let slot = self.analyzed.repeat_counters[span];
                 let off = self.offset(slot);
@@ -3311,13 +3393,87 @@ impl<'a> GenCtx<'a> {
                 out.push_str(&format!("    ldr x0, [x29, #{}]\n", -(off as i64)));
                 out.push_str("    cmp x0, #0\n");
                 out.push_str(&format!("    b.le {}\n", end));
+                // `continue` still counts the iteration down.
+                self.loop_stack.push((next.clone(), end.clone()));
                 for s in &body.statements {
                     self.gen_stmt(s, depth, out);
                 }
+                self.loop_stack.pop();
+                out.push_str(&format!("{}:\n", next));
                 out.push_str(&format!("    ldr x9, [x29, #{}]\n", -(off as i64)));
                 out.push_str("    sub x9, x9, #1\n");
                 out.push_str(&format!("    str x9, [x29, #{}]\n", -(off as i64)));
                 out.push_str(&format!("    b {}\n{}:\n", start, end));
+            }
+            Stmt::For {
+                item,
+                index,
+                iterable,
+                body,
+                span,
+            } => {
+                // Evaluate the iterable once and retain it in the
+                // loop's array slot, so append/rebinding inside the
+                // body cannot change what is iterated (append is
+                // copy-on-write on a shared array). The length is
+                // re-read every iteration, so remove_at shrinking
+                // the shared array ends the loop instead of reading
+                // past the new end.
+                let loop_slots = self.analyzed.for_loops[span];
+                let item_slot = self.binding(item.span);
+                let elem_ty = self.analyzed.slot_types[item_slot].clone();
+                let array_ty = self.gen_expr(iterable, depth, out);
+                self.store_replacing(iterable, &array_ty, loop_slots.array, out);
+                out.push_str("    mov x0, #0\n");
+                self.store_slot(out, &Type::Int, loop_slots.counter);
+                let start = self.label("for_start");
+                let next = self.label("for_next");
+                let end = self.label("for_end");
+                out.push_str(&format!("{}:\n", start));
+                self.load_ptr_slot(loop_slots.array, out);
+                out.push_str("    mov x10, x0\n");
+                self.load_ptr_slot(loop_slots.counter, out);
+                out.push_str("    mov x9, x0\n");
+                out.push_str("    ldr x11, [x10, #-24]\n");
+                out.push_str("    cmp x9, x11\n");
+                out.push_str(&format!("    b.hs {}\n", end));
+                if elem_ty == Type::Float {
+                    out.push_str("    ldr d0, [x10, x9, lsl #3]\n");
+                } else {
+                    out.push_str("    ldr x0, [x10, x9, lsl #3]\n");
+                }
+                // The element is borrowed from the array: retain it
+                // into the item slot, releasing the previous
+                // iteration's element.
+                self.store_replacing_borrowed(&elem_ty, item_slot, out);
+                if let Some(index) = index {
+                    self.load_ptr_slot(loop_slots.counter, out);
+                    self.store_slot(out, &Type::Int, self.binding(index.span));
+                }
+                self.loop_stack.push((next.clone(), end.clone()));
+                for s in &body.statements {
+                    self.gen_stmt(s, depth, out);
+                }
+                self.loop_stack.pop();
+                out.push_str(&format!("{}:\n", next));
+                self.load_ptr_slot(loop_slots.counter, out);
+                out.push_str("    add x0, x0, #1\n");
+                self.store_slot(out, &Type::Int, loop_slots.counter);
+                out.push_str(&format!("    b {}\n{}:\n", start, end));
+            }
+            Stmt::Break { .. } => {
+                let (_, end) = self
+                    .loop_stack
+                    .last()
+                    .expect("break inside a loop (semantics)");
+                out.push_str(&format!("    b {}\n", end));
+            }
+            Stmt::Continue { .. } => {
+                let (next, _) = self
+                    .loop_stack
+                    .last()
+                    .expect("continue inside a loop (semantics)");
+                out.push_str(&format!("    b {}\n", next));
             }
             Stmt::Expr(expr) => {
                 let ty = self.gen_expr(expr, depth, out);
@@ -3896,17 +4052,19 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
-                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" {
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
                     // File builtins (src/file_runtime.c, linked into
                     // every program). Arguments are borrowed; owned
                     // temporaries are released after the call.
                     // load_text/split return a fresh owned heap value.
                     let mut temps = Vec::new();
+                    let mut arg_tys = Vec::new();
                     for (i, arg) in args.iter().enumerate() {
                         let ty = self.gen_expr(arg, depth + i, out);
                         let temp = self.temp_offset(depth + i);
                         store_temp(out, &ty, temp);
                         temps.push(temp);
+                        arg_tys.push(ty);
                     }
                     self.spill_float_regs(out);
                     if !temps.is_empty() {
@@ -3923,7 +4081,20 @@ impl<'a> GenCtx<'a> {
                         // error location as a third argument.
                         self.load_err_loc(out, *span);
                     }
-                    out.push_str(&format!("    bl __nexa_{}\n", callee.name));
+                    // to_string dispatches on its argument type to a
+                    // per-type runtime helper; a Float argument's bits
+                    // ride in the integer register like every builtin
+                    // argument (see __nexa_to_string_float).
+                    let symbol = if callee.name == "to_string" {
+                        match arg_tys[0] {
+                            Type::Float => "__nexa_to_string_float".to_string(),
+                            Type::Bool => "__nexa_to_string_bool".to_string(),
+                            _ => "__nexa_to_string_int".to_string(),
+                        }
+                    } else {
+                        format!("__nexa_{}", callee.name)
+                    };
+                    out.push_str(&format!("    bl {}\n", symbol));
                     self.reload_float_regs(out);
                     let owned: Vec<(usize, Type)> = args
                         .iter()
@@ -3947,10 +4118,10 @@ impl<'a> GenCtx<'a> {
                             out.push_str("    mov x0, #0\n");
                             Type::Void
                         }
-                        "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string" | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" => Type::String,
-                        "now" | "json_get_int" | "http_status" => Type::Int,
+                        "load_text" | "today" | "format_datetime" | "json_escape" | "json_get_string" | "http_get" | "http_post" | "http_get_headers" | "http_post_headers" | "substring" | "char_at" | "to_string" => Type::String,
+                        "now" | "json_get_int" | "http_status" | "parse_int" => Type::Int,
                         "json_has" | "json_get_bool" => Type::Bool,
-                        "json_get_float" => {
+                        "json_get_float" | "parse_float" => {
                             // The runtime returns the double's bits in
                             // x0; move them to the float register.
                             out.push_str("    fmov d0, x0\n");
@@ -4393,6 +4564,14 @@ fn max_stmt_depth(stmt: &Stmt) -> usize {
             }
             m
         }
+        Stmt::For { iterable, body, .. } => {
+            let mut m = max_expr_depth(iterable);
+            for s in &body.statements {
+                m = m.max(max_stmt_depth(s));
+            }
+            m
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => 0,
         Stmt::Action { body, .. } => {
             let mut m = 0;
             for s in &body.statements {
@@ -4634,6 +4813,14 @@ fn max_call_stmt(stmt: &Stmt) -> usize {
             }
             m
         }
+        Stmt::For { iterable, body, .. } => {
+            let mut m = max_call_expr(iterable);
+            for s in &body.statements {
+                m = m.max(max_call_stmt(s));
+            }
+            m
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => 0,
         Stmt::Action { body, .. } => {
             let mut m = 0;
             for s in &body.statements {
