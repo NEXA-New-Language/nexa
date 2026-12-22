@@ -221,3 +221,102 @@ fn string_concat_still_correct() {
     let src = "var s = \"foo\"\nvar t = \"bar\"\nprint(s + t)\nprint(s)\nprint(t)\n";
     assert_eq!(stdout("str_concat", src), "foobar\nfoo\nbar\n");
 }
+
+#[test]
+fn entry_zeroes_only_heap_frame_slots_on_every_target() {
+    // The frame is sized for the whole program, so zeroing all of it at
+    // every action entry made call cost grow with program size. Entry
+    // now zeroes only the function's own memory-resident heap slots
+    // (register-resident ones go through zero_heap_regs): no zeroing
+    // loop on any target, and a string local still gets its direct
+    // null store so its first store / exit release is a null no-op.
+    let src = r#"
+action fib(n) {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+action greet(name) {
+    var message = "hi " + name
+    return len(message)
+}
+print(fib(10))
+print(greet("nexa"))
+"#;
+    for target in [
+        nexa::Target::X86_64,
+        nexa::Target::Aarch64,
+        nexa::Target::Win64,
+        nexa::Target::Macos,
+        nexa::Target::MacosArm,
+    ] {
+        let out = nexa::compile_to_assembly_for_target("test.nexa", src, target)
+            .expect("compiles for every target");
+        assert!(
+            !out.contains("zero_frame"),
+            "no whole-frame zeroing loop for {:?}:\n{}",
+            target,
+            out
+        );
+        let direct_zero = out.contains("mov [rbp - ") && out.contains("], rax")
+            || out.contains("str xzr, [x29, #-");
+        assert!(
+            direct_zero,
+            "heap frame slot is zeroed directly for {:?}:\n{}",
+            target,
+            out
+        );
+    }
+}
+
+#[test]
+fn early_return_before_heap_locals_releases_null() {
+    // Heap locals declared after an early return are released at the
+    // exit label without ever being assigned; entry zeroing of exactly
+    // those slots is what makes that release a null no-op. Same for a
+    // heap local inside a branch that is never taken, a match payload
+    // binding, and a for-loop array/item on an empty iteration.
+    let src = r#"
+struct Point {
+    x: Int
+    y: Int
+}
+enum Bag {
+    Items([Int])
+    Empty
+}
+action pick(n) {
+    if n < 0 {
+        return "none"
+    }
+    var label = "value-" + to_string(n)
+    var xs = [n, n + 1]
+    var p = Point { x: n, y: n + 1 }
+    var bag = Bag.Items(xs)
+    var total = len(label) + p.x + p.y
+    match bag {
+        Items(items) { total = total + len(items) }
+        Empty { total = total + 100 }
+    }
+    for v in xs {
+        total = total + v
+    }
+    if n > 1000 {
+        var unused = "never" + to_string(n)
+        total = total + len(unused)
+    }
+    return to_string(total)
+}
+var i = 0
+var out = ""
+while i < 2000 {
+    out = pick(0 - 1)
+    i = i + 1
+}
+print(out)
+print(pick(3))
+print(pick(2000))
+"#;
+    assert_eq!(stdout("early_return_heap", src), "none\n23\n8023\n");
+}
