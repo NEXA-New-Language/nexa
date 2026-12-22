@@ -3,7 +3,7 @@
 NEXA is a small, statically checked language that compiles directly to native
 executables. The compiler is written in Rust and emits GNU as Intel-syntax
 assembly; there is no interpreter or bytecode VM in the execution path.
-Current release: **v1.7.0**. Targets: x86-64 Linux, ARM Linux,
+Current release: **v1.8.0**. Targets: x86-64 Linux, ARM Linux,
 Windows x86-64, Intel Mac, and Apple Silicon Mac.
 
 [Official site](https://nexa-new-language.github.io/) ·
@@ -12,30 +12,43 @@ Windows x86-64, Intel Mac, and Apple Silicon Mac.
 [Roadmap](https://github.com/orgs/NEXA-New-Language/projects/1) ·
 [Good first issues](https://github.com/NEXA-New-Language/nexa/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
-## What's new in v1.7.0
+## What's new in v1.8.0
 
-- **Packages:** git dependencies plus a curated index
-  (`nexa add math`, `nexa search`), lockfile pinning full commit SHAs.
-- **Empty-array inference:** `var xs = []` works; the element type is
-  inferred from the first `append`/assignment/use.
-- **datetime / JSON builtins:** `now()`, `today()`,
-  `format_datetime(ts)`, `json_has`, `json_get_string/int/float/bool`,
-  `json_escape`.
-- **HTTP builtins with headers:** `http_get`, `http_post`,
-  `http_status`, `http_get_headers`, `http_post_headers` (see below).
-- **Critical bug fixes:** globals touched inside actions, empty files,
-  very long expressions, and deep recursion no longer crash silently.
+- **Foundation builtins:** `substring`, `char_at`, `to_string`,
+  `parse_int` / `parse_float` (byte-indexed strings; parse failure
+  reads as `0` / `0.0`).
+- **Loops:** `break` / `continue` in any loop, and
+  `for item in items` / `for item, i in items` over arrays.
+- **Enums:** payload variants, exhaustive `match`, generic enums,
+  and built-in `Option` / `Result`.
+- **Error locations:** runtime errors report `file:line:col`, and an
+  undefined action gets a did-you-mean suggestion.
+- **Build log:** a stage summary by default; `nexa build --verbose`
+  shows everything the build does.
+- **Release hardening:** v1.8.0 is the first release with an SBOM,
+  build attestations, and Immutable Releases.
 
 ```nexa
-var xs = []
-append(xs, 42)
-print(xs[0])       // 42
-print(today())     // e.g. 2026-12-18 (local timezone)
+enum Shape {
+    Point
+    Circle(Float)
+}
 
-var api = http_get("https://jsonplaceholder.typicode.com/users/1")
-print(http_status())                  // 200
-print(json_get_string(api, "name"))   // Leanne Graham
+match Shape.Circle(2.0) {
+    Point { print("point") }
+    Circle(r) { print(r) }   // 2.0
+}
+
+for word in split("a,b,c", ",") {
+    print(word)
+}
+print(parse_int("123") + 1)  // 124
 ```
+
+Earlier releases: v1.7.0 added the package system (git dependencies
+plus a curated index, `nexa add` / `nexa search`), empty-array
+inference, datetime / JSON builtins, and HTTP builtins with headers.
+Full history: https://nexa-new-language.github.io/changelog.html
 
 ## Requirements
 
@@ -62,7 +75,7 @@ automatically. `./install.sh --from-source` always builds from source.
 Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
 Intel Mac, Apple Silicon Mac) are on the Releases page; `install.sh`
 currently only downloads the Linux x86-64 one. Pin a version with
-`NEXA_VERSION=1.7.0 ./install.sh`.
+`NEXA_VERSION=1.8.0 ./install.sh`.
 
 **From source:**
 
@@ -80,8 +93,8 @@ Push a version tag and the release workflow builds and publishes the
 prebuilt binary:
 
 ```sh
-git tag v1.7.0
-git push origin v1.7.0
+git tag v1.8.0
+git push origin v1.8.0
 ```
 
 `.github/workflows/release.yml` builds the release compiler, runs the
@@ -294,8 +307,7 @@ and the same string/array/struct heap layouts, so programs behave
 identically on Linux and Windows. The first four float variables live in
 xmm6–xmm9, which are callee-saved on Windows (unlike Linux), so they are
 never spilled around calls. The runtime helpers call the MinGW CRT
-instead of raw syscalls. UI programs target Windows x86-64 too
-(UI 1.6), but real Windows windows are not yet verified — UI is
+instead of raw syscalls. UI programs target Windows x86-64 too, but real Windows windows are not yet verified — UI is
 headless-verified only so far.
 
 Select the target with `nexa build --target x86_64-pc-windows-gnu`
@@ -331,7 +343,7 @@ Apple Silicon Macs are the fifth target (`src/codegen/macos_arm.rs`),
 selected with `nexa build --target aarch64-apple-darwin`. Like Intel
 Mac it links through Zig (`zig cc -target aarch64-macos...`, overridable
 via `NEXA_MACOS_ARM_CC`), because the Apple SDK cannot be redistributed
-for use on Linux. UI 1.6 programs target Apple Silicon as well, but
+for use on Linux. UI programs target Apple Silicon as well, but
 real Mac windows are not yet verified — headless only so far. ARM
 Windows is not a native target (x86-64 binaries run via Prism
 translation).
@@ -500,7 +512,7 @@ An imported file can also hold a UI program's helper actions: a UI program
 may contain the app and action declarations, but no other top-level
 statements. Errors name the file they live in, including imported files.
 
-## NEXA UI 1.6
+## NEXA UI
 
 A UI program is a whole program: `app("Name") { ... }` is the only
 top-level item. It declares `state` values and exactly one `Window`.
@@ -579,7 +591,7 @@ Beyond `print` / `assert` / `len` / `append` / `split`:
   `Int` / `Float` / `Bool` exactly as `print` does.
   `parse_int(s)` / `parse_float(s)` accept surrounding whitespace
   and a sign and require the whole text to be one number; anything
-  else reads as `0` / `0.0` (there is no `Option` yet), and an `Int`
+  else reads as `0` / `0.0` (failure is a value, not an error), and an `Int`
   overflow clamps to the `Int` range.
 - **Files:** `save_text(path, text)`, `load_text(path)` (missing file
   reads as `""`; paths are not sandboxed).
@@ -722,7 +734,7 @@ source into the program (see Modules (import)).
 - `src/codegen`: native assembly backends (x86-64 Linux, AArch64,
   Windows x86-64, Intel Mac, Apple Silicon Mac) and runtime helpers.
 - `src/imports.rs`: the `import` loader.
-- `src/ui`: NEXA UI 1.6 support and the native UI runtime (`runtime.c`).
+- `src/ui`: NEXA UI support and the native UI runtime (`runtime.c`).
 - `src/project`: manifest, lockfile, dependency resolution, builder, templates.
 - `src/cli`: project command handlers.
 - `examples`: UI examples (`ui_counter.nexa`, `ui_form.nexa`,
