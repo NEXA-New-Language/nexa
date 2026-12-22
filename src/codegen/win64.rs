@@ -136,7 +136,7 @@ impl Win64CodeGen {
         let main_saved_float = GenCtx::push_float_regs(&main_float_regs, &mut main_code);
         main_code.push_str("    push rbp\n    mov rbp, rsp\n");
         main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
-        ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_frame_slots(&main_slots, &mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
         main_code.push_str("    call __nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
@@ -351,7 +351,7 @@ impl Win64CodeGen {
         let main_saved_float = GenCtx::push_float_regs(&main_float_regs, &mut main_code);
         main_code.push_str("    push rbp\n    mov rbp, rsp\n");
         main_code.push_str(&format!("    sub rsp, {}\n", ctx.frame_size));
-        ctx.emit_zero_frame(&mut main_code);
+        ctx.zero_heap_frame_slots(&main_slots, &mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
         main_code.push_str("    call __nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
@@ -794,7 +794,7 @@ impl<'a> GenCtx<'a> {
         let saved_total = saved.len() + saved_float;
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
-        self.emit_zero_frame(out);
+        self.zero_heap_frame_slots(&slots, out);
         self.zero_heap_regs(&slots, out);
         let int_regs = ["rcx", "rdx", "r8", "r9"];
         let float_regs = ["xmm0", "xmm1", "xmm2", "xmm3"];
@@ -914,7 +914,7 @@ impl<'a> GenCtx<'a> {
         let saved_float = Self::push_float_regs(&float_regs_used, out);
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
-        self.emit_zero_frame(out);
+        self.zero_heap_frame_slots(&slots, out);
         self.zero_heap_regs(&slots, out);
         let mut owned_slots = Vec::new();
         if let Some((param, ty)) = &info.param {
@@ -1062,7 +1062,7 @@ impl<'a> GenCtx<'a> {
         let saved_float = Self::push_float_regs(&float_regs_used, out);
         out.push_str("    push rbp\n    mov rbp, rsp\n");
         out.push_str(&format!("    sub rsp, {}\n", self.frame_size));
-        self.emit_zero_frame(out);
+        self.zero_heap_frame_slots(&slots, out);
         self.zero_heap_regs(&slots, out);
         let elem_ty = match self.expr_type(info.items) {
             Type::Array(elem) => *elem,
@@ -2027,7 +2027,7 @@ impl<'a> GenCtx<'a> {
     /// Store the value in `rax` into a slot, releasing the heap value the
     /// slot held (if any). A borrowed heap value is retained first, so
     /// `s = s` and aliasing stay correct, and the release never frees the
-    /// value being stored. Frame slots are zero-initialized at function
+    /// value being stored. Heap frame slots are zero-initialized at function
     /// entry, and the global state array starts zeroed, so the first store
     /// releases a null pointer (a no-op).
     fn store_replacing(&self, value: &Expr, ty: &Type, slot: usize, out: &mut String) {
@@ -2859,17 +2859,42 @@ impl<'a> GenCtx<'a> {
         }
     }
 
-    /// Zero the stack frame, so a first store into a string slot releases
-    /// a null pointer instead of garbage. Uses r10/r11/rax only: the
-    /// argument registers (rcx, rdx, r8, r9, xmm0..xmm3) still hold the caller's
-    /// arguments. Must run before any parameter is stored.
-    fn emit_zero_frame(&mut self, out: &mut String) {
-        let loop_lbl = self.label("zero_frame");
-        let done_lbl = self.label("zero_frame_done");
-        out.push_str("    xor eax, eax\n    lea r10, [rsp]\n    lea r11, [rbp]\n");
-        out.push_str(&format!("{}:\n    cmp r10, r11\n    jae {}\n", loop_lbl, done_lbl));
-        out.push_str("    mov [r10], rax\n    add r10, 8\n");
-        out.push_str(&format!("    jmp {}\n{}:\n", loop_lbl, done_lbl));
+    /// Zero this function's memory-resident heap slots (String/Struct/
+    /// Array/Enum), so a first store into one releases a null pointer
+    /// instead of garbage, and the exit release of a never-assigned
+    /// local is a null no-op. Register-resident heap slots are zeroed
+    /// by `zero_heap_regs`; state slots live in the zero-initialized
+    /// global array. Everything else (Int/Float/Bool slots and the
+    /// expression temps) is always stored before it is read, so it
+    /// needs no initialization. The frame is sized for the whole
+    /// program, so zeroing all of it here made every call cost grow
+    /// with program size instead of with this function's own heap
+    /// locals. Uses rax only, which holds no argument. Must run
+    /// before any parameter is stored.
+    fn zero_heap_frame_slots(&self, slots: &HashSet<usize>, out: &mut String) {
+        let mut heap_slots: Vec<usize> = slots
+            .iter()
+            .copied()
+            .filter(|slot| {
+                self.slot_reg(*slot).is_none()
+                    && !self.is_state_slot(*slot)
+                    && self
+                        .analyzed
+                        .slot_types
+                        .get(*slot)
+                        .is_some_and(|ty| ty.is_heap())
+            })
+            .collect();
+        heap_slots.sort_unstable();
+        if heap_slots.is_empty() {
+            return;
+        }
+        out.push_str("    xor eax, eax
+");
+        for slot in heap_slots {
+            out.push_str(&format!("    mov [rbp - {}], rax
+", self.offset(slot)));
+        }
     }
 
     /// Emit a compile-time constant value (used by constant folding).

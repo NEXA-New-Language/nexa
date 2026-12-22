@@ -114,9 +114,19 @@ while i < 10000000 {
 print(sum)
 "#,
     );
+    // Top-level variables live in the global state array, so the
+    // in-place compare is against that (a stack slot or register in
+    // other contexts). Note this used to pass by accident: the old
+    // whole-frame zeroing loop contained `cmp r10, r11`, which matched
+    // a loose "cmp r1" check without saying anything about the loop.
     assert!(
-        out.contains("cmp qword ptr [rbp - ") || out.contains("cmp r1"),
-        "while condition compares the variable directly (stack slot or register):\n{}",
+        out.contains("cmp qword ptr [rbp - ")
+            || out.contains("cmp qword ptr [rip + __nexa_ui_state")
+            || out.contains("cmp r12")
+            || out.contains("cmp r13")
+            || out.contains("cmp r14")
+            || out.contains("cmp r15"),
+        "while condition compares the variable directly (global, stack slot or register):\n{}",
         out
     );
     assert!(
