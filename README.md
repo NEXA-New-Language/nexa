@@ -740,3 +740,5 @@ source into the program (see Modules (import)).
 - `examples`: UI examples (`ui_counter.nexa`, `ui_form.nexa`,
   `ui_calculator.nexa`).
 - `tests`: syntax, semantics, native codegen, manifest, project, and UI tests.
+
+<!-- CI retrigger: CodeQL run was not created for the previous head. -->
