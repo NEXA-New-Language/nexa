@@ -320,3 +320,5 @@ print(pick(2000))
 "#;
     assert_eq!(stdout("early_return_heap", src), "none\n23\n8023\n");
 }
+
+// CI retrigger: CodeQL run was not created for the previous head.
