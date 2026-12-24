@@ -1,7 +1,7 @@
 use crate::project::git::{checkout_git, GitSelector};
 use crate::project::index::{find_package, load_index, IndexOptions};
 use crate::project::lockfile::Lockfile;
-use crate::project::manifest::{DependencyConfig, Manifest};
+use crate::project::manifest::{validate_subdir, DependencyConfig, Manifest};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -84,6 +84,10 @@ impl DependencyManager {
                 for pkg in &lock.packages {
                     if let Some(rest) = pkg.source.strip_prefix("git+") {
                         if let Some((url, sha)) = rest.rsplit_once('#') {
+                            // Monorepo packages record
+                            // git+<url>?subdir=<dir>#<sha>; the pin
+                            // matches on the bare repository URL.
+                            let url = url.split("?subdir=").next().unwrap_or(url);
                             pins.insert(pkg.name.clone(), (url.to_string(), sha.to_string()));
                         }
                     }
@@ -160,8 +164,15 @@ impl DependencyManager {
                 path: Some(rel_path),
                 version,
                 git: None,
+                subdir,
                 ..
             } => {
+                if subdir.is_some() {
+                    return Err(format!(
+                        "Error: Dependency '{}' uses 'subdir' with a local 'path'; subdir only applies to git dependencies.",
+                        name
+                    ));
+                }
                 if rel_path.is_empty() {
                     return Err(format!("Error: Dependency '{}' has an empty path.", name));
                 }
@@ -178,6 +189,7 @@ impl DependencyManager {
                 version,
                 path: None,
                 git: Some(url),
+                subdir,
                 rev,
                 tag,
                 branch,
@@ -205,12 +217,14 @@ impl DependencyManager {
                     ctx.options.index.offline,
                 )
                 .map_err(|e| format!("Error resolving dependency '{}':\n{}", name, e))?;
-                Self::finish_resolve(
-                    name,
-                    checkout.path,
-                    format!("git+{}#{}", url, checkout.sha),
-                    version.as_deref(),
-                )
+                let dep_dir = join_subdir(&checkout.path, subdir.as_deref(), name)?;
+                let source_desc = match subdir {
+                    Some(subdir) => {
+                        format!("git+{}?subdir={}#{}", url, subdir, checkout.sha)
+                    }
+                    None => format!("git+{}#{}", url, checkout.sha),
+                };
+                Self::finish_resolve(name, dep_dir, source_desc, version.as_deref())
             }
             DependencyConfig::Simple(want_version) => {
                 // `math = "0.1.0"`: an exact version from the index.
@@ -238,7 +252,7 @@ impl DependencyManager {
                 Self::resolve_single(name, &dep, dir, root, ctx)
             }
             _ => Err(format!(
-                "Error: Invalid dependency specification for '{}'. Specify exactly one of 'path = \"...\"' or 'git = \"...\"'.",
+                "Error: Invalid dependency specification for '{}'. Specify exactly one of 'path = \"...\"' or 'git = \"...\"' ('subdir' only applies together with 'git').",
                 name
             )),
         }
@@ -304,6 +318,7 @@ impl DependencyManager {
                     version: None,
                     path: Some(path.to_string()),
                     git: None,
+                    subdir: None,
                     rev: None,
                     tag: None,
                     branch: None,
@@ -353,4 +368,54 @@ fn relative_path(from: &Path, to: &Path) -> PathBuf {
         out.push(".");
     }
     out
+}
+
+/// Join a validated `subdir` onto a git checkout. The string rules
+/// live in `validate_subdir`; this additionally checks, after
+/// canonicalization, that the result really is inside the checkout
+/// (a symlinked folder inside the repository must not smuggle
+/// resolution outside it). A missing folder is left for
+/// `finish_resolve` to report as a missing dependency path.
+pub fn join_subdir(
+    checkout: &Path,
+    subdir: Option<&str>,
+    dep_name: &str,
+) -> Result<PathBuf, String> {
+    let Some(subdir) = subdir else {
+        return Ok(checkout.to_path_buf());
+    };
+    validate_subdir(subdir)
+        .map_err(|e| format!("Error: Dependency '{}' {}", dep_name, e))?;
+    let joined = checkout.join(subdir);
+    if let Ok(base) = checkout.canonicalize() {
+        // Walk component by component: a symlinked folder inside
+        // the repository (including a dangling one, whose target
+        // canonicalize() cannot resolve) must not lead outside.
+        let mut prefix = checkout.to_path_buf();
+        for comp in subdir.split('/') {
+            prefix.push(comp);
+            if let Ok(meta) = prefix.symlink_metadata() {
+                if meta.file_type().is_symlink() {
+                    match prefix.canonicalize() {
+                        Ok(target) if target.starts_with(&base) => {}
+                        _ => {
+                            return Err(format!(
+                                "Error: Dependency '{}' subdir '{}' resolves outside the repository checkout.",
+                                dep_name, subdir
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(target) = joined.canonicalize() {
+            if !target.starts_with(&base) {
+                return Err(format!(
+                    "Error: Dependency '{}' subdir '{}' resolves outside the repository checkout.",
+                    dep_name, subdir
+                ));
+            }
+        }
+    }
+    Ok(joined)
 }

@@ -23,7 +23,7 @@ fn print_usage() {
     println!("  lint             Report advisory warnings (unused code, shadowing)");
     println!("  test             Execute all tests in tests/");
     println!("  add <package>[@<version>]  Add a package from the index");
-    println!("  add --git <url> [--tag|--branch|--rev <ref>]  Add a git dependency");
+    println!("  add --git <url> [--tag|--branch|--rev <ref>] [--subdir <dir>]  Add a git dependency");
     println!("  add <package> --path <dir>  Add a local path dependency");
     println!("  search [query]   Search the package index");
     println!("  remove <package> Remove a dependency from nexa.toml");
@@ -166,6 +166,7 @@ fn main() {
             let mut git_opt: Option<&str> = None;
             let mut selector: Option<(&str, &str)> = None;
             let mut version_opt: Option<&str> = None;
+            let mut subdir_opt: Option<&str> = None;
             let mut i = 2;
             while i < args.len() {
                 let arg = args[i].as_str();
@@ -184,6 +185,7 @@ fn main() {
                     "--branch" => selector = Some(("branch", flag_value(&mut i))),
                     "--rev" => selector = Some(("rev", flag_value(&mut i))),
                     "--version" => version_opt = Some(flag_value(&mut i)),
+                    "--subdir" => subdir_opt = Some(flag_value(&mut i)),
                     _ if arg.starts_with("--") => {
                         eprintln!("Error: Unknown option '{}' for 'nexa add'.", arg);
                         process::exit(1);
@@ -206,7 +208,11 @@ fn main() {
                 eprintln!("Error: --tag/--branch/--rev only apply with --git.");
                 process::exit(1);
             }
-            CliHandler::handle_add(name, path_opt, git_opt, selector, version_opt)
+            if subdir_opt.is_some() && git_opt.is_none() {
+                eprintln!("Error: --subdir only applies with --git.");
+                process::exit(1);
+            }
+            CliHandler::handle_add(name, path_opt, git_opt, selector, version_opt, subdir_opt)
         }
         "search" => CliHandler::handle_search(&args[2..].join(" ")),
         "remove" => {

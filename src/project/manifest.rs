@@ -77,6 +77,11 @@ pub enum DependencyConfig {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git: Option<String>,
+        /// Folder inside the git repository that holds this package
+        /// (monorepo layout, e.g. `packages/csv`). Only valid with
+        /// `git`; absent means the package is at the repository root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subdir: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rev: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +237,7 @@ fn validate_dependency(name: &str, dep: &DependencyConfig, filename: &str) -> Re
         DependencyConfig::Detailed {
             path,
             git,
+            subdir,
             rev,
             tag,
             branch,
@@ -251,6 +257,17 @@ fn validate_dependency(name: &str, dep: &DependencyConfig, filename: &str) -> Re
                     ));
                 }
                 _ => {}
+            }
+            if subdir.is_some() && git.is_none() {
+                return Err(format!(
+                    "Error: Dependency '{}' in {} uses 'subdir' without 'git'; subdir names a folder inside a git repository.",
+                    name, filename
+                ));
+            }
+            if let Some(subdir) = subdir {
+                validate_subdir(subdir).map_err(|e| {
+                    format!("Error: Dependency '{}' in {} {}", name, filename, e)
+                })?;
             }
             if git.is_none() && (rev.is_some() || tag.is_some() || branch.is_some()) {
                 return Err(format!(
@@ -280,6 +297,47 @@ fn validate_dependency(name: &str, dep: &DependencyConfig, filename: &str) -> Re
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// A `subdir` names the folder inside a git checkout that holds the
+/// package. It is written by the index (or by hand in nexa.toml), so
+/// treat it as untrusted input: a plain relative path with `/`
+/// separators, no empty / `.` / `..` components, no backslashes, no
+/// leading or trailing slash. Anything else could point resolution
+/// outside the checkout.
+pub fn validate_subdir(subdir: &str) -> Result<(), String> {
+    let bad = |why: &str| -> String {
+        format!("has an invalid subdir '{}': {}.", subdir, why)
+    };
+    if subdir.is_empty() {
+        return Err(bad("subdir cannot be empty"));
+    }
+    if subdir.starts_with('/') || subdir.ends_with('/') {
+        return Err(bad("subdir must not start or end with '/'"));
+    }
+    if subdir.contains('\\') {
+        return Err(bad("subdir must use '/' separators, not backslashes"));
+    }
+    if subdir.chars().any(|c| c.is_control()) {
+        return Err(bad("subdir must not contain control characters"));
+    }
+    // Windows drive / scheme-looking prefixes have no place here.
+    if subdir.as_bytes().get(1) == Some(&b':') {
+        return Err(bad("subdir must be a relative path inside the repository"));
+    }
+    for comp in subdir.split('/') {
+        match comp {
+            "" => return Err(bad("subdir must not contain empty components ('//')")),
+            "." => return Err(bad("subdir must not contain '.' components")),
+            ".." => {
+                return Err(bad(
+                    "subdir must not contain '..' components; it must stay inside the repository",
+                ))
+            }
+            _ => {}
         }
     }
     Ok(())
