@@ -1,5 +1,5 @@
 use crate::project::builder::{BuildMode, BuildOptions, NativeBuilder};
-use crate::project::dependency::DependencyManager;
+use crate::project::dependency::{join_subdir, DependencyManager};
 use crate::project::git::{checkout_git, GitSelector};
 use crate::project::index::{find_package, load_index, search as index_search, IndexOptions};
 use crate::project::manifest::DependencyConfig;
@@ -337,8 +337,11 @@ impl CliHandler {
 
     /// `nexa add` has three forms:
     ///   nexa add <name>[@<version>]      from the package index
-    ///   nexa add --git <url> [--tag|--branch|--rev <ref>]
+    ///   nexa add --git <url> [--tag|--branch|--rev <ref>] [--subdir <dir>]
     ///   nexa add <name> --path <dir>     local path dependency
+    /// `--subdir` names the folder inside a git repository that
+    /// holds the package (monorepo layout); index entries may carry
+    /// it too, in which case `nexa add <name>` just works.
     /// The dependency is fetched and validated before nexa.toml is
     /// touched, so a bad name/URL never leaves a broken manifest.
     pub fn handle_add(
@@ -347,12 +350,19 @@ impl CliHandler {
         git_opt: Option<&str>,
         selector: Option<(&str, &str)>,
         version_opt: Option<&str>,
+        subdir_opt: Option<&str>,
     ) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let (mut manifest, manifest_path) = Manifest::load_from_dir(&project_dir)?;
         let options = IndexOptions::default();
 
         let (dep_name, dep) = if let Some(path) = path_opt {
+            if subdir_opt.is_some() {
+                return Err(
+                    "Error: --subdir only applies with --git (it names a folder inside a git repository)."
+                        .to_string(),
+                );
+            }
             let name = name.ok_or(
                 "Error: Package name required with --path. Example: nexa add helper --path ../helper",
             )?;
@@ -371,6 +381,7 @@ impl CliHandler {
                     version: None,
                     path: Some(path.to_string()),
                     git: None,
+                    subdir: None,
                     rev: None,
                     tag: None,
                     branch: None,
@@ -392,7 +403,12 @@ impl CliHandler {
                 true,
                 options.offline,
             )?;
-            let (dep_manifest, _) = Manifest::load_from_dir(&checkout.path).map_err(|e| {
+            let dep_dir = join_subdir(
+                &checkout.path,
+                subdir_opt,
+                name.unwrap_or("package"),
+            )?;
+            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir).map_err(|e| {
                 format!(
                     "Error: '{}' does not look like a NEXA package:\n{}",
                     url, e
@@ -418,12 +434,19 @@ impl CliHandler {
                     version: None,
                     path: None,
                     git: Some(url.to_string()),
+                    subdir: subdir_opt.map(|s| s.to_string()),
                     rev,
                     tag,
                     branch,
                 },
             )
         } else {
+            if subdir_opt.is_some() {
+                return Err(
+                    "Error: --subdir only applies with --git; index packages carry their own subdir."
+                        .to_string(),
+                );
+            }
             let raw = name.ok_or(
                 "Error: Package name required. Examples: nexa add math | nexa add --git <url> | nexa add helper --path ../helper",
             )?;
@@ -470,7 +493,8 @@ impl CliHandler {
                 false,
                 options.offline,
             )?;
-            let (dep_manifest, _) = Manifest::load_from_dir(&checkout.path).map_err(|e| {
+            let dep_dir = join_subdir(&checkout.path, entry.subdir.as_deref(), pkg_name)?;
+            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir).map_err(|e| {
                 format!(
                     "Error: Index package '{}' does not look like a NEXA package:\n{}",
                     pkg_name, e

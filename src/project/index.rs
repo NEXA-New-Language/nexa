@@ -40,6 +40,10 @@ pub struct IndexEntry {
     #[serde(default)]
     pub description: String,
     pub git: String,
+    /// Folder inside `git` that holds this package (monorepo
+    /// layout, e.g. `packages/csv`). Absent = repository root.
+    #[serde(default)]
+    pub subdir: Option<String>,
     #[serde(default)]
     pub versions: Vec<IndexVersion>,
 }
@@ -74,6 +78,7 @@ impl IndexEntry {
             version: Some(v.version.clone()),
             path: None,
             git: Some(self.git.clone()),
+            subdir: self.subdir.clone(),
             rev: Some(v.rev.clone()),
             tag: v.tag.clone(),
             branch: None,
