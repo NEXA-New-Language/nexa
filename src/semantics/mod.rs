@@ -681,7 +681,7 @@ impl SemanticAnalyzer {
     /// inference) still stop at the first error, because the later phases
     /// need their results. The main pass runs statement by statement; a
     /// failing statement is recorded and analysis continues with the next
-    /// one, so `nexa check` can report every error in the program at
+    /// one, so `ilico check` can report every error in the program at
     /// once. A statement that fails partway can leave scopes pushed or
     /// the return context switched (both are popped or restored only on
     /// success), so both are reset around every statement.
@@ -1845,7 +1845,7 @@ impl SemanticAnalyzer {
                     return Err(self.error(
                         *span,
                         "import requires a file: it cannot be resolved from a bare source string.",
-                        Some("Build the project with `nexa build`, or use the file-based API.".into()),
+                        Some("Build the project with `ilico build`, or use the file-based API.".into()),
                     ));
                 }
                 return Err(self.error(

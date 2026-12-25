@@ -16,7 +16,7 @@ pub struct ResolvedDependency {
 }
 
 /// How dependency resolution may use the network and cache.
-/// `refresh` is set by `nexa update` (fetch mirrors, move branches);
+/// `refresh` is set by `ilico update` (fetch mirrors, move branches);
 /// ordinary builds resolve from the lockfile pin and the cache, and
 /// only fetch what is missing. `offline` forbids fetching entirely.
 #[derive(Debug, Clone)]
@@ -64,7 +64,7 @@ impl DependencyManager {
 
     /// Like `resolve_all`, but fetches first so branch dependencies
     /// (and the index) move to their latest state. This is what
-    /// `nexa update` runs before rewriting nexa.lock.
+    /// `ilico update` runs before rewriting nexa.lock.
     pub fn resolve_all_for_update(
         manifest: &Manifest,
         project_dir: &Path,
@@ -234,7 +234,7 @@ impl DependencyManager {
                     .map_err(|e| format!("Error resolving dependency '{}':\n{}", name, e))?;
                 let entry = find_package(&entries, name).ok_or_else(|| {
                     format!(
-                        "Error: Package '{}' was not found in the package index.\nHint: Run 'nexa search {}' to look for similar names, or add it by git URL: nexa add --git <url>",
+                        "Error: Package '{}' was not found in the package index.\nHint: Run 'ilico search {}' to look for similar names, or add it by git URL: ilico add --git <url>",
                         name, name
                     )
                 })?;

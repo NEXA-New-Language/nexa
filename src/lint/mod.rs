@@ -1,4 +1,4 @@
-//! `nexa lint`: advisory checks over the parsed AST.
+//! `ilico lint`: advisory checks over the parsed AST.
 //!
 //! The linter is purely syntactic: it runs on a successful parse, before
 //! (and independently of) semantic analysis, and only ever produces

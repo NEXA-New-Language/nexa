@@ -66,7 +66,7 @@ impl Lockfile {
             match found {
                 None => {
                     return Err(format!(
-                        "Lockfile is missing package '{}'. Run 'nexa update'.",
+                        "Lockfile is missing package '{}'. Run 'ilico update'.",
                         want.name
                     ));
                 }
@@ -81,7 +81,7 @@ impl Lockfile {
                         || got_deps != want_deps
                     {
                         return Err(format!(
-                            "Lockfile entry for '{}' is out of date. Run 'nexa update'.",
+                            "Lockfile entry for '{}' is out of date. Run 'ilico update'.",
                             want.name
                         ));
                     }

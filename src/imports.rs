@@ -150,7 +150,7 @@ impl<'a> Loader<'a> {
                             name
                         ),
                         Some(format!(
-                            "Add it with: nexa add {} (index), nexa add --git <url>, or nexa add {} --path <directory>",
+                            "Add it with: ilico add {} (index), ilico add --git <url>, or ilico add {} --path <directory>",
                             name, name
                         )),
                     ));

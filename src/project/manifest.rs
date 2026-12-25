@@ -96,7 +96,7 @@ impl Manifest {
         let manifest_path = dir.join("nexa.toml");
         if !manifest_path.exists() {
             return Err(format!(
-                "Could not find 'nexa.toml' in '{}'.\nHint: Run 'nexa init' or 'nexa new <name>' to create a project.",
+                "Could not find 'nexa.toml' in '{}'.\nHint: Run 'ilico init' or 'ilico new <name>' to create a project.",
                 dir.display()
             ));
         }

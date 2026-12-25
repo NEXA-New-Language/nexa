@@ -153,7 +153,7 @@ pub fn analyze_source(file_name: &str, source: &str) -> Result<Program, Diagnost
     })
 }
 
-/// Run `nexa lint` over a source file: parse it and return the advisory
+/// Run `ilico lint` over a source file: parse it and return the advisory
 /// warnings. A parse failure is returned as an error; warnings never fail.
 pub fn lint_source(file_name: &str, source: &str) -> Result<Vec<Diagnostic>, Diagnostic> {
     with_compiler_stack(|| {
@@ -369,7 +369,7 @@ pub fn analyze_file(path: &Path, ctx: &imports::ImportContext) -> Result<Program
 /// Check a program loaded from a file (resolving its imports), collecting
 /// every error instead of stopping at the first. Load failures (parse,
 /// IO, import) are a single error. Returns the errors, empty when the
-/// program is clean. Only `nexa check` uses this; build and run keep
+/// program is clean. Only `ilico check` uses this; build and run keep
 /// stopping at the first error.
 pub fn check_file(path: &Path, ctx: &imports::ImportContext) -> Vec<Diagnostic> {
     with_compiler_stack(|| match imports::load_program(path, ctx) {

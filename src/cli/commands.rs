@@ -25,7 +25,7 @@ impl CliHandler {
         }
         ProjectTemplate::create_project(target_dir, name)?;
         println!("     Created binary (native) `{}` project", name);
-        println!("      To run: cd {} && nexa run", name);
+        println!("      To run: cd {} && ilico run", name);
         Ok(())
     }
 
@@ -58,7 +58,7 @@ impl CliHandler {
             let value: Option<String> = if arg == "--target" {
                 if i + 1 >= args.len() {
                     return Err(format!(
-                        "Error: --target requires a value. Example: nexa build --target aarch64-apple-darwin\nValid targets: {}",
+                        "Error: --target requires a value. Example: ilico build --target aarch64-apple-darwin\nValid targets: {}",
                         Target::VALID_TRIPLES.join(", ")
                     ));
                 }
@@ -134,7 +134,7 @@ impl CliHandler {
             BuildMode::Debug
         };
 
-        // Same build log as `nexa build`: run builds through the
+        // Same build log as `ilico build`: run builds through the
         // same pipeline, so it shows the same stages.
         let result = NativeBuilder::build_with_options(
             &project_dir,
@@ -190,7 +190,7 @@ impl CliHandler {
         } else {
             // One rendered diagnostic per error, blank line between them.
             // Each render keeps exactly the single-error shape, so tools
-            // parsing `nexa check` output (e.g. the VS Code extension)
+            // parsing `ilico check` output (e.g. the VS Code extension)
             // keep working.
             let rendered: Vec<String> = errors
                 .iter()
@@ -335,13 +335,13 @@ impl CliHandler {
         Ok(())
     }
 
-    /// `nexa add` has three forms:
-    ///   nexa add <name>[@<version>]      from the package index
-    ///   nexa add --git <url> [--tag|--branch|--rev <ref>] [--subdir <dir>]
-    ///   nexa add <name> --path <dir>     local path dependency
+    /// `ilico add` has three forms:
+    ///   ilico add <name>[@<version>]      from the package index
+    ///   ilico add --git <url> [--tag|--branch|--rev <ref>] [--subdir <dir>]
+    ///   ilico add <name> --path <dir>     local path dependency
     /// `--subdir` names the folder inside a git repository that
     /// holds the package (monorepo layout); index entries may carry
-    /// it too, in which case `nexa add <name>` just works.
+    /// it too, in which case `ilico add <name>` just works.
     /// The dependency is fetched and validated before nexa.toml is
     /// touched, so a bad name/URL never leaves a broken manifest.
     pub fn handle_add(
@@ -364,7 +364,7 @@ impl CliHandler {
                 );
             }
             let name = name.ok_or(
-                "Error: Package name required with --path. Example: nexa add helper --path ../helper",
+                "Error: Package name required with --path. Example: ilico add helper --path ../helper",
             )?;
             let dep_dir = project_dir.join(path);
             let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir)
@@ -448,7 +448,7 @@ impl CliHandler {
                 );
             }
             let raw = name.ok_or(
-                "Error: Package name required. Examples: nexa add math | nexa add --git <url> | nexa add helper --path ../helper",
+                "Error: Package name required. Examples: ilico add math | ilico add --git <url> | ilico add helper --path ../helper",
             )?;
             let (pkg_name, at_version) = match raw.split_once('@') {
                 Some((n, v)) => (n, Some(v)),
@@ -463,7 +463,7 @@ impl CliHandler {
             let entries = load_index(&options)?;
             let entry = find_package(&entries, pkg_name).ok_or_else(|| {
                 format!(
-                    "Error: Package '{}' was not found in the package index.\nHint: Run 'nexa search {}' to look for similar names, or add it by git URL: nexa add --git <url>",
+                    "Error: Package '{}' was not found in the package index.\nHint: Run 'ilico search {}' to look for similar names, or add it by git URL: ilico add --git <url>",
                     pkg_name, pkg_name
                 )
             })?;
@@ -521,7 +521,7 @@ impl CliHandler {
         Ok(())
     }
 
-    /// `nexa search [query]` — list index packages whose name or
+    /// `ilico search [query]` — list index packages whose name or
     /// description contains the query (all of them with no query).
     pub fn handle_search(query: &str) -> Result<(), String> {
         let options = IndexOptions::default();
@@ -559,7 +559,7 @@ impl CliHandler {
         Ok(())
     }
 
-    /// `nexa update` fetches: branch dependencies and the index move
+    /// `ilico update` fetches: branch dependencies and the index move
     /// to their latest state, then nexa.lock is rewritten with the
     /// new pinned commits.
     pub fn handle_update() -> Result<(), String> {
@@ -629,6 +629,6 @@ impl CliHandler {
                 break;
             }
         }
-        Err("Error: Could not find 'nexa.toml' in current directory or any parent directory.\nHint: Run 'nexa init' to create a project here.".to_string())
+        Err("Error: Could not find 'nexa.toml' in current directory or any parent directory.\nHint: Run 'ilico init' to create a project here.".to_string())
     }
 }

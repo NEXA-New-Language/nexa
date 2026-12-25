@@ -1,6 +1,6 @@
 //! The curated package index: a git repository holding one
-//! `packages/<name>.toml` file per package. `nexa add <name>` and
-//! `nexa search` read it through the same git cache as dependencies
+//! `packages/<name>.toml` file per package. `ilico add <name>` and
+//! `ilico search` read it through the same git cache as dependencies
 //! (no HTTP client, no new crates). Publishing is a pull request to
 //! the index repository adding or updating one package file, so
 //! review is the abuse control and hosting costs nothing.
@@ -162,7 +162,7 @@ fn ensure_index(options: &IndexOptions) -> Result<PathBuf, String> {
     if options.offline {
         let sha = recorded.ok_or_else(|| {
             format!(
-                "Error: The package index '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'nexa search' once while online to populate the cache.",
+                "Error: The package index '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'ilico search' once while online to populate the cache.",
                 options.index_url
             )
         })?;

@@ -1,13 +1,25 @@
 [package]
 name = "nexa"
-version = "1.9.1"
+version = "2.0.0"
 edition = "2021"
 authors = ["NEXA Core Team"]
-description = "The NEXA Systems & General-Purpose Programming Language"
+description = "ilico, the build and package tool for the NEXA programming language"
 license = "MIT"
 homepage = "https://github.com/NEXA-New-Language/nexa"
 repository = "https://github.com/NEXA-New-Language/nexa"
 readme = "README.md"
+
+# The tool is called ilico (since v2.0.0). The same binary also ships
+# under its old name, nexa, so existing scripts and articles keep
+# working through the 2.x series. Both names run identical code; the
+# program looks at argv[0] only to label its own help and version.
+[[bin]]
+name = "ilico"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexa"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

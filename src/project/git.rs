@@ -84,7 +84,7 @@ pub fn offline_requested() -> bool {
 
 /// Check out `url` at `selector` (or at `pinned_sha` when given and
 /// `refresh` is false), fetching only when the cache cannot already
-/// satisfy the request. `refresh` (used by `nexa update` and index
+/// satisfy the request. `refresh` (used by `ilico update` and index
 /// lookups) fetches the mirror first so branches and the index move;
 /// a pinned, already-checked-out commit is never re-fetched.
 pub fn checkout_git(
@@ -114,7 +114,7 @@ pub fn checkout_git(
     if !mirror.is_dir() {
         if offline {
             return Err(format!(
-                "Error: '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'nexa update' once while online to populate the cache.",
+                "Error: '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'ilico update' once while online to populate the cache.",
                 url
             ));
         }
@@ -329,7 +329,7 @@ fn verify_checkout(path: &Path, sha: &str) -> Result<(), String> {
     )?;
     if head != sha {
         return Err(format!(
-            "Error: Cached checkout '{}' is at {}, expected the pinned {}.\nHint: Delete that cache directory and run 'nexa update'.",
+            "Error: Cached checkout '{}' is at {}, expected the pinned {}.\nHint: Delete that cache directory and run 'ilico update'.",
             path.display(),
             head,
             sha
@@ -347,7 +347,7 @@ fn verify_checkout(path: &Path, sha: &str) -> Result<(), String> {
     )?;
     if !dirty.is_empty() {
         return Err(format!(
-            "Error: Cached dependency checkout '{}' has modified tracked files:\n{}\nHint: Dependencies are read-only; delete that cache directory and run 'nexa update' to restore the pinned commit.",
+            "Error: Cached dependency checkout '{}' has modified tracked files:\n{}\nHint: Dependencies are read-only; delete that cache directory and run 'ilico update' to restore the pinned commit.",
             path.display(),
             dirty
         ));
