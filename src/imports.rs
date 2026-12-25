@@ -2,7 +2,7 @@
 //!
 //! `import "utils.nexa"` loads a file relative to the directory of the
 //! file containing the import; `import mylib` loads a package declared in
-//! nexa.toml `[dependencies]`, resolved to that package's entry file by the
+//! ilico.toml `[dependencies]`, resolved to that package's entry file by the
 //! project system. The loader runs before semantic analysis: it splices
 //! each imported file's statements in place of the `import` statement, so
 //! the rest of the compiler sees one flat program with one namespace —
@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Where package imports resolve to: package name -> entry file, from
-/// nexa.toml `[dependencies]` (see `DependencyManager::resolve_all`).
+/// ilico.toml `[dependencies]` (see `DependencyManager::resolve_all`).
 /// An empty context means file imports only; a package import then errors
 /// with a hint to declare the package.
 #[derive(Debug, Default)]
@@ -146,7 +146,7 @@ impl<'a> Loader<'a> {
                         importing_file,
                         span,
                         format!(
-                            "Package '{}' is not declared in nexa.toml [dependencies].",
+                            "Package '{}' is not declared in ilico.toml [dependencies].",
                             name
                         ),
                         Some(format!(

@@ -3,26 +3,10 @@ use nexa::Target;
 use std::env;
 use std::process;
 
-/// The name this binary was invoked as: `ilico` (the tool's name since
-/// v2.0.0) or `nexa` (the old name, still shipped and fully working
-/// through the 2.x series). Anything else counts as ilico. Only the
-/// help and version labels change; behavior is identical.
-fn program_name() -> &'static str {
-    let arg0 = env::args().next().unwrap_or_default();
-    let base = arg0.rsplit(['/', '\\']).next().unwrap_or("");
-    let stem = base.strip_suffix(".exe").unwrap_or(base);
-    if stem == "nexa" {
-        "nexa"
-    } else {
-        "ilico"
-    }
-}
-
 fn print_usage() {
-    let prog = program_name();
-    println!("{} — build and package tool for the NEXA language", prog);
+    println!("ilico — build and package tool for the NEXA language");
     println!("\nUSAGE:");
-    println!("  {} <COMMAND> [OPTIONS]\n", prog);
+    println!("  ilico <COMMAND> [OPTIONS]\n");
     println!("COMMANDS:");
     println!("  new <name>       Create a new NEXA project in a new directory");
     println!("  init             Initialize a NEXA project in current directory");
@@ -42,18 +26,15 @@ fn print_usage() {
     println!("  add --git <url> [--tag|--branch|--rev <ref>] [--subdir <dir>]  Add a git dependency");
     println!("  add <package> --path <dir>  Add a local path dependency");
     println!("  search [query]   Search the package index");
-    println!("  remove <package> Remove a dependency from nexa.toml");
-    println!("  update           Update dependencies and sync nexa.lock");
+    println!("  remove <package> Remove a dependency from ilico.toml");
+    println!("  update           Update dependencies and sync ilico.lock");
     println!("  clean            Remove build artifacts");
     println!("  --version, -V    Show version information");
     println!("\nTARGETS:");
     println!("  x86_64-linux-gnu, aarch64-linux-gnu, x86_64-windows,");
     println!("  x86_64-apple-darwin, aarch64-apple-darwin");
-    println!("  Example: {} build --target aarch64-apple-darwin", prog);
-    println!("  Without --target, {} builds for the host target.", prog);
-    if prog == "ilico" {
-        println!("\nThe tool was previously called `nexa`; that name still works.");
-    }
+    println!("  Example: ilico build --target aarch64-apple-darwin");
+    println!("  Without --target, ilico builds for the host target.");
 }
 
 /// Resolve `--target <triple>` from the CLI args (host target when the
@@ -136,7 +117,7 @@ fn run_single_file(file_path: &str, program_args: &[String], target: Target) -> 
 
 fn temp_executable(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
-        "nexa-{}-{}-{}",
+        "ilico-{}-{}-{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -157,7 +138,7 @@ fn main() {
     let result = match cmd {
         "new" => {
             if args.len() < 3 {
-                eprintln!("Error: Project name required. Example: {} new MyApp", program_name());
+                eprintln!("Error: Project name required. Example: {} new MyApp", "ilico");
                 process::exit(1);
             }
             CliHandler::handle_new(&args[2])
@@ -206,7 +187,7 @@ fn main() {
                     "--version" => version_opt = Some(flag_value(&mut i)),
                     "--subdir" => subdir_opt = Some(flag_value(&mut i)),
                     _ if arg.starts_with("--") => {
-                        eprintln!("Error: Unknown option '{}' for '{} add'.", arg, program_name());
+                        eprintln!("Error: Unknown option '{}' for '{} add'.", arg, "ilico");
                         process::exit(1);
                     }
                     _ => {
@@ -236,7 +217,7 @@ fn main() {
         "search" => CliHandler::handle_search(&args[2..].join(" ")),
         "remove" => {
             if args.len() < 3 {
-                eprintln!("Error: Package name required. Example: {} remove helper", program_name());
+                eprintln!("Error: Package name required. Example: {} remove helper", "ilico");
                 process::exit(1);
             }
             CliHandler::handle_remove(&args[2])
@@ -248,7 +229,7 @@ fn main() {
             Ok(())
         }
         "--version" | "-V" => {
-            println!("{} 2.0.0 (NEXA language, project system 1.1, native x86_64-linux)", program_name());
+            println!("ilico 2.0.0 (NEXA language, project system 1.1, native x86_64-linux)");
             Ok(())
         }
         other => {

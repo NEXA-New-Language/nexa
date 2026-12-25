@@ -291,7 +291,7 @@ fn rejects_undeclared_package() {
     let err = result.unwrap_err();
     assert_eq!(err.kind, "Import Error");
     assert!(
-        err.message.contains("not declared in nexa.toml"),
+        err.message.contains("not declared in ilico.toml"),
         "message was: {}",
         err.message
     );
@@ -369,8 +369,8 @@ fn lint_walks_imported_code() {
 
 #[test]
 fn single_file_run_resolves_imported_overloads() {
-    // Regression: `nexa run main.nexa` failed with "Cannot determine
-    // which overload of 'add' to call" while `nexa run` in the project
+    // Regression: `ilico run main.nexa` failed with "Cannot determine
+    // which overload of 'add' to call" while `ilico run` in the project
     // worked, because the single-file path parsed the entry file without
     // resolving its imports — the imported overloads were invisible to
     // inference. The single-file path now compiles through the module
@@ -388,17 +388,17 @@ fn single_file_run_resolves_imported_overloads() {
             ),
         ],
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_nexa"))
+    let output = Command::new(env!("CARGO_BIN_EXE_ilico"))
         .arg("run")
         .arg(project.entry())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run the nexa CLI");
+        .expect("run the ilico CLI");
     assert!(
         output.status.success(),
-        "nexa run main.nexa failed: {}",
+        "ilico run main.nexa failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(stdout(&output), "5\n4.0\n11\n22\n");

@@ -47,37 +47,39 @@ pub struct GitCheckout {
     pub sha: String,
 }
 
-/// Root of NEXA's cache (`~/.cache/nexa` on Unix,
-/// `%LOCALAPPDATA%\nexa\cache` on Windows). `NEXA_CACHE_DIR`
-/// overrides it, which is also how tests stay hermetic.
+/// Root of ilico's cache (`~/.cache/ilico` on Unix,
+/// `%LOCALAPPDATA%\ilico\cache` on Windows). `ILICO_CACHE_DIR`
+/// overrides it, which is also how tests stay hermetic. The old
+/// `~/.cache/nexa` is not read or migrated; it is only a cache, so
+/// the next online run repopulates the new location.
 pub fn cache_root() -> PathBuf {
-    if let Ok(dir) = env::var("NEXA_CACHE_DIR") {
+    if let Ok(dir) = env::var("ILICO_CACHE_DIR") {
         if !dir.trim().is_empty() {
             return PathBuf::from(dir);
         }
     }
     if cfg!(windows) {
         if let Ok(dir) = env::var("LOCALAPPDATA") {
-            return PathBuf::from(dir).join("nexa").join("cache");
+            return PathBuf::from(dir).join("ilico").join("cache");
         }
         if let Ok(dir) = env::var("USERPROFILE") {
-            return PathBuf::from(dir).join(".cache").join("nexa");
+            return PathBuf::from(dir).join(".cache").join("ilico");
         }
     }
     if let Ok(dir) = env::var("XDG_CACHE_HOME") {
         if !dir.trim().is_empty() {
-            return PathBuf::from(dir).join("nexa");
+            return PathBuf::from(dir).join("ilico");
         }
     }
     if let Ok(dir) = env::var("HOME") {
-        return PathBuf::from(dir).join(".cache").join("nexa");
+        return PathBuf::from(dir).join(".cache").join("ilico");
     }
-    PathBuf::from(".nexa-cache")
+    PathBuf::from(".ilico-cache")
 }
 
 pub fn offline_requested() -> bool {
     matches!(
-        env::var("NEXA_OFFLINE").ok().as_deref(),
+        env::var("ILICO_OFFLINE").ok().as_deref(),
         Some("1") | Some("true") | Some("TRUE") | Some("yes")
     )
 }
@@ -114,7 +116,7 @@ pub fn checkout_git(
     if !mirror.is_dir() {
         if offline {
             return Err(format!(
-                "Error: '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'ilico update' once while online to populate the cache.",
+                "Error: '{}' is not in the local cache and ILICO_OFFLINE is set.\nHint: Run 'ilico update' once while online to populate the cache.",
                 url
             ));
         }
@@ -204,7 +206,7 @@ fn validate_sha(sha: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Error: Invalid pinned commit '{}' in nexa.lock (expected a full commit SHA).",
+            "Error: Invalid pinned commit '{}' in ilico.lock (expected a full commit SHA).",
             sha
         ))
     }
@@ -298,7 +300,7 @@ fn resolve_selector(mirror: &Path, selector: &GitSelector) -> Result<String, Str
     )
     .map_err(|_| {
         format!(
-            "Error: Could not resolve {} in the fetched repository.\nHint: Check the rev/tag/branch name in nexa.toml.",
+            "Error: Could not resolve {} in the fetched repository.\nHint: Check the rev/tag/branch name in ilico.toml.",
             selector.describe()
         )
     })

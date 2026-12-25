@@ -44,7 +44,7 @@ fn build_verifies_and_updates_lockfile_for_path_dependencies() {
     manifest.save(&path).unwrap();
 
     NativeBuilder::build(&app, BuildMode::Debug).unwrap();
-    let lock = Lockfile::load(&app.join("nexa.lock")).unwrap().unwrap();
+    let lock = Lockfile::load(&app.join("ilico.lock")).unwrap().unwrap();
     assert!(lock.packages.iter().any(|p| p.name == "lib"));
     assert!(lock.packages.iter().any(|p| p.name == "app"));
 
@@ -66,11 +66,11 @@ fn manifest_rejects_unsafe_paths() {
     let err = Manifest::load_from_dir(&root).unwrap_err();
     assert!(err.contains("build.output"));
 
-    let content = fs::read_to_string(root.join("nexa.toml")).unwrap();
+    let content = fs::read_to_string(root.join("ilico.toml")).unwrap();
     let mut manifest: Manifest = toml::from_str(&content).unwrap();
     manifest.build.output = "build".to_string();
     manifest.build.entry = "/etc/passwd".to_string();
-    manifest.save(&root.join("nexa.toml")).unwrap();
+    manifest.save(&root.join("ilico.toml")).unwrap();
     let err = Manifest::load_from_dir(&root).unwrap_err();
     assert!(err.contains("build.entry"));
     let _ = fs::remove_dir_all(&root);
@@ -134,5 +134,50 @@ fn transitive_path_dependencies_are_resolved() {
     let names: Vec<_> = resolved.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&"a"));
     assert!(names.contains(&"b"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_project_files_get_rename_guidance_not_silent_support() {
+    // nexa.toml only: load must stop with the rename instruction.
+    let root = temp_dir("legacy_manifest");
+    ProjectTemplate::create_project(&root, "legacy").unwrap();
+    fs::rename(root.join("ilico.toml"), root.join("nexa.toml")).unwrap();
+    let err = Manifest::load_from_dir(&root).unwrap_err();
+    assert!(err.contains("Rename 'nexa.toml' to 'ilico.toml'"), "{}", err);
+    // Renaming is the whole migration: the same project then loads.
+    fs::rename(root.join("nexa.toml"), root.join("ilico.toml")).unwrap();
+    Manifest::load_from_dir(&root).unwrap();
+    let _ = fs::remove_dir_all(&root);
+
+    // Both manifests: ambiguous, so an error naming the old file.
+    let root = temp_dir("both_manifests");
+    ProjectTemplate::create_project(&root, "both").unwrap();
+    fs::copy(root.join("ilico.toml"), root.join("nexa.toml")).unwrap();
+    let err = Manifest::load_from_dir(&root).unwrap_err();
+    assert!(err.contains("both 'ilico.toml' and the old 'nexa.toml'"), "{}", err);
+    let _ = fs::remove_dir_all(&root);
+
+    // nexa.lock only: build stops with rename/delete guidance and
+    // does not create ilico.lock behind the user's back.
+    let root = temp_dir("legacy_lock");
+    ProjectTemplate::create_project(&root, "legacylock").unwrap();
+    fs::rename(root.join("ilico.lock"), root.join("nexa.lock")).unwrap();
+    let err = NativeBuilder::build(&root, BuildMode::Debug).unwrap_err();
+    assert!(err.contains("Rename 'nexa.lock' to 'ilico.lock'"), "{}", err);
+    assert!(!root.join("ilico.lock").exists());
+    fs::rename(root.join("nexa.lock"), root.join("ilico.lock")).unwrap();
+    NativeBuilder::build(&root, BuildMode::Debug).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_package_manifest_error_addresses_the_package_author() {
+    let root = temp_dir("legacy_package");
+    ProjectTemplate::create_project(&root, "oldpkg").unwrap();
+    fs::rename(root.join("ilico.toml"), root.join("nexa.toml")).unwrap();
+    let err = Manifest::load_package_from_dir(&root).unwrap_err();
+    assert!(err.contains("still uses 'nexa.toml'"), "{}", err);
+    assert!(err.contains("in the package repository"), "{}", err);
     let _ = fs::remove_dir_all(&root);
 }

@@ -43,7 +43,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn write_package(dir: &Path, name: &str, version: &str, body: &str) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(
-        dir.join("nexa.toml"),
+        dir.join("ilico.toml"),
         format!(
             "[project]\nname = \"{}\"\nversion = \"{}\"\ndescription = \"test package\"\nauthors = []\n\n[language]\nversion = \"1.1\"\n\n[build]\nentry = \"src/main.nexa\"\ntarget = \"native\"\noptimization = \"release\"\noutput = \"build\"\n\n[dependencies]\n",
             name, version
@@ -143,7 +143,7 @@ fn pinned_git_dependency_rebuilds_offline_from_cache() {
         checksum: "x".to_string(),
         dependencies: vec![],
     });
-    lock.save(&app.join("nexa.lock")).unwrap();
+    lock.save(&app.join("ilico.lock")).unwrap();
 
     // The remote disappears; the pinned checkout must still resolve.
     fs::rename(&lib, root.join("lib-gone")).unwrap();
@@ -186,7 +186,7 @@ fn branch_dependency_only_moves_on_refresh() {
     .unwrap();
     assert!(cached[0].source_desc.ends_with(&sha1));
 
-    // ...and only refresh (nexa update) picks the new commit up.
+    // ...and only refresh (ilico update) picks the new commit up.
     let updated = DependencyManager::resolve_all_with_options(
         &manifest,
         &app,
@@ -238,7 +238,7 @@ fn index_search_and_simple_version_dependency() {
     assert_eq!(search(&entries, "nope").len(), 0);
     assert_eq!(entries[0].latest().unwrap().version, "0.1.0");
 
-    // `math = "0.1.0"` in nexa.toml resolves through the index and
+    // `math = "0.1.0"` in ilico.toml resolves through the index and
     // pins the reviewed commit.
     let (app, manifest) = app_with_dep(
         &root,
@@ -282,7 +282,7 @@ fn manifest_git_dependency_round_trips_and_validates() {
     let root = temp_dir("manifest_git");
     let app = root.join("app");
     write_package(&app, "app", "1.0.0", "print(1)\n");
-    let toml_path = app.join("nexa.toml");
+    let toml_path = app.join("ilico.toml");
     let mut content = fs::read_to_string(&toml_path).unwrap();
     content.push_str(
         "math = { git = \"https://github.com/NEXA-New-Language/nexa-math\", tag = \"v0.1.0\" }\nstrings = \"0.1.0\"\n",
@@ -416,7 +416,7 @@ fn git_subdir_dependency_resolves_inside_monorepo() {
             dependencies: vec![],
         });
     }
-    lock.save(&app.join("nexa.lock")).unwrap();
+    lock.save(&app.join("ilico.lock")).unwrap();
     fs::rename(&mono, root.join("mono-gone")).unwrap();
     let again = DependencyManager::resolve_all_with_options(
         &manifest,
@@ -530,7 +530,7 @@ fn subdir_traversal_and_misuse_are_rejected() {
     // Manifest-level misuse: subdir without git, and with path.
     let app2 = root.join("app2");
     write_package(&app2, "app2", "1.0.0", "print(1)\n");
-    let toml_path = app2.join("nexa.toml");
+    let toml_path = app2.join("ilico.toml");
     let base = fs::read_to_string(&toml_path).unwrap();
     fs::write(&toml_path, format!("{}alpha = {{ subdir = \"packages/alpha\" }}\n", base)).unwrap();
     let err = Manifest::load_from_dir(&app2).unwrap_err();
@@ -557,9 +557,9 @@ fn subdir_traversal_and_misuse_are_rejected() {
     assert!(err.contains("invalid subdir"), "unexpected: {}", err);
 
     // No subdir anywhere: the saved manifest must not mention it
-    // (existing nexa.toml files stay byte-compatible in shape).
+    // (manifests without subdir stay byte-compatible in shape).
     let (app3, _manifest3) = app_with_dep(&root, "alpha", detailed_git(&url, None, Some("main")));
-    let saved = fs::read_to_string(app3.join("nexa.toml")).unwrap();
+    let saved = fs::read_to_string(app3.join("ilico.toml")).unwrap();
     assert!(!saved.contains("subdir ="), "saved manifest:\n{}", saved);
 
     let _ = fs::remove_dir_all(&root);

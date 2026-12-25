@@ -1,5 +1,5 @@
 [package]
-name = "nexa"
+name = "ilico"
 version = "2.0.0"
 edition = "2021"
 authors = ["NEXA Core Team"]
@@ -9,16 +9,15 @@ homepage = "https://github.com/NEXA-New-Language/nexa"
 repository = "https://github.com/NEXA-New-Language/nexa"
 readme = "README.md"
 
-# The tool is called ilico (since v2.0.0). The same binary also ships
-# under its old name, nexa, so existing scripts and articles keep
-# working through the 2.x series. Both names run identical code; the
-# program looks at argv[0] only to label its own help and version.
-[[bin]]
-name = "ilico"
-path = "src/main.rs"
+# The language is NEXA; its build and package tool is ilico. The
+# library crate keeps the language name, while the only shipped
+# command is ilico (the old nexa command was removed in v2.0.0).
+[lib]
+name = "nexa"
+path = "src/lib.rs"
 
 [[bin]]
-name = "nexa"
+name = "ilico"
 path = "src/main.rs"
 
 [dependencies]

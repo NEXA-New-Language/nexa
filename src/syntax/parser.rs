@@ -166,7 +166,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `import "utils.nexa"` loads a file relative to this file; `import
-    /// mylib` loads a package declared in nexa.toml `[dependencies]`.
+    /// mylib` loads a package declared in ilico.toml `[dependencies]`.
     fn parse_import_stmt(&mut self) -> Result<Stmt, Diagnostic> {
         let start_span = self.advance().span;
         let tok = self.advance();

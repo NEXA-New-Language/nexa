@@ -23,16 +23,16 @@ pub const FILE_RUNTIME_C: &str = include_str!("file_runtime.c");
 
 /// Compilation target. The default is the host x86-64; `Aarch64` emits
 /// AArch64 (ARM64) Linux code, linked with the cross-compiler named by
-/// the `NEXA_AARCH64_CC` environment variable (default
+/// the `ILICO_AARCH64_CC` environment variable (default
 /// `aarch64-linux-gnu-gcc`) and the sysroot named by
-/// `NEXA_AARCH64_SYSROOT` when set. `Win64` emits Windows x86-64 code
+/// `ILICO_AARCH64_SYSROOT` when set. `Win64` emits Windows x86-64 code
 /// (PE32+), linked with the MinGW cross-compiler named by
-/// `NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). `Macos`
+/// `ILICO_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). `Macos`
 /// emits Intel macOS (x86_64) Mach-O code, linked with the compiler
-/// command named by `NEXA_MACOS_CC` (default `zig cc -target
+/// command named by `ILICO_MACOS_CC` (default `zig cc -target
 /// x86_64-macos.11.0-none`). `MacosArm` emits Apple Silicon macOS
 /// (aarch64) Mach-O code, linked with the compiler command named by
-/// `NEXA_MACOS_ARM_CC` (default `zig cc -target
+/// `ILICO_MACOS_ARM_CC` (default `zig cc -target
 /// aarch64-macos.11.0-none`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
@@ -54,7 +54,7 @@ impl Target {
         "aarch64-apple-darwin",
     ];
 
-    /// The target this `nexa` binary itself runs on, detected from the
+    /// The target this `ilico` binary itself runs on, detected from the
     /// host platform (never hard-coded to one machine). Unknown hosts
     /// fall back to the historic x86-64 Linux default.
     pub fn host() -> Target {
@@ -120,7 +120,7 @@ pub(crate) fn with_compiler_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T
     }
     std::thread::scope(|scope| {
         let handle = std::thread::Builder::new()
-            .name("nexa-compiler".to_string())
+            .name("ilico-compiler".to_string())
             .stack_size(256 * 1024 * 1024)
             .spawn_scoped(scope, || {
                 ON_COMPILER_STACK.with(|flag| flag.set(true));
@@ -465,12 +465,12 @@ pub fn link_native_binary(
 }
 
 /// Link with an explicit target. For `Aarch64` the cross-compiler comes
-/// from `NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) and the
-/// sysroot from `NEXA_AARCH64_SYSROOT` when set; the cross tools also need
+/// from `ILICO_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) and the
+/// sysroot from `ILICO_AARCH64_SYSROOT` when set; the cross tools also need
 /// their host libraries (e.g. libopcodes/libbfd) on `LD_LIBRARY_PATH`,
 /// which the caller sets up. For `Macos` the compiler command comes from
-/// `NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`);
-/// for `MacosArm` it comes from `NEXA_MACOS_ARM_CC` (default `zig cc
+/// `ILICO_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`);
+/// for `MacosArm` it comes from `ILICO_MACOS_ARM_CC` (default `zig cc
 /// -target aarch64-macos.11.0-none`).
 pub fn link_native_binary_for_target(
     asm_path: &Path,
@@ -525,7 +525,7 @@ pub fn link_native_binary_staged(
 ) -> Result<LinkReport, LinkFailure> {
     let mut report = LinkReport::default();
     let runtime_path: Option<PathBuf> = if ui {
-        let path = PathBuf::from(format!("{}.nexa-ui-runtime.c", output_path.display()));
+        let path = PathBuf::from(format!("{}.ilico-ui-runtime.c", output_path.display()));
         if let Err(e) = fs::write(&path, ui::RUNTIME_C) {
             return Err(LinkFailure {
                 stage: LinkStage::Assemble,
@@ -538,7 +538,7 @@ pub fn link_native_binary_staged(
         None
     };
     let file_runtime_path =
-        PathBuf::from(format!("{}.nexa-file-runtime.c", output_path.display()));
+        PathBuf::from(format!("{}.ilico-file-runtime.c", output_path.display()));
     if let Err(e) = fs::write(&file_runtime_path, FILE_RUNTIME_C) {
         if let Some(path) = &runtime_path {
             let _ = fs::remove_file(path);
@@ -570,7 +570,7 @@ pub fn link_native_binary_staged(
 
 /// Object file path for an input: `<input>.o` next to the input, so
 /// the generated assembly `name.s` assembles to `name.s.o` and the
-/// runtime sources to `<output>.nexa-*-runtime.c.o`. All are removed
+/// runtime sources to `<output>.ilico-*-runtime.c.o`. All are removed
 /// after linking.
 fn object_path(input: &Path) -> PathBuf {
     PathBuf::from(format!("{}.o", input.display()))
@@ -609,22 +609,22 @@ fn link_attempt(
     let (cc, sysroot): (String, Option<String>) = match target {
         Target::X86_64 => ("cc".to_string(), None),
         Target::Aarch64 => (
-            std::env::var("NEXA_AARCH64_CC")
+            std::env::var("ILICO_AARCH64_CC")
                 .unwrap_or_else(|_| "aarch64-linux-gnu-gcc".to_string()),
-            std::env::var("NEXA_AARCH64_SYSROOT").ok(),
+            std::env::var("ILICO_AARCH64_SYSROOT").ok(),
         ),
         Target::Win64 => (
-            std::env::var("NEXA_WIN64_CC")
+            std::env::var("ILICO_WIN64_CC")
                 .unwrap_or_else(|_| "x86_64-w64-mingw32-gcc-posix".to_string()),
             None,
         ),
         Target::Macos => (
-            std::env::var("NEXA_MACOS_CC")
+            std::env::var("ILICO_MACOS_CC")
                 .unwrap_or_else(|_| "zig cc -target x86_64-macos.11.0-none".to_string()),
             None,
         ),
         Target::MacosArm => (
-            std::env::var("NEXA_MACOS_ARM_CC")
+            std::env::var("ILICO_MACOS_ARM_CC")
                 .unwrap_or_else(|_| "zig cc -target aarch64-macos.11.0-none".to_string()),
             None,
         ),

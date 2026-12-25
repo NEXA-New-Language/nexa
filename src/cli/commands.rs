@@ -2,7 +2,9 @@ use crate::project::builder::{BuildMode, BuildOptions, NativeBuilder};
 use crate::project::dependency::{join_subdir, DependencyManager};
 use crate::project::git::{checkout_git, GitSelector};
 use crate::project::index::{find_package, load_index, search as index_search, IndexOptions};
-use crate::project::manifest::DependencyConfig;
+use crate::project::manifest::{
+    current_lock_path, DependencyConfig, LEGACY_MANIFEST_FILE, MANIFEST_FILE,
+};
 use crate::project::lockfile::Lockfile;
 use crate::project::manifest::Manifest;
 use crate::project::template::ProjectTemplate;
@@ -36,8 +38,16 @@ impl CliHandler {
             .and_then(|n| n.to_str())
             .unwrap_or("app");
 
-        if current_dir.join("nexa.toml").exists() {
-            return Err("Error: 'nexa.toml' already exists in current directory.".to_string());
+        if current_dir.join(LEGACY_MANIFEST_FILE).exists()
+            && !current_dir.join(MANIFEST_FILE).exists()
+        {
+            return Err(
+                "Error: Found 'nexa.toml' in current directory. Since v2.0.0 the project file is named 'ilico.toml'.\nHint: Rename 'nexa.toml' to 'ilico.toml' (and 'nexa.lock' to 'ilico.lock' if present), then run ilico again."
+                    .to_string(),
+            );
+        }
+        if current_dir.join(MANIFEST_FILE).exists() {
+            return Err("Error: 'ilico.toml' already exists in current directory.".to_string());
         }
         ProjectTemplate::create_project(&current_dir, name)?;
         println!(
@@ -259,7 +269,7 @@ impl CliHandler {
         }
 
         println!("    Running {} test(s)", test_files.len());
-        let temp_bin = project_dir.join("build").join("__nexa_test_bin");
+        let temp_bin = project_dir.join("build").join("__ilico_test_bin");
         let (manifest, _) = Manifest::load_from_dir(&project_dir)?;
         let ctx = Self::import_context(&project_dir, &manifest);
 
@@ -342,7 +352,7 @@ impl CliHandler {
     /// `--subdir` names the folder inside a git repository that
     /// holds the package (monorepo layout); index entries may carry
     /// it too, in which case `ilico add <name>` just works.
-    /// The dependency is fetched and validated before nexa.toml is
+    /// The dependency is fetched and validated before ilico.toml is
     /// touched, so a bad name/URL never leaves a broken manifest.
     pub fn handle_add(
         name: Option<&str>,
@@ -367,7 +377,7 @@ impl CliHandler {
                 "Error: Package name required with --path. Example: ilico add helper --path ../helper",
             )?;
             let dep_dir = project_dir.join(path);
-            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir)
+            let (dep_manifest, _) = Manifest::load_package_from_dir(&dep_dir)
                 .map_err(|e| format!("Error adding dependency '{}':\n{}", name, e))?;
             if dep_manifest.project.name != name {
                 return Err(format!(
@@ -408,7 +418,7 @@ impl CliHandler {
                 subdir_opt,
                 name.unwrap_or("package"),
             )?;
-            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir).map_err(|e| {
+            let (dep_manifest, _) = Manifest::load_package_from_dir(&dep_dir).map_err(|e| {
                 format!(
                     "Error: '{}' does not look like a NEXA package:\n{}",
                     url, e
@@ -494,7 +504,7 @@ impl CliHandler {
                 options.offline,
             )?;
             let dep_dir = join_subdir(&checkout.path, entry.subdir.as_deref(), pkg_name)?;
-            let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir).map_err(|e| {
+            let (dep_manifest, _) = Manifest::load_package_from_dir(&dep_dir).map_err(|e| {
                 format!(
                     "Error: Index package '{}' does not look like a NEXA package:\n{}",
                     pkg_name, e
@@ -516,7 +526,7 @@ impl CliHandler {
 
         manifest.dependencies.insert(dep_name.clone(), dep);
         manifest.save(&manifest_path)?;
-        println!("      Adding `{}` to dependencies in nexa.toml", dep_name);
+        println!("      Adding `{}` to dependencies in ilico.toml", dep_name);
         Self::handle_update_inner(false)?;
         Ok(())
     }
@@ -551,16 +561,16 @@ impl CliHandler {
 
         if DependencyManager::remove_dependency(&mut manifest, name) {
             manifest.save(&manifest_path)?;
-            println!("    Removing `{}` from dependencies in nexa.toml", name);
+            println!("    Removing `{}` from dependencies in ilico.toml", name);
             Self::handle_update_inner(false)?;
         } else {
-            println!("   Dependency `{}` was not found in nexa.toml", name);
+            println!("   Dependency `{}` was not found in ilico.toml", name);
         }
         Ok(())
     }
 
     /// `ilico update` fetches: branch dependencies and the index move
-    /// to their latest state, then nexa.lock is rewritten with the
+    /// to their latest state, then ilico.lock is rewritten with the
     /// new pinned commits.
     pub fn handle_update() -> Result<(), String> {
         Self::handle_update_inner(true)
@@ -569,7 +579,7 @@ impl CliHandler {
     fn handle_update_inner(refresh: bool) -> Result<(), String> {
         let project_dir = Self::find_project_root()?;
         let (manifest, _) = Manifest::load_from_dir(&project_dir)?;
-        let lock_path = project_dir.join("nexa.lock");
+        let lock_path = current_lock_path(&project_dir)?;
 
         let resolved = if refresh {
             DependencyManager::resolve_all_for_update(&manifest, &project_dir)?
@@ -596,12 +606,12 @@ impl CliHandler {
         }
         lockfile.packages.sort_by(|a, b| a.name.cmp(&b.name));
         lockfile.save(&lock_path)?;
-        println!("     Updated nexa.lock");
+        println!("     Updated ilico.lock");
         Ok(())
     }
 
     /// The import context for this project: package name -> entry file,
-    /// from nexa.toml `[dependencies]`. Resolution failures fall back to an
+    /// from ilico.toml `[dependencies]`. Resolution failures fall back to an
     /// empty context (file imports still work; a package import then errors
     /// with a hint to declare the package).
     fn import_context(
@@ -622,13 +632,16 @@ impl CliHandler {
     fn find_project_root() -> Result<PathBuf, String> {
         let mut curr = env::current_dir().map_err(|e| e.to_string())?;
         loop {
-            if curr.join("nexa.toml").exists() {
+            // Either marker ends the search: a legacy project must
+            // produce the rename guidance for *that* directory, not
+            // silently bind to a parent project.
+            if curr.join(MANIFEST_FILE).exists() || curr.join(LEGACY_MANIFEST_FILE).exists() {
                 return Ok(curr);
             }
             if !curr.pop() {
                 break;
             }
         }
-        Err("Error: Could not find 'nexa.toml' in current directory or any parent directory.\nHint: Run 'ilico init' to create a project here.".to_string())
+        Err("Error: Could not find 'ilico.toml' in current directory or any parent directory.\nHint: Run 'ilico init' to create a project here.".to_string())
     }
 }

@@ -91,12 +91,51 @@ pub enum DependencyConfig {
     },
 }
 
+pub const MANIFEST_FILE: &str = "ilico.toml";
+pub const LEGACY_MANIFEST_FILE: &str = "nexa.toml";
+pub const LOCK_FILE: &str = "ilico.lock";
+pub const LEGACY_LOCK_FILE: &str = "nexa.lock";
+
+/// The one current lockfile path for a project. A leftover
+/// `nexa.lock` is not read: v2.0.0 renamed the tool's files, and
+/// silently keeping two names would preserve exactly the ambiguity
+/// the rename removes. The error tells the user the one-step fix.
+pub fn current_lock_path(dir: &Path) -> Result<PathBuf, String> {
+    let legacy = dir.join(LEGACY_LOCK_FILE);
+    if legacy.exists() {
+        if dir.join(LOCK_FILE).exists() {
+            return Err(format!(
+                "Error: Found both 'ilico.lock' and the old 'nexa.lock' in '{}'.\nHint: Delete 'nexa.lock'; ilico only uses 'ilico.lock' since v2.0.0.",
+                dir.display()
+            ));
+        }
+        return Err(format!(
+            "Error: Found 'nexa.lock' in '{}'. Since v2.0.0 the lockfile is named 'ilico.lock'.\nHint: Rename 'nexa.lock' to 'ilico.lock', or delete it and run 'ilico update'.",
+            dir.display()
+        ));
+    }
+    Ok(dir.join(LOCK_FILE))
+}
+
 impl Manifest {
     pub fn load_from_dir(dir: &Path) -> Result<(Self, PathBuf), String> {
-        let manifest_path = dir.join("nexa.toml");
-        if !manifest_path.exists() {
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let legacy_path = dir.join(LEGACY_MANIFEST_FILE);
+        if manifest_path.exists() && legacy_path.exists() {
             return Err(format!(
-                "Could not find 'nexa.toml' in '{}'.\nHint: Run 'ilico init' or 'ilico new <name>' to create a project.",
+                "Error: Found both 'ilico.toml' and the old 'nexa.toml' in '{}'.\nHint: Delete or rename 'nexa.toml'; ilico only reads 'ilico.toml' since v2.0.0.",
+                dir.display()
+            ));
+        }
+        if !manifest_path.exists() {
+            if legacy_path.exists() {
+                return Err(format!(
+                    "Error: Found 'nexa.toml' in '{}'. Since v2.0.0 the project file is named 'ilico.toml'.\nHint: Rename 'nexa.toml' to 'ilico.toml' (and 'nexa.lock' to 'ilico.lock' if present), then run ilico again.",
+                    dir.display()
+                ));
+            }
+            return Err(format!(
+                "Could not find 'ilico.toml' in '{}'.\nHint: Run 'ilico init' or 'ilico new <name>' to create a project.",
                 dir.display()
             ));
         }
@@ -109,6 +148,29 @@ impl Manifest {
 
         manifest.validate(&manifest_path)?;
         Ok((manifest, manifest_path))
+    }
+
+    /// Load a dependency package's manifest. Same ilico.toml-only
+    /// rule as projects, but the guidance is addressed to the
+    /// package author: telling a user to rename a file inside the
+    /// git cache checkout would be wrong, because the next fetch
+    /// would restore it and the fix belongs in the package repo.
+    pub fn load_package_from_dir(dir: &Path) -> Result<(Self, PathBuf), String> {
+        let manifest_path = dir.join(MANIFEST_FILE);
+        let legacy_path = dir.join(LEGACY_MANIFEST_FILE);
+        if manifest_path.exists() && legacy_path.exists() {
+            return Err(format!(
+                "Error: Package in '{}' contains both 'ilico.toml' and the old 'nexa.toml'.\nHint: The package needs updating: remove 'nexa.toml' from the package repository; ilico only reads 'ilico.toml' since v2.0.0.",
+                dir.display()
+            ));
+        }
+        if !manifest_path.exists() && legacy_path.exists() {
+            return Err(format!(
+                "Error: Package in '{}' still uses 'nexa.toml'. Since v2.0.0 package manifests are named 'ilico.toml'.\nHint: The package needs updating: rename 'nexa.toml' to 'ilico.toml' in the package repository, then publish or pin the updated revision.",
+                dir.display()
+            ));
+        }
+        Self::load_from_dir(dir)
     }
 
     pub fn validate(&self, path: &Path) -> Result<(), String> {
@@ -303,7 +365,7 @@ fn validate_dependency(name: &str, dep: &DependencyConfig, filename: &str) -> Re
 }
 
 /// A `subdir` names the folder inside a git checkout that holds the
-/// package. It is written by the index (or by hand in nexa.toml), so
+/// package. It is written by the index (or by hand in ilico.toml), so
 /// treat it as untrusted input: a plain relative path with `/`
 /// separators, no empty / `.` / `..` components, no backslashes, no
 /// leading or trailing slash. Anything else could point resolution

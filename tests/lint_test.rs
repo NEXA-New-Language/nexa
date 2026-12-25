@@ -1,4 +1,4 @@
-//! Tests for `nexa lint`: unused declarations, unused actions and
+//! Tests for `ilico lint`: unused declarations, unused actions and
 //! parameters, shadowing, and UI state usage.
 
 use nexa::diagnostics::Severity;

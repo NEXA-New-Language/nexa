@@ -14,7 +14,7 @@ version = "1.0"
 "#;
     let manifest: Manifest = toml::from_str(toml_str).expect("Should parse");
     manifest
-        .validate(Path::new("nexa.toml"))
+        .validate(Path::new("ilico.toml"))
         .expect("Should be valid");
 
     // デフォルト値の検証
@@ -35,7 +35,7 @@ version = "1.0.0"
 version = "1.0"
 "#;
     let manifest: Manifest = toml::from_str(toml_str).expect("Should parse");
-    let res = manifest.validate(Path::new("nexa.toml"));
+    let res = manifest.validate(Path::new("ilico.toml"));
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert!(err.contains("must start with an ASCII letter"));
@@ -52,7 +52,7 @@ version = "invalid_version"
 version = "1.0"
 "#;
     let manifest: Manifest = toml::from_str(toml_str).expect("Should parse");
-    let res = manifest.validate(Path::new("nexa.toml"));
+    let res = manifest.validate(Path::new("ilico.toml"));
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert!(err.contains("Version must be in SemVer format"));
@@ -72,7 +72,7 @@ version = "1.0"
 target = "wasm32"
 "#;
     let manifest: Manifest = toml::from_str(toml_str).expect("Should parse");
-    let res = manifest.validate(Path::new("nexa.toml"));
+    let res = manifest.validate(Path::new("ilico.toml"));
     assert!(res.is_err());
     let err = res.unwrap_err();
     assert!(err.contains("Unsupported build target 'wasm32'"));

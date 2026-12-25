@@ -7,8 +7,8 @@ Current release: **v2.0.0**. Targets: x86-64 Linux, ARM Linux,
 Windows x86-64, Intel Mac, and Apple Silicon Mac.
 
 The build and package tool is called **ilico** (Latin for "on the
-spot, immediately"). It was previously the `nexa` command; that name
-still works and ships alongside `ilico` through the 2.x series.
+spot, immediately"). Since v2.0.0 it is the only command; the old
+`nexa` command was removed, not kept as an alias.
 
 [Official site](https://nexa-new-language.github.io/) ·
 [Playground](https://nexa-new-language.github.io/playground.html) ·
@@ -18,16 +18,18 @@ still works and ships alongside `ilico` through the 2.x series.
 
 ## What's new in v2.0.0
 
-- **The tool has a name: ilico.** NEXA's build and package tool is now
+- **The tool has a name: ilico.** NEXA's build and package tool is
   `ilico` — `ilico new`, `ilico run`, `ilico add`, `ilico search`.
-  The language is still NEXA, files are still `.nexa`, and projects
-  still use `nexa.toml` / `nexa.lock`. The old `nexa` command ships
-  alongside and keeps working, with no warning, through the 2.x
-  series, so existing scripts and articles do not break. Why rename:
-  `nexa` collided with several other tools (some with the same
-  subcommands), and a wrong tool answering is a confusing way to get
-  stuck. Release archives keep their `nexa-<version>-<target>` names
-  for now and contain both binaries.
+  The language is still NEXA and files are still `.nexa`, but the
+  old `nexa` command is gone: keeping it would have kept the name
+  collisions that caused the rename, and compatibility names only
+  accumulate difficulty. Project files are `ilico.toml` /
+  `ilico.lock`; an old project needs only those two renames, and
+  ilico stops with that instruction when it finds `nexa.toml`.
+  Release archives are `ilico-<version>-<target>.*` and contain
+  only the `ilico` binary. Tool environment variables are now
+  `ILICO_CACHE_DIR`, `ILICO_OFFLINE`, and `ILICO_INDEX_URL`, and
+  the package cache lives under `~/.cache/ilico/`.
 
 ## What's new in v1.9.1
 
@@ -95,22 +97,24 @@ Full history: https://nexa-new-language.github.io/changelog.html
 
 Downloads the latest release from
 [GitHub Releases](https://github.com/NEXA-New-Language/nexa/releases),
-verifies its SHA-256 checksum, and installs `ilico` (and the old `nexa` name) into `~/.cargo/bin`.
+verifies its SHA-256 checksum, and installs `ilico` into `~/.cargo/bin`.
+An existing old `nexa` binary is left in place; the installer only
+notes that it is no longer used.
 If no prebuilt binary is available yet, it builds from source
 automatically. `./install.sh --from-source` always builds from source.
 Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
 Intel Mac, Apple Silicon Mac) are on the Releases page; `install.sh`
 currently only downloads the Linux x86-64 one. Pin a version with
-`NEXA_VERSION=2.0.0 ./install.sh`.
+`ILICO_VERSION=2.0.0 ./install.sh`.
 
 **From source:**
 
 ```sh
-cargo install --git https://github.com/NEXA-New-Language/nexa --locked nexa
+cargo install --git https://github.com/NEXA-New-Language/nexa --locked ilico
 ```
 
-(The crate is still named `nexa`; installing it provides both the
-`ilico` and `nexa` commands.) Requires cargo and `cc`. Verify with `ilico --version`. The release
+(The package is named `ilico`; the library crate keeps the
+language name `nexa`.) Requires cargo and `cc`. Verify with `ilico --version`. The release
 profile (`opt-level = 3`, LTO, stripped) keeps the installed compiler
 around 1.2 MB.
 
@@ -127,14 +131,13 @@ git push origin v2.0.0
 `.github/workflows/release.yml` builds the release compiler, runs the
 full test suite, and uploads the prebuilt binaries for all five targets
 to the GitHub Release for that tag:
-`nexa-<version>-x86_64-linux.tar.gz`,
-`nexa-<version>-aarch64-linux.tar.gz`,
-`nexa-<version>-x86_64-windows.zip`,
-`nexa-<version>-x86_64-macos.tar.gz`, and
-`nexa-<version>-aarch64-macos.tar.gz` (each plus its `.sha256`).
-Archive names keep the `nexa-` prefix for now (the ecosystem release
-collects them by that pattern); each archive contains both the
-`ilico` and `nexa` binaries.
+`ilico-<version>-x86_64-linux.tar.gz`,
+`ilico-<version>-aarch64-linux.tar.gz`,
+`ilico-<version>-x86_64-windows.zip`,
+`ilico-<version>-x86_64-macos.tar.gz`, and
+`ilico-<version>-aarch64-macos.tar.gz` (each plus its `.sha256`).
+Each archive contains only the `ilico` binary (plus LICENSE,
+README, and examples). The SBOM asset is `ilico-sbom.spdx.json`.
 
 ## Build the compiler
 
@@ -173,8 +176,8 @@ ilico run example.nexa
 ilico example.nexa
 ```
 
-Project metadata lives in `nexa.toml`; resolved package state lives in
-`nexa.lock`. Build output is written under the configured `build` directory.
+Project metadata lives in `ilico.toml`; resolved package state lives in
+`ilico.lock`. Build output is written under the configured `build` directory.
 
 ## Implemented language surface
 
@@ -321,8 +324,8 @@ PR #17 (headless UI tests pass under QEMU).
 
 Select the target with `ilico build --target aarch64-unknown-linux-gnu`
 (or the library API). Linking uses the cross-compiler in
-`NEXA_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) with
-`--sysroot=$NEXA_AARCH64_SYSROOT` when that variable is set. The
+`ILICO_AARCH64_CC` (default `aarch64-linux-gnu-gcc`) with
+`--sysroot=$ILICO_AARCH64_SYSROOT` when that variable is set. The
 `tests/aarch64_test.rs` suite builds small programs and runs them under
 `qemu-aarch64-static` when the toolchain is present, and passes vacuously
 otherwise.
@@ -342,7 +345,7 @@ headless-verified only so far.
 
 Select the target with `ilico build --target x86_64-pc-windows-gnu`
 (or the library API). Linking uses the cross-compiler in
-`NEXA_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). The
+`ILICO_WIN64_CC` (default `x86_64-w64-mingw32-gcc-posix`). The
 `tests/win64_test.rs` suite builds small programs and runs them under
 Wine when the toolchain is present, and passes vacuously otherwise.
 ## macOS (Intel, x86-64)
@@ -359,7 +362,7 @@ instead of raw syscalls. UI programs are not supported on Intel Mac
 
 Select the target with `ilico build --target x86_64-apple-darwin`
 (or the library API). Linking uses the compiler command in
-`NEXA_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`); Zig
+`ILICO_MACOS_CC` (default `zig cc -target x86_64-macos.11.0-none`); Zig
 bundles the macOS SDK, so it can assemble and link Mach-O binaries on
 Linux. The `tests/macos_test.rs` suite pins the Mach-O conventions and
 checks that programs link into a valid Mach-O 64-bit x86_64 executable
@@ -372,7 +375,7 @@ emulator here — so the tests verify assemble + link, not runtime output.
 Apple Silicon Macs are the fifth target (`src/codegen/macos_arm.rs`),
 selected with `ilico build --target aarch64-apple-darwin`. Like Intel
 Mac it links through Zig (`zig cc -target aarch64-macos...`, overridable
-via `NEXA_MACOS_ARM_CC`), because the Apple SDK cannot be redistributed
+via `ILICO_MACOS_ARM_CC`), because the Apple SDK cannot be redistributed
 for use on Linux. UI programs target Apple Silicon as well, but
 real Mac windows are not yet verified — headless only so far. ARM
 Windows is not a native target (x86-64 binaries run via Prism
@@ -529,7 +532,7 @@ Split a program across files and reuse libraries:
 
 - `import "utils.nexa"` loads a file relative to the importing file.
   `import "lib/helpers.nexa"` works for subdirectories.
-- `import mylib` loads a package declared in nexa.toml `[dependencies]`
+- `import mylib` loads a package declared in ilico.toml `[dependencies]`
   (added with `ilico add mylib`, `ilico add --git <url>`, or
   `ilico add mylib --path ../mylib`); it resolves to that package's
   entry file.
@@ -747,13 +750,15 @@ UI counter example.
 
 ## Project system notes
 
-`nexa.toml` and `nexa.lock` are preserved. Dependencies come from the
-curated index (`ilico add math`, `ilico search`), a git URL
+`ilico.toml` and `ilico.lock` are the project files. Dependencies come
+from the curated index (`ilico add math`, `ilico search`), a git URL
 (`ilico add --git <url> --tag v0.1.0`), or a local path. Git checkouts are
-cached under `~/.cache/nexa/git/`; `nexa.lock` pins the full commit SHA
+cached under `~/.cache/ilico/git/` (`ILICO_CACHE_DIR` overrides the
+cache root; `ILICO_OFFLINE=1` forbids fetching and `ILICO_INDEX_URL`
+overrides the index). `ilico.lock` pins the full commit SHA
 (`git+<url>#<SHA>`), so cached commits rebuild offline and only
 `ilico update` fetches. Dependencies resolve transitively and are
-cycle-checked and verified against `nexa.lock` during builds. There is no
+cycle-checked and verified against `ilico.lock` during builds. There is no
 build-time code execution, but dependency code runs with the program's full
 runtime permissions — only add packages you trust.
 `import mylib` resolves a package dependency to its entry file and merges its
