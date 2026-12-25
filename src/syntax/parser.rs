@@ -989,7 +989,36 @@ impl<'a> Parser<'a> {
             "TextField" | "Checkbox" => {
                 let is_text_field = name == "TextField";
                 self.expect(&TokenKind::LParen, "Expected '(' after component name.")?;
-                let bound = self.parse_expression(0)?;
+                let first = self.parse_expression(0)?;
+                // Checkbox also takes a display label first:
+                // Checkbox("Agree", checked). The one-argument form
+                // Checkbox(checked) keeps working and shows the bound
+                // variable's name as the label.
+                let (label, bound) = if self.check(&TokenKind::Comma) {
+                    if is_text_field {
+                        return Err(Diagnostic::error(
+                            "Syntax Error",
+                            self.file_name,
+                            self.current_span(),
+                            "TextField takes one argument: TextField(name).",
+                            None,
+                        ));
+                    }
+                    self.advance();
+                    let bound = self.parse_expression(0)?;
+                    if self.check(&TokenKind::Comma) {
+                        return Err(Diagnostic::error(
+                            "Syntax Error",
+                            self.file_name,
+                            self.current_span(),
+                            "Checkbox takes at most two arguments: Checkbox(\"label\", checked).",
+                            None,
+                        ));
+                    }
+                    (Some(first), bound)
+                } else {
+                    (None, first)
+                };
                 self.expect(&TokenKind::RParen, "Expected ')' after component argument.")?;
                 self.skip_newlines();
                 self.expect(&TokenKind::LBrace, "Expected '{' after component(...).")?;
@@ -1004,6 +1033,7 @@ impl<'a> Parser<'a> {
                     })
                 } else {
                     Ok(UiComponent::Checkbox {
+                        label,
                         bound,
                         handler,
                         span,
@@ -1772,8 +1802,21 @@ impl<'a> Parser<'a> {
                             stack.push((Node::Block(&handler.body), child));
                         }
                     }
-                    UiComponent::TextField { bound, handler, .. }
-                    | UiComponent::Checkbox { bound, handler, .. } => {
+                    UiComponent::TextField { bound, handler, .. } => {
+                        stack.push((Node::Expr(bound), child));
+                        if let Some(handler) = handler {
+                            stack.push((Node::Block(&handler.body), child));
+                        }
+                    }
+                    UiComponent::Checkbox {
+                        label,
+                        bound,
+                        handler,
+                        ..
+                    } => {
+                        if let Some(label) = label {
+                            stack.push((Node::Expr(label), child));
+                        }
                         stack.push((Node::Expr(bound), child));
                         if let Some(handler) = handler {
                             stack.push((Node::Block(&handler.body), child));

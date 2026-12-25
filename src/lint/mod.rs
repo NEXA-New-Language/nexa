@@ -403,8 +403,26 @@ impl Linter {
                     self.walk_block(&handler.body);
                 }
             }
-            UiComponent::TextField { bound, handler, .. }
-            | UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::TextField { bound, handler, .. } => {
+                self.walk_expr(bound);
+                if let Some(handler) = handler {
+                    self.push_scope();
+                    self.declare(&handler.param, DeclKind::Param);
+                    for stmt in &handler.body.statements {
+                        self.walk_stmt(stmt);
+                    }
+                    self.pop_scope();
+                }
+            }
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
+                if let Some(label) = label {
+                    self.walk_expr(label);
+                }
                 self.walk_expr(bound);
                 if let Some(handler) = handler {
                     self.push_scope();

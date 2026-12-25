@@ -3052,7 +3052,26 @@ impl SemanticAnalyzer {
                 }
                 Ok(())
             }
-            UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
+                if let Some(label) = label {
+                    let ty = self.analyze_expr(label)?;
+                    self.require_type(&ty, &Type::String, label.span())?;
+                } else if matches!(bound, Expr::Literal { lit: Literal::Str(_), .. }) {
+                    // Checkbox("Agree") alone: a label with nothing to
+                    // bind. Point at the two-argument form instead of
+                    // the generic state-variable error.
+                    return Err(self.error(
+                        bound.span(),
+                        "Checkbox with a label also needs a Bool state: Checkbox(\"Agree\", checked)."
+                            .to_string(),
+                        Some("Declare the value with 'state' inside app(...).".into()),
+                    ));
+                }
                 self.check_ui_bound(bound, &Type::Bool, "Checkbox")?;
                 if let Some(h) = handler {
                     self.analyze_ui_handler_body(&h.body, Some((&h.param, Type::Bool)))?;
@@ -5262,8 +5281,23 @@ impl<'a> InferCtx<'a> {
                     }
                 }
             }
-            UiComponent::TextField { bound, handler, .. }
-            | UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::TextField { bound, handler, .. } => {
+                self.walk_expr(bound);
+                if let Some(h) = handler {
+                    for s in &h.body.statements {
+                        self.walk_stmt(s);
+                    }
+                }
+            }
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
+                if let Some(label) = label {
+                    self.walk_expr(label);
+                }
                 self.walk_expr(bound);
                 if let Some(h) = handler {
                     for s in &h.body.statements {

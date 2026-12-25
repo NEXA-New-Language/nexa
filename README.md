@@ -3,7 +3,7 @@
 NEXA is a small, statically checked language that compiles directly to native
 executables. The compiler is written in Rust and emits GNU as Intel-syntax
 assembly; there is no interpreter or bytecode VM in the execution path.
-Current release: **v1.9.0**. Targets: x86-64 Linux, ARM Linux,
+Current release: **v1.9.1**. Targets: x86-64 Linux, ARM Linux,
 Windows x86-64, Intel Mac, and Apple Silicon Mac.
 
 [Official site](https://nexa-new-language.github.io/) ·
@@ -11,6 +11,13 @@ Windows x86-64, Intel Mac, and Apple Silicon Mac.
 [Discussions](https://github.com/NEXA-New-Language/nexa/discussions) ·
 [Roadmap](https://github.com/orgs/NEXA-New-Language/projects/1) ·
 [Good first issues](https://github.com/NEXA-New-Language/nexa/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+
+## What's new in v1.9.1
+
+- **Checkbox labels:** `Checkbox("Agree", checked)` shows the given
+  label (any String expression) instead of the bound variable's name.
+  The one-argument `Checkbox(checked)` form is unchanged and still
+  shows the variable name.
 
 ## What's new in v1.9.0
 
@@ -77,7 +84,7 @@ automatically. `./install.sh --from-source` always builds from source.
 Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
 Intel Mac, Apple Silicon Mac) are on the Releases page; `install.sh`
 currently only downloads the Linux x86-64 one. Pin a version with
-`NEXA_VERSION=1.9.0 ./install.sh`.
+`NEXA_VERSION=1.9.1 ./install.sh`.
 
 **From source:**
 
@@ -95,8 +102,8 @@ Push a version tag and the release workflow builds and publishes the
 prebuilt binary:
 
 ```sh
-git tag v1.9.0
-git push origin v1.9.0
+git tag v1.9.1
+git push origin v1.9.1
 ```
 
 `.github/workflows/release.yml` builds the release compiler, runs the
@@ -533,7 +540,9 @@ and Intel Mac UI is excluded.
 Events are `on_click { ... }` on `Button` and `on_change(value) { ... }`
 on `TextField` (String) and `Checkbox` (Bool); handler bodies are normal
 NEXA statements, and `TextField`/`Checkbox` must be bound to a `state`
-variable of the matching type.
+variable of the matching type. A `Checkbox` can take a display label
+first — `Checkbox("Agree", checked)` — where the label is any String
+expression; without one, `Checkbox(checked)` shows the variable name.
 
 ```nexa
 app("Counter") {

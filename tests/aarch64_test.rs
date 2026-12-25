@@ -312,7 +312,11 @@ fn ui_form_typing_and_toggle_under_qemu() {
     assert!(snapshots[1].contains("TextField NEXA"));
     assert!(snapshots[2].contains("TextField Alice"), "after typing:\n{}", stdout);
     assert!(snapshots[2].contains("Text Alice"), "after typing:\n{}", stdout);
-    assert!(snapshots[3].contains("Checkbox true"), "after toggle:\n{}", stdout);
+    assert!(
+        snapshots[3].contains("Checkbox Agree to terms true"),
+        "after toggle:\n{}",
+        stdout
+    );
     assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
 }
 

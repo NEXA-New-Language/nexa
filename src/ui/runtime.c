@@ -1280,12 +1280,15 @@ void nexa_ui_textfield_ctx(const char *key, const char *value,
                           index_slot);
 }
 
-void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
-                      long long state_slot) {
+/* `key` is the bound variable's name (the headless `toggle <key>`
+ * identity); `label` is what the widget shows. The one-argument
+ * Checkbox(checked) form passes the key as its own label. */
+void nexa_ui_checkbox(const char *key, const char *label, int checked,
+                      void (*handler)(int), long long state_slot) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK
         if (g_transient > 0) {
-            void *btn = gtk_check_button_new_with_label(key ? key : "");
+            void *btn = gtk_check_button_new_with_label(label ? label : "");
             gtk_toggle_button_set_active(btn, checked ? 1 : 0);
             pack_widget(btn);
             if (handler) {
@@ -1295,7 +1298,7 @@ void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
             }
             g_last_widget = btn;
         } else if (g_building) {
-            void *btn = gtk_check_button_new_with_label(key ? key : "");
+            void *btn = gtk_check_button_new_with_label(label ? label : "");
             gtk_toggle_button_set_active(btn, checked ? 1 : 0);
             pack_widget(btn);
             WidgetSlot *slot = next_slot(WK_CHECKBOX, btn);
@@ -1311,6 +1314,7 @@ void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
         } else {
             WidgetSlot *slot = next_slot(WK_CHECKBOX, NULL);
             if (slot && slot->widget) {
+                gtk_button_set_label(slot->widget, label ? label : "");
                 int cur = gtk_toggle_button_get_active(slot->widget);
                 if (cur != (checked ? 1 : 0)) {
                     g_updating = 1;
@@ -1330,13 +1334,13 @@ void nexa_ui_checkbox(const char *key, int checked, void (*handler)(int),
 /* Checkbox inside a ForEach template: same context capture as
  * nexa_ui_button_ctx (see there). Outside a dynamic region this
  * behaves like nexa_ui_checkbox. */
-void nexa_ui_checkbox_ctx(const char *key, int checked,
+void nexa_ui_checkbox_ctx(const char *key, const char *label, int checked,
                           void (*handler)(int), long long state_slot,
                           long long item_slot, long long index_slot) {
     if (g_mode == MODE_GTK) {
 #ifndef NEXA_UI_NO_GTK
         if (g_transient > 0) {
-            void *btn = gtk_check_button_new_with_label(key ? key : "");
+            void *btn = gtk_check_button_new_with_label(label ? label : "");
             gtk_toggle_button_set_active(btn, checked ? 1 : 0);
             pack_widget(btn);
             if (handler) {
@@ -1348,7 +1352,7 @@ void nexa_ui_checkbox_ctx(const char *key, int checked,
             }
             g_last_widget = btn;
         } else {
-            nexa_ui_checkbox(key, checked, handler, state_slot);
+            nexa_ui_checkbox(key, label, checked, handler, state_slot);
         }
 #endif
         return;

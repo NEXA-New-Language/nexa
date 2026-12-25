@@ -3156,7 +3156,13 @@ impl<'a> GenCtx<'a> {
                     }
                 }
             }
-            UiComponent::TextField { bound, .. } | UiComponent::Checkbox { bound, .. } => {
+            UiComponent::TextField { bound, .. } => {
+                self.slots_in_expr(bound, slots);
+            }
+            UiComponent::Checkbox { label, bound, .. } => {
+                if let Some(label) = label {
+                    self.slots_in_expr(label, slots);
+                }
                 self.slots_in_expr(bound, slots);
             }
             UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
@@ -3627,11 +3633,25 @@ impl<'a> GenCtx<'a> {
                     }
                 }
             }
-            UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
                 self.print_indent(depth, out);
                 self.print_static("Checkbox ", out);
+                if let Some(label) = label {
+                    self.print_expr_value(label, out);
+                    self.print_static(" ", out);
+                }
                 self.print_expr_value(bound, out);
                 out.push_str("    bl _nexa_ui_print_nl\n");
+                // The key stays the bound variable's name: it is the
+                // headless `toggle <key>` identity. The display label
+                // is a separate argument; the one-argument form passes
+                // the key itself, so it shows the variable name as
+                // before.
                 let (key, slot) = match bound {
                     Expr::Variable { name } => {
                         (name.name.clone(), self.binding(name.span))
@@ -3639,29 +3659,58 @@ impl<'a> GenCtx<'a> {
                     _ => (String::new(), 0),
                 };
                 let key_label = self.intern_string(&key);
-                self.eval_to_temp(bound, 0, out);
+                // nexa_ui_checkbox(key, label, checked, handler,
+                // state_slot): x0..x4. An owned label temporary is
+                // stashed in the frame temp across the call and
+                // released afterwards (the runtime copies what it
+                // displays).
+                let label_owns = label
+                    .as_ref()
+                    .map(|l| self.owned_heap_type(l).is_some())
+                    .unwrap_or(false);
+                if let Some(label) = label {
+                    self.eval_to_temp(label, 0, out);
+                    self.gen_expr(bound, 0, out);
+                    out.push_str("    mov x2, x0\n");
+                    out.push_str(&format!(
+                        "    ldr x1, [x29, #{}]\n",
+                        -(self.temp_offset(0) as i64)
+                    ));
+                } else {
+                    self.eval_to_temp(bound, 0, out);
+                    out.push_str(&format!(
+                        "    ldr x2, [x29, #{}]\n",
+                        -(self.temp_offset(0) as i64)
+                    ));
+                    out.push_str(&format!(
+                        "    adrp x1, {}@PAGE\n    add x1, x1, {}@PAGEOFF\n",
+                        key_label, key_label
+                    ));
+                }
                 out.push_str(&format!(
                     "    adrp x0, {}@PAGE\n    add x0, x0, {}@PAGEOFF\n",
                     key_label, key_label
                 ));
-                out.push_str(&format!(
-                    "    ldr x1, [x29, #{}]\n",
-                    -(self.temp_offset(0) as i64)
-                ));
                 let span = handler.as_ref().map(|h| h.span);
-                self.emit_handler_ptr(handler_indices, span, "x2", out);
-                emit_mov_imm(out, "x3", slot as i64);
+                self.emit_handler_ptr(handler_indices, span, "x3", out);
+                emit_mov_imm(out, "x4", slot as i64);
                 match foreach_ctx {
                     Some((item_slot, index_slot)) => {
                         // Inside a ForEach template: capture this row's
                         // item/index (see the Button arm).
-                        emit_mov_imm(out, "x4", item_slot as i64);
-                        emit_mov_imm(out, "x5", index_slot as i64);
+                        emit_mov_imm(out, "x5", item_slot as i64);
+                        emit_mov_imm(out, "x6", index_slot as i64);
                         out.push_str("    bl _nexa_ui_checkbox_ctx\n");
                     }
                     None => {
                         out.push_str("    bl _nexa_ui_checkbox\n");
                     }
+                }
+                if label_owns {
+                    out.push_str(&format!(
+                        "    ldr x0, [x29, #{}]\n    bl ___nexa_release\n",
+                        -(self.temp_offset(0) as i64)
+                    ));
                 }
             }
             UiComponent::Spacer { .. } => {
@@ -5335,11 +5384,30 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_expr_depth(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_expr_depth(bound);
+            if let Some(label) = label {
+                m = m.max(max_expr_depth(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -5584,11 +5652,30 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_call_expr(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_call_expr(bound);
+            if let Some(label) = label {
+                m = m.max(max_call_expr(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body

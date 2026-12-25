@@ -1008,7 +1008,13 @@ impl<'a> GenCtx<'a> {
                     }
                 }
             }
-            UiComponent::TextField { bound, .. } | UiComponent::Checkbox { bound, .. } => {
+            UiComponent::TextField { bound, .. } => {
+                self.slots_in_expr(bound, slots);
+            }
+            UiComponent::Checkbox { label, bound, .. } => {
+                if let Some(label) = label {
+                    self.slots_in_expr(label, slots);
+                }
                 self.slots_in_expr(bound, slots);
             }
             UiComponent::Spacer { .. } | UiComponent::Divider { .. } => {}
@@ -1501,11 +1507,25 @@ impl<'a> GenCtx<'a> {
                     }
                 }
             }
-            UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
                 self.print_indent(depth, out);
                 self.print_static("Checkbox ", out);
+                if let Some(label) = label {
+                    self.print_expr_value(label, out);
+                    self.print_static(" ", out);
+                }
                 self.print_expr_value(bound, out);
                 out.push_str("    call nexa_ui_print_nl\n");
+                // The key stays the bound variable's name: it is the
+                // headless `toggle <key>` identity. The display label
+                // is a separate argument; the one-argument form passes
+                // the key itself, so it shows the variable name as
+                // before.
                 let (key, slot) = match bound {
                     Expr::Variable { name } => {
                         (name.name.clone(), self.binding(name.span))
@@ -1513,33 +1533,60 @@ impl<'a> GenCtx<'a> {
                     _ => (String::new(), 0),
                 };
                 let key_label = self.intern_string(&key);
-                self.eval_to_temp(bound, 0, out);
+                // nexa_ui_checkbox(key, label, checked, handler,
+                // state_slot): rcx/rdx/r8/r9 plus the state slot on
+                // the stack at [rsp + 32] (see the TextField arm). An
+                // owned label temporary is stashed in the frame temp
+                // across the call and released afterwards (the
+                // runtime copies what it displays).
+                let label_owns = label
+                    .as_ref()
+                    .map(|l| self.owned_heap_type(l).is_some())
+                    .unwrap_or(false);
+                if let Some(label) = label {
+                    self.eval_to_temp(label, 0, out);
+                    self.gen_expr(bound, 0, out);
+                    out.push_str("    mov r8, rax\n");
+                    out.push_str(&format!(
+                        "    mov rdx, [rbp - {}]\n",
+                        self.temp_offset(0)
+                    ));
+                } else {
+                    self.eval_to_temp(bound, 0, out);
+                    out.push_str(&format!(
+                        "    mov r8, [rbp - {}]\n",
+                        self.temp_offset(0)
+                    ));
+                    out.push_str(&format!("    lea rdx, [rip + {}]\n", key_label));
+                }
                 out.push_str(&format!("    lea rcx, [rip + {}]\n", key_label));
-                out.push_str(&format!(
-                    "    mov rdx, [rbp - {}]\n",
-                    self.temp_offset(0)
-                ));
                 let span = handler.as_ref().map(|h| h.span);
-                self.emit_handler_ptr(handler_indices, span, "r8", out);
-                // nexa_ui_checkbox(key, checked, handler, state_slot):
-                // the state slot index is the fourth argument, in r9.
-                out.push_str(&format!("    mov r9, {}\n", slot));
-                // nexa_ui_checkbox_ctx(key, checked, handler,
-                // state_slot, item_slot, index_slot): the first four go
-                // in rcx/rdx/r8/r9 and the fifth/sixth on the stack at
-                // [rsp + 32]/[rsp + 40] (see the TextField arm). Inside
-                // a ForEach template the runtime captures this row's
-                // item/index (see the Button arm).
+                self.emit_handler_ptr(handler_indices, span, "r9", out);
+                // nexa_ui_checkbox_ctx(key, label, checked, handler,
+                // state_slot, item_slot, index_slot): the stack
+                // arguments sit at [rsp + 32]/[rsp + 40]/[rsp + 48],
+                // so the adjustment grows to 64 to stay 16-byte
+                // aligned. Inside a ForEach template the runtime
+                // captures this row's item/index (see the Button arm).
                 match foreach_ctx {
                     Some((item_slot, index_slot)) => {
                         out.push_str(&format!(
-                            "    mov rax, {}\n    sub rsp, 48\n    mov [rsp + 32], rax\n    mov rax, {}\n    mov [rsp + 40], rax\n    call nexa_ui_checkbox_ctx\n    add rsp, 48\n",
-                            item_slot, index_slot
+                            "    mov rax, {}\n    sub rsp, 64\n    mov [rsp + 32], rax\n    mov rax, {}\n    mov [rsp + 40], rax\n    mov rax, {}\n    mov [rsp + 48], rax\n    call nexa_ui_checkbox_ctx\n    add rsp, 64\n",
+                            slot, item_slot, index_slot
                         ));
                     }
                     None => {
-                        out.push_str("    call nexa_ui_checkbox\n");
+                        out.push_str(&format!(
+                            "    mov rax, {}\n    sub rsp, 48\n    mov [rsp + 32], rax\n    call nexa_ui_checkbox\n    add rsp, 48\n",
+                            slot
+                        ));
                     }
+                }
+                if label_owns {
+                    out.push_str(&format!(
+                        "    mov rcx, [rbp - {}]\n    call __nexa_release\n",
+                        self.temp_offset(0)
+                    ));
                 }
             }
             UiComponent::Spacer { .. } => {
@@ -5577,11 +5624,30 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_expr_depth(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_expr_depth(bound);
+            if let Some(label) = label {
+                m = m.max(max_expr_depth(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -5826,11 +5892,30 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_call_expr(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_call_expr(bound);
+            if let Some(label) = label {
+                m = m.max(max_call_expr(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body

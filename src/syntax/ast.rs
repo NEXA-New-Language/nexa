@@ -459,6 +459,10 @@ pub enum UiComponent {
         span: Span,
     },
     Checkbox {
+        /// Optional display label: `Checkbox("Agree", checked)`. The
+        /// one-argument form `Checkbox(checked)` has no label and shows
+        /// the bound variable's name, as before.
+        label: Option<Expr>,
         bound: Expr,
         handler: Option<UiChangeHandler>,
         span: Span,

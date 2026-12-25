@@ -415,8 +415,21 @@ impl<'a> Inliner<'a> {
                     self.inline_block(&mut h.body);
                 }
             }
-            UiComponent::TextField { bound, handler, .. }
-            | UiComponent::Checkbox { bound, handler, .. } => {
+            UiComponent::TextField { bound, handler, .. } => {
+                self.inline_expr(bound);
+                if let Some(h) = handler {
+                    self.inline_block(&mut h.body);
+                }
+            }
+            UiComponent::Checkbox {
+                label,
+                bound,
+                handler,
+                ..
+            } => {
+                if let Some(label) = label {
+                    self.inline_expr(label);
+                }
                 self.inline_expr(bound);
                 if let Some(h) = handler {
                     self.inline_block(&mut h.body);

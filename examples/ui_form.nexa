@@ -24,7 +24,7 @@ app("Form") {
                 }
             }
 
-            Checkbox(checked) {
+            Checkbox("Agree to terms", checked) {
                 on_change(value) {
                     checked = value
                 }
