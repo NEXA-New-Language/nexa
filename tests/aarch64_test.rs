@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn arm_tools() -> Option<PathBuf> {
-    let dir = std::env::var("NEXA_ARM_TOOLS")
+    let dir = std::env::var("ILICO_ARM_TOOLS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             std::env::var("HOME")
@@ -49,8 +49,8 @@ fn run_arm(name: &str, source: &str) -> Option<std::process::Output> {
         Err(_) => host_libs.display().to_string(),
     };
     // The env only affects child processes spawned below.
-    std::env::set_var("NEXA_AARCH64_CC", &cc);
-    std::env::set_var("NEXA_AARCH64_SYSROOT", &sysroot);
+    std::env::set_var("ILICO_AARCH64_CC", &cc);
+    std::env::set_var("ILICO_AARCH64_SYSROOT", &sysroot);
     std::env::set_var("LD_LIBRARY_PATH", &ld_path);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir()
@@ -172,8 +172,8 @@ fn run_arm_ui(name: &str, source: &str, stdin_input: &str) -> Option<std::proces
         Ok(old) => format!("{}:{}", host_libs.display(), old),
         Err(_) => host_libs.display().to_string(),
     };
-    std::env::set_var("NEXA_AARCH64_CC", &cc);
-    std::env::set_var("NEXA_AARCH64_SYSROOT", &sysroot);
+    std::env::set_var("ILICO_AARCH64_CC", &cc);
+    std::env::set_var("ILICO_AARCH64_SYSROOT", &sysroot);
     std::env::set_var("LD_LIBRARY_PATH", &ld_path);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!(

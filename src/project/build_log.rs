@@ -1,7 +1,7 @@
 //! Build progress log: one line per pipeline stage, kept on screen.
 //!
 //! The summary form (default) names each stage with a percent; the
-//! verbose form (`nexa build --verbose`) shows what the compiler
+//! verbose form (`ilico build --verbose`) shows what the compiler
 //! actually did behind the scenes — inferred action signatures, the
 //! imports that were spliced in, per-action instruction counts counted
 //! from the generated assembly, how many retain/release calls were

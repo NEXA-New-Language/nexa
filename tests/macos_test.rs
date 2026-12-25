@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn mac_tools() -> Option<PathBuf> {
-    let dir = std::env::var("NEXA_MAC_TOOLS")
+    let dir = std::env::var("ILICO_MAC_TOOLS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             std::env::var("HOME")
@@ -47,7 +47,7 @@ fn compile_macos(name: &str, source: &str) -> Option<PathBuf> {
     let zig = tools.join("zig-x86_64-linux-0.17.1/zig");
     // The env only affects child processes spawned below.
     std::env::set_var(
-        "NEXA_MACOS_CC",
+        "ILICO_MACOS_CC",
         format!("{} cc -target x86_64-macos.11.0-none", zig.display()),
     );
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);

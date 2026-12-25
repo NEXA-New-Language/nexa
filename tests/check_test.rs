@@ -1,4 +1,4 @@
-//! `nexa check` collects every error instead of stopping at the first.
+//! `ilico check` collects every error instead of stopping at the first.
 //! Build and run keep stopping at the first error (pinned here too).
 
 use nexa::check_file;

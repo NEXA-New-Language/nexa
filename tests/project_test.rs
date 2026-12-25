@@ -11,7 +11,10 @@ fn test_project_lifecycle() {
     let _ = fs::remove_dir_all(test_dir);
 
     ProjectTemplate::create_project(test_dir, "test_app").expect("create_project should succeed");
-    assert!(test_dir.join("nexa.toml").exists());
+    assert!(test_dir.join("ilico.toml").exists());
+    assert!(!test_dir.join("nexa.toml").exists());
+    assert!(test_dir.join("ilico.lock").exists());
+    assert!(!test_dir.join("nexa.lock").exists());
     assert!(test_dir.join("src/main.nexa").exists());
     assert!(test_dir.join("tests/test_main.nexa").exists());
 
@@ -24,7 +27,7 @@ fn test_project_lifecycle() {
     assert!(debug_res.binary_path.exists());
     assert!(debug_res.binary_path.to_string_lossy().contains("debug"));
 
-    let lock_path = test_dir.join("nexa.lock");
+    let lock_path = test_dir.join("ilico.lock");
     assert!(lock_path.exists());
     let lockfile = Lockfile::load(&lock_path)
         .unwrap()

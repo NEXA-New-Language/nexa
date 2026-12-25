@@ -1,7 +1,9 @@
 use crate::project::git::{checkout_git, GitSelector};
 use crate::project::index::{find_package, load_index, IndexOptions};
 use crate::project::lockfile::Lockfile;
-use crate::project::manifest::{validate_subdir, DependencyConfig, Manifest};
+use crate::project::manifest::{
+    current_lock_path, validate_subdir, DependencyConfig, Manifest,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +18,7 @@ pub struct ResolvedDependency {
 }
 
 /// How dependency resolution may use the network and cache.
-/// `refresh` is set by `nexa update` (fetch mirrors, move branches);
+/// `refresh` is set by `ilico update` (fetch mirrors, move branches);
 /// ordinary builds resolve from the lockfile pin and the cache, and
 /// only fetch what is missing. `offline` forbids fetching entirely.
 #[derive(Debug, Clone)]
@@ -64,7 +66,7 @@ impl DependencyManager {
 
     /// Like `resolve_all`, but fetches first so branch dependencies
     /// (and the index) move to their latest state. This is what
-    /// `nexa update` runs before rewriting nexa.lock.
+    /// `ilico update` runs before rewriting ilico.lock.
     pub fn resolve_all_for_update(
         manifest: &Manifest,
         project_dir: &Path,
@@ -78,9 +80,12 @@ impl DependencyManager {
         options: &ResolveOptions,
     ) -> Result<Vec<ResolvedDependency>, String> {
         let root = normalize(project_dir);
+        // Even a refresh/update must not silently ignore a leftover
+        // nexa.lock; the rename guidance comes first.
+        let lock_path = current_lock_path(project_dir)?;
         let mut pins = BTreeMap::new();
         if !options.refresh {
-            if let Some(lock) = Lockfile::load(&project_dir.join("nexa.lock"))? {
+            if let Some(lock) = Lockfile::load(&lock_path)? {
                 for pkg in &lock.packages {
                     if let Some(rest) = pkg.source.strip_prefix("git+") {
                         if let Some((url, sha)) = rest.rsplit_once('#') {
@@ -234,7 +239,7 @@ impl DependencyManager {
                     .map_err(|e| format!("Error resolving dependency '{}':\n{}", name, e))?;
                 let entry = find_package(&entries, name).ok_or_else(|| {
                     format!(
-                        "Error: Package '{}' was not found in the package index.\nHint: Run 'nexa search {}' to look for similar names, or add it by git URL: nexa add --git <url>",
+                        "Error: Package '{}' was not found in the package index.\nHint: Run 'ilico search {}' to look for similar names, or add it by git URL: ilico add --git <url>",
                         name, name
                     )
                 })?;
@@ -273,7 +278,7 @@ impl DependencyManager {
                 name
             ));
         }
-        let (dep_manifest, _) = Manifest::load_from_dir(&dep_dir)
+        let (dep_manifest, _) = Manifest::load_package_from_dir(&dep_dir)
             .map_err(|e| format!("Error resolving dependency '{}':\n{}", name, e))?;
         if dep_manifest.project.name != name {
             return Err(format!(

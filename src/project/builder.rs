@@ -6,7 +6,7 @@ use crate::Target;
 use crate::imports::ImportContext;
 use crate::project::dependency::DependencyManager;
 use crate::project::lockfile::{LockedPackage, Lockfile};
-use crate::project::manifest::Manifest;
+use crate::project::manifest::{current_lock_path, Manifest};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,7 +71,7 @@ impl NativeBuilder {
         let entry_path = project_dir.join(&manifest.build.entry);
         if !entry_path.exists() {
             return Err(format!(
-                "Error: Entry point '{}' does not exist.\nHint: Create '{}' or specify a valid entry in nexa.toml [build.entry].",
+                "Error: Entry point '{}' does not exist.\nHint: Create '{}' or specify a valid entry in ilico.toml [build.entry].",
                 entry_path.display(),
                 manifest.build.entry
             ));
@@ -86,7 +86,7 @@ impl NativeBuilder {
         })?;
 
         let resolved = DependencyManager::resolve_all(&manifest, project_dir)?;
-        let lock_path = project_dir.join("nexa.lock");
+        let lock_path = current_lock_path(project_dir)?;
         let mut lockfile = Lockfile::load(&lock_path)?.unwrap_or_else(Lockfile::new);
         let expected_deps = locked_dependencies(&resolved)?;
         if lockfile.packages.is_empty() {

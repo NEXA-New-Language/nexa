@@ -1,13 +1,24 @@
 [package]
-name = "nexa"
-version = "1.9.1"
+name = "ilico"
+version = "2.0.0"
 edition = "2021"
 authors = ["NEXA Core Team"]
-description = "The NEXA Systems & General-Purpose Programming Language"
+description = "ilico, the build and package tool for the NEXA programming language"
 license = "MIT"
 homepage = "https://github.com/NEXA-New-Language/nexa"
 repository = "https://github.com/NEXA-New-Language/nexa"
 readme = "README.md"
+
+# The language is NEXA; its build and package tool is ilico. The
+# library crate keeps the language name, while the only shipped
+# command is ilico (the old nexa command was removed in v2.0.0).
+[lib]
+name = "nexa"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ilico"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

@@ -139,7 +139,7 @@ pub enum ImportTarget {
     /// `import "path/to/file.nexa"` — a path relative to the directory of
     /// the file containing the import. Must end in `.nexa`.
     File(String),
-    /// `import name` — a package declared in nexa.toml `[dependencies]`,
+    /// `import name` — a package declared in ilico.toml `[dependencies]`,
     /// resolved to that package's entry file.
     Package(String),
 }

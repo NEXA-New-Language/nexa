@@ -1,6 +1,6 @@
 //! The curated package index: a git repository holding one
-//! `packages/<name>.toml` file per package. `nexa add <name>` and
-//! `nexa search` read it through the same git cache as dependencies
+//! `packages/<name>.toml` file per package. `ilico add <name>` and
+//! `ilico search` read it through the same git cache as dependencies
 //! (no HTTP client, no new crates). Publishing is a pull request to
 //! the index repository adding or updating one package file, so
 //! review is the abuse control and hosting costs nothing.
@@ -25,7 +25,7 @@ impl Default for IndexOptions {
     fn default() -> Self {
         Self {
             cache_dir: cache_root(),
-            index_url: env::var("NEXA_INDEX_URL")
+            index_url: env::var("ILICO_INDEX_URL")
                 .ok()
                 .filter(|u| !u.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_INDEX_URL.to_string()),
@@ -70,7 +70,7 @@ impl IndexEntry {
         self.versions.iter().find(|v| v.version == want)
     }
 
-    /// The dependency to write into nexa.toml for one index version.
+    /// The dependency to write into ilico.toml for one index version.
     /// `rev` pins the exact commit the index reviewed; `tag` and
     /// `version` stay as human-readable provenance and a check.
     pub fn dependency_for(&self, v: &IndexVersion) -> DependencyConfig {
@@ -162,7 +162,7 @@ fn ensure_index(options: &IndexOptions) -> Result<PathBuf, String> {
     if options.offline {
         let sha = recorded.ok_or_else(|| {
             format!(
-                "Error: The package index '{}' is not in the local cache and NEXA_OFFLINE is set.\nHint: Run 'nexa search' once while online to populate the cache.",
+                "Error: The package index '{}' is not in the local cache and ILICO_OFFLINE is set.\nHint: Run 'ilico search' once while online to populate the cache.",
                 options.index_url
             )
         })?;

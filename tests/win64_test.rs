@@ -22,7 +22,7 @@ static WINE_LOCK: Mutex<()> = Mutex::new(());
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn win_tools() -> Option<PathBuf> {
-    let dir = std::env::var("NEXA_WIN_TOOLS")
+    let dir = std::env::var("ILICO_WIN_TOOLS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             std::env::var("HOME")
@@ -47,7 +47,7 @@ fn run_win(name: &str, source: &str) -> Option<std::process::Output> {
     let _guard = WINE_LOCK.lock().unwrap();
     let cc = tools.join("usr/bin/x86_64-w64-mingw32-gcc-posix");
     // The env only affects child processes spawned below.
-    std::env::set_var("NEXA_WIN64_CC", &cc);
+    std::env::set_var("ILICO_WIN64_CC", &cc);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir()
         .join(format!("win64-test-{}-{}-{}", name, std::process::id(), n));
@@ -778,7 +778,7 @@ fn ui_form_asm_shape() {
 fn link_win(name: &str, source: &str) -> Option<PathBuf> {
     let tools = win_tools()?;
     let cc = tools.join("usr/bin/x86_64-w64-mingw32-gcc-posix");
-    std::env::set_var("NEXA_WIN64_CC", &cc);
+    std::env::set_var("ILICO_WIN64_CC", &cc);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("win64-ui-test-{}-{}-{}", name, std::process::id(), n));
     std::fs::create_dir_all(&dir).unwrap();
