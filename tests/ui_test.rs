@@ -356,6 +356,215 @@ app("Bad") {
 }
 
 #[test]
+fn accepts_checkbox_with_label() {
+    // Literal label, String state label, and a computed label; the
+    // one-argument form keeps working alongside them.
+    accepts(
+        r#"
+app("Labels") {
+    state caption = "同意する"
+    state agree = false
+    state mail = false
+    state plain = true
+
+    Window {
+        Column {
+            Checkbox("Agree to terms", agree) {
+                on_change(value) {
+                    agree = value
+                }
+            }
+            Checkbox(caption, mail) {
+                on_change(value) {
+                    mail = value
+                }
+            }
+            Checkbox("Mail: " + caption, mail) {
+            }
+            Checkbox(plain) {
+            }
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_checkbox_label_of_wrong_type() {
+    rejects(
+        r#"
+app("Bad") {
+    state checked = false
+
+    Window {
+        Column {
+            Checkbox(42, checked) {
+                on_change(value) {
+                    checked = value
+                }
+            }
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_labeled_checkbox_bound_to_wrong_type() {
+    rejects(
+        r#"
+app("Bad") {
+    state name = "x"
+
+    Window {
+        Column {
+            Checkbox("Agree", name) {
+                on_change(value) {
+                    print(value)
+                }
+            }
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn rejects_checkbox_label_without_state() {
+    rejects(
+        r#"
+app("Bad") {
+    state checked = false
+
+    Window {
+        Column {
+            Checkbox("Agree") {
+                on_change(value) {
+                    checked = value
+                }
+            }
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn parse_rejects_checkbox_with_too_many_arguments() {
+    parse_rejects(
+        r#"
+app("Bad") {
+    state checked = false
+
+    Window {
+        Column {
+            Checkbox("Agree", checked, checked) {
+            }
+        }
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn labeled_checkbox_snapshot_and_toggle_by_state_key() {
+    // The snapshot shows the label; the headless toggle key stays the
+    // bound variable's name, not the label.
+    let out = run_headless(
+        "checkbox_label",
+        r#"
+app("Labels") {
+    state caption = "同意する"
+    state agree = false
+
+    Window {
+        title("Labels")
+        size(300, 200)
+
+        Column {
+            Checkbox(caption, agree) {
+                on_change(value) {
+                    agree = value
+                    caption = "同意済み"
+                }
+            }
+            Checkbox(agree) {
+            }
+        }
+    }
+}
+"#,
+        "toggle agree\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "checkbox label program exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("Checkbox 同意する false"),
+        "initial snapshot:\n{}",
+        stdout
+    );
+    // After the toggle the label re-evaluates and the plain form still
+    // shows just the value.
+    assert!(
+        stdout.contains("Checkbox 同意済み true"),
+        "after toggle:\n{}",
+        stdout
+    );
+    assert!(stdout.contains("Checkbox true"), "plain form:\n{}", stdout);
+}
+
+#[test]
+fn labeled_checkbox_inside_foreach() {
+    // Exercises the ForEach (ctx) runtime call, whose seventh argument
+    // goes on the stack on x86-64.
+    let out = run_headless(
+        "checkbox_label_foreach",
+        r#"
+app("Rows") {
+    state names = ["Alpha", "Beta"]
+    state picked = false
+
+    Window {
+        title("Rows")
+        size(300, 200)
+
+        Column {
+            ForEach(name, i in names) {
+                Checkbox(name, picked) {
+                    on_change(value) {
+                        picked = value
+                    }
+                }
+            }
+            Text(picked)
+        }
+    }
+}
+"#,
+        "toggle picked\nquit\n",
+    );
+    assert!(
+        out.status.success(),
+        "foreach checkbox program exited with {:?}, stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Checkbox Alpha false"), "rows:\n{}", stdout);
+    assert!(stdout.contains("Checkbox Beta true"), "after toggle:\n{}", stdout);
+}
+
+#[test]
 fn rejects_on_click_on_textfield() {
     parse_rejects(
         r#"
@@ -489,7 +698,11 @@ fn form_typing_and_toggle_update_state() {
     assert!(snapshots[1].contains("TextField NEXA"));
     assert!(snapshots[2].contains("TextField Alice"), "after typing:\n{}", stdout);
     assert!(snapshots[2].contains("Text Alice"), "after typing:\n{}", stdout);
-    assert!(snapshots[3].contains("Checkbox true"), "after toggle:\n{}", stdout);
+    assert!(
+        snapshots[3].contains("Checkbox Agree to terms true"),
+        "after toggle:\n{}",
+        stdout
+    );
     assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
 }
 

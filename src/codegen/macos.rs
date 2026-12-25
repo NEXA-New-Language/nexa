@@ -4229,11 +4229,30 @@ fn max_ui_component_depth(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_expr_depth(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_stmt_depth)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_expr_depth(bound);
+            if let Some(label) = label {
+                m = m.max(max_expr_depth(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body
@@ -4478,11 +4497,30 @@ fn max_call_ui_component(comp: &UiComponent) -> usize {
         }
         UiComponent::TextField {
             bound, handler, ..
-        }
-        | UiComponent::Checkbox {
-            bound, handler, ..
         } => {
             let mut m = max_call_expr(bound);
+            if let Some(h) = handler {
+                m = m.max(
+                    h.body
+                        .statements
+                        .iter()
+                        .map(max_call_stmt)
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            m
+        }
+        UiComponent::Checkbox {
+            label,
+            bound,
+            handler,
+            ..
+        } => {
+            let mut m = max_call_expr(bound);
+            if let Some(label) = label {
+                m = m.max(max_call_expr(label));
+            }
             if let Some(h) = handler {
                 m = m.max(
                     h.body

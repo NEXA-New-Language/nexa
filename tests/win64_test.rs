@@ -751,8 +751,9 @@ fn ui_foreach_button_ctx_asm_shape() {
 #[test]
 fn ui_form_asm_shape() {
     // TextField/Checkbox exercise the value-carrying handlers (the
-    // event value arrives in rcx) and the four-argument checkbox call
-    // (key, checked, handler, state slot in rcx/rdx/r8/r9).
+    // event value arrives in rcx) and the five-argument checkbox call
+    // (key, label, checked, handler in rcx/rdx/r8/r9, state slot on
+    // the stack).
     let out = asm(UI_FORM);
     for needle in [
         "call nexa_ui_textfield",
@@ -762,7 +763,8 @@ fn ui_form_asm_shape() {
         "call nexa_ui_text_str",
         "call nexa_ui_text_bool",
         "call nexa_ui_text_float",
-        "mov r9, ",
+        "lea r9, [rip + __nexa_ui_handler_",
+        "mov [rsp + 32], rax",
     ] {
         assert!(
             out.contains(needle),
@@ -883,7 +885,11 @@ fn ui_form_headless_under_wine() {
     assert!(snapshots[1].contains("TextField NEXA"));
     assert!(snapshots[2].contains("TextField Alice"), "after typing:\n{}", stdout);
     assert!(snapshots[2].contains("Text Alice"), "after typing:\n{}", stdout);
-    assert!(snapshots[3].contains("Checkbox true"), "after toggle:\n{}", stdout);
+    assert!(
+        snapshots[3].contains("Checkbox Agree to terms true"),
+        "after toggle:\n{}",
+        stdout
+    );
     assert!(snapshots[3].contains("Text true"), "after toggle:\n{}", stdout);
 }
 
