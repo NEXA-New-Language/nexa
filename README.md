@@ -3,7 +3,7 @@
 NEXA is a small, statically checked language that compiles directly to native
 executables. The compiler is written in Rust and emits GNU as Intel-syntax
 assembly; there is no interpreter or bytecode VM in the execution path.
-Current release: **v1.8.0**. Targets: x86-64 Linux, ARM Linux,
+Current release: **v1.9.0**. Targets: x86-64 Linux, ARM Linux,
 Windows x86-64, Intel Mac, and Apple Silicon Mac.
 
 [Official site](https://nexa-new-language.github.io/) ·
@@ -12,21 +12,23 @@ Windows x86-64, Intel Mac, and Apple Silicon Mac.
 [Roadmap](https://github.com/orgs/NEXA-New-Language/projects/1) ·
 [Good first issues](https://github.com/NEXA-New-Language/nexa/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
 
-## What's new in v1.8.0
+## What's new in v1.9.0
 
-- **Foundation builtins:** `substring`, `char_at`, `to_string`,
-  `parse_int` / `parse_float` (byte-indexed strings; parse failure
-  reads as `0` / `0.0`).
-- **Loops:** `break` / `continue` in any loop, and
-  `for item in items` / `for item, i in items` over arrays.
-- **Enums:** payload variants, exhaustive `match`, generic enums,
-  and built-in `Option` / `Result`.
-- **Error locations:** runtime errors report `file:line:col`, and an
-  undefined action gets a did-you-mean suggestion.
-- **Build log:** a stage summary by default; `nexa build --verbose`
-  shows everything the build does.
-- **Release hardening:** v1.8.0 is the first release with an SBOM,
-  build attestations, and Immutable Releases.
+- **Faster function calls:** action calls no longer zero the whole
+  frame, only the heap slots that need it. Measured on x86-64 Linux
+  against v1.8.0: a 60,000-transaction ledger aggregation went
+  97 ms → 17 ms (5.7x), the same program with 8 packages imported
+  306 ms → 17 ms (17.9x), and a game update loop (500 objects x
+  300 frames) 2012 ms → 250 ms (8.1x). Loop- and string-bound
+  work (CSV parsing, list search, prime counting) is unchanged.
+- **Monorepo packages:** git and index dependencies can name a
+  folder inside the repository (`subdir = "packages/csv"`). The 18
+  official pure-NEXA packages now live in one repository,
+  [nexa-packages](https://github.com/NEXA-New-Language/nexa-packages);
+  `nexa add csv` keeps working the same way, and existing projects
+  pinned to the old per-package repositories keep resolving.
+- **Release hardening (since v1.8.0):** SBOM, build attestations,
+  and Immutable Releases on every release.
 
 ```nexa
 enum Shape {
@@ -75,7 +77,7 @@ automatically. `./install.sh --from-source` always builds from source.
 Prebuilt binaries for the other targets (ARM Linux, Windows x86-64,
 Intel Mac, Apple Silicon Mac) are on the Releases page; `install.sh`
 currently only downloads the Linux x86-64 one. Pin a version with
-`NEXA_VERSION=1.8.0 ./install.sh`.
+`NEXA_VERSION=1.9.0 ./install.sh`.
 
 **From source:**
 
@@ -93,8 +95,8 @@ Push a version tag and the release workflow builds and publishes the
 prebuilt binary:
 
 ```sh
-git tag v1.8.0
-git push origin v1.8.0
+git tag v1.9.0
+git push origin v1.9.0
 ```
 
 `.github/workflows/release.yml` builds the release compiler, runs the
