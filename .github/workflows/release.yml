@@ -1,5 +1,7 @@
-# Build the NEXA compiler for all five supported targets and publish
-# it as a GitHub Release.
+# Build ilico (the NEXA build/package tool; the only command since
+# v2.0.0) for all five supported targets and publish it as a
+# GitHub Release. Archives are ilico-<version>-<target>.* and
+# contain only the ilico binary.
 #
 # Trigger: push a version tag, e.g. `git tag v1.3.0 && git push origin v1.3.0`
 # (or create the release from the GitHub UI), or run it manually from the
@@ -62,23 +64,23 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os_name: x86_64-linux
-            binary: nexa
+            binary: ilico
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os_name: aarch64-linux
-            binary: nexa
+            binary: ilico
             archive: tar.gz
           - target: x86_64-pc-windows-gnu
             os_name: x86_64-windows
-            binary: nexa.exe
+            binary: ilico.exe
             archive: zip
           - target: x86_64-apple-darwin
             os_name: x86_64-macos
-            binary: nexa
+            binary: ilico
             archive: tar.gz
           - target: aarch64-apple-darwin
             os_name: aarch64-macos
-            binary: nexa
+            binary: ilico
             archive: tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,7 +108,7 @@ jobs:
         if: endsWith(matrix.target, '-apple-darwin')
         run: cargo install cargo-zigbuild --locked
 
-      - name: Build the release compiler
+      - name: Build ilico
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
@@ -122,13 +124,13 @@ jobs:
           file "target/${{ matrix.target }}/release/${{ matrix.binary }}"
           # The native Linux binary can run; the others only need to link.
           if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
-            ./target/${{ matrix.target }}/release/nexa --version
+            ./target/${{ matrix.target }}/release/ilico --version
           fi
 
       - name: Package the toolchain
         run: |
           VERSION="${TAG#v}"
-          DIST="nexa-${VERSION}-${{ matrix.os_name }}"
+          DIST="ilico-${VERSION}-${{ matrix.os_name }}"
           mkdir -p "dist/${DIST}"
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${DIST}/"
           cp LICENSE README.md "dist/${DIST}/"
@@ -145,12 +147,12 @@ jobs:
       - name: Upload the packaged toolchain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nexa-${{ matrix.os_name }}
+          name: ilico-${{ matrix.os_name }}
           path: |
-            nexa-*-${{ matrix.os_name }}.tar.gz
-            nexa-*-${{ matrix.os_name }}.tar.gz.sha256
-            nexa-*-${{ matrix.os_name }}.zip
-            nexa-*-${{ matrix.os_name }}.zip.sha256
+            ilico-*-${{ matrix.os_name }}.tar.gz
+            ilico-*-${{ matrix.os_name }}.tar.gz.sha256
+            ilico-*-${{ matrix.os_name }}.zip
+            ilico-*-${{ matrix.os_name }}.zip.sha256
           if-no-files-found: error
 
   release:
@@ -180,8 +182,8 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
-            dist/nexa-*.tar.gz
-            dist/nexa-*.zip
+            dist/ilico-*.tar.gz
+            dist/ilico-*.zip
 
       # SBOM from GitHub's dependency graph (SPDX JSON, async API).
       # Best-effort: if generation fails, the release still ships with
@@ -196,12 +198,12 @@ jobs:
           url=$(gh api "repos/${{ github.repository }}/dependency-graph/sbom/generate-report" --jq .sbom_url)
           uuid="${url##*/}"
           for i in $(seq 1 30); do
-            code=$(curl -sL -o dist/nexa-sbom.spdx.json -w '%{http_code}' \
+            code=$(curl -sL -o dist/ilico-sbom.spdx.json -w '%{http_code}' \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${{ github.repository }}/dependency-graph/sbom/fetch-report/${uuid}")
             if [ "$code" = "200" ]; then
-              python3 -c "import json; d=json.load(open('dist/nexa-sbom.spdx.json')); assert d.get('spdxVersion'), 'not SPDX'"
+              python3 -c "import json; d=json.load(open('dist/ilico-sbom.spdx.json')); assert d.get('spdxVersion'), 'not SPDX'"
               echo "SBOM ready"
               exit 0
             fi
@@ -209,7 +211,7 @@ jobs:
             sleep 5
           done
           echo "::warning::SBOM generation timed out; releasing without SBOM"
-          rm -f dist/nexa-sbom.spdx.json
+          rm -f dist/ilico-sbom.spdx.json
           exit 1
 
       - name: Attest SBOM
@@ -217,19 +219,19 @@ jobs:
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
-            dist/nexa-*.tar.gz
-            dist/nexa-*.zip
-          sbom-path: dist/nexa-sbom.spdx.json
+            dist/ilico-*.tar.gz
+            dist/ilico-*.zip
+          sbom-path: dist/ilico-sbom.spdx.json
 
       - name: Publish the GitHub Release
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: ${{ env.TAG }}
-          name: NEXA ${{ env.TAG }}
+          name: NEXA ${{ env.TAG }} — ilico
           generate_release_notes: true
           files: |
-            dist/nexa-*.tar.gz
-            dist/nexa-*.tar.gz.sha256
-            dist/nexa-*.zip
-            dist/nexa-*.zip.sha256
-            dist/nexa-sbom.spdx.json
+            dist/ilico-*.tar.gz
+            dist/ilico-*.tar.gz.sha256
+            dist/ilico-*.zip
+            dist/ilico-*.zip.sha256
+            dist/ilico-sbom.spdx.json
