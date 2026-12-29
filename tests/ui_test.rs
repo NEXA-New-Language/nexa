@@ -1568,3 +1568,44 @@ app("Bad") {
 "#,
     );
 }
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn owned_text_and_button_labels_keep_stack_aligned() {
+    // Regression: Text("hi " + name) / Button("hi " + name) segfaulted
+    // in the real GTK window. The owned temporary was saved with a lone
+    // push across the runtime call, misaligning rsp by 8; GTK's aligned
+    // SSE moves then faulted. Headless rendering never crashed.
+    let asm = nexa::compile_to_assembly(
+        "test.nexa",
+        r#"
+app("Align") {
+    state name = "world"
+    state count = 0
+    Window {
+        title("Align")
+        size(400, 300)
+        Column {
+            Text("hello " + name)
+            Button("hi " + name) {
+                on_click {
+                    count = count + 1
+                }
+            }
+        }
+    }
+}
+"#,
+    )
+    .expect("compiles");
+    assert!(
+        asm.contains("push rax\n    sub rsp, 8\n    mov rdi, [rsp + 8]\n    call nexa_ui_text_str\n    add rsp, 8\n    pop rdi"),
+        "Text temporary must stay 16-byte aligned across the call:\n{}",
+        asm
+    );
+    assert!(
+        asm.contains("push rax\n    sub rsp, 8\n    mov rdi, rax"),
+        "Button label temporary must stay 16-byte aligned across the call:\n{}",
+        asm
+    );
+}
