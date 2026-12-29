@@ -3588,8 +3588,12 @@ impl<'a> GenCtx<'a> {
                             // temporary: the runtime copies it, then it is
                             // released (every render would otherwise leak
                             // one string).
+                            // The extra 8 bytes keep rsp 16-byte
+                            // aligned across the runtime call: a lone
+                            // push misaligns it and GTK segfaults on
+                            // aligned SSE moves.
                             out.push_str(
-                                "    push rax\n    mov rdi, rax\n    call nexa_ui_text_str\n    pop rdi\n    call __nexa_release\n",
+                                "    push rax\n    sub rsp, 8\n    mov rdi, [rsp + 8]\n    call nexa_ui_text_str\n    add rsp, 8\n    pop rdi\n    call __nexa_release\n",
                             );
                         } else {
                             out.push_str("    mov rdi, rax\n    call nexa_ui_text_str\n");
@@ -3640,7 +3644,9 @@ impl<'a> GenCtx<'a> {
                 let label_owns = self.owned_heap_type(label).is_some();
                 self.gen_expr(label, 0, out);
                 if label_owns {
-                    out.push_str("    push rax\n");
+                    // Pad by 8 so rsp stays 16-byte aligned across
+                    // the runtime call (see the Text arm).
+                    out.push_str("    push rax\n    sub rsp, 8\n");
                 }
                 out.push_str("    mov rdi, rax\n");
                 let span = handler.as_ref().map(|h| h.span);
@@ -3662,7 +3668,7 @@ impl<'a> GenCtx<'a> {
                     }
                 }
                 if label_owns {
-                    out.push_str("    pop rdi\n    call __nexa_release\n");
+                    out.push_str("    add rsp, 8\n    pop rdi\n    call __nexa_release\n");
                 }
                 for prop in props {
                     self.gen_ui_prop_call(prop, out);
