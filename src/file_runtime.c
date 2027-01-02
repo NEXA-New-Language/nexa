@@ -1,5 +1,6 @@
 /* NEXA file runtime: save_text / load_text / split and the other
- * language-level builtins (datetime, JSON, HTTP, foundation).
+ * language-level builtins (CLI args/exit/eprint, datetime, JSON,
+ * HTTP, foundation).
  *
  * Linked into every generated program (UI or not), because these are
  * language-level builtins. Paths are used exactly as the program gives
@@ -35,6 +36,17 @@
  * the prologue comparison is unsigned, so a zero limit never
  * triggers and behavior falls back to the pre-guard status quo. */
 uintptr_t __nexa_stack_limit = 0;
+
+/* Command-line arguments, handed over by `main` at startup (the
+ * generated main calls __nexa_init_args with its own argc/argv before
+ * anything else). args() reads them from here. */
+static int nexa_argc = 0;
+static char **nexa_argv = NULL;
+
+void __nexa_init_args(int argc, char **argv) {
+    nexa_argc = argc;
+    nexa_argv = argv;
+}
 
 void __nexa_init_stack_limit(void) {
     const uintptr_t margin = 128 * 1024;
@@ -181,6 +193,35 @@ char **__nexa_split(const char *text, const char *sep) {
     return items;
 }
 
+/* args() -> [String]: the command-line arguments after the program
+ * name ([] when there are none). A fresh owned array of fresh owned
+ * strings on every call, like split. On Windows the arguments arrive
+ * in the process ANSI code page (the CRT's argv), so non-ANSI
+ * characters may not survive; that matches the rest of the runtime's
+ * path handling. */
+char **__nexa_args(void) {
+    int64_t count = nexa_argc > 1 ? (int64_t)(nexa_argc - 1) : 0;
+    char *block = nexa_alloc_block((size_t)count * sizeof(char *));
+    *(int64_t *)block = count;
+    *(int64_t *)(block + 8) = count;
+    *(int64_t *)(block + 16) = 1;
+    char **items = (char **)(block + 24);
+    for (int64_t i = 0; i < count; i++) {
+        const char *arg = nexa_argv[i + 1];
+        items[i] = nexa_make_string(arg, strlen(arg));
+    }
+    return items;
+}
+
+/* exit(code): end the program with `code` as its exit status. The C
+ * exit() flushes stdout/stderr first, so earlier print output is not
+ * lost. The code is handed to the OS as-is (POSIX keeps the low 8
+ * bits); no clamping, so exit(0) / exit(1) / exit(2) behave exactly
+ * as a CLI user expects. Never returns. */
+void __nexa_exit(int64_t code) {
+    exit((int)code);
+}
+
 /* ------------------------------------------------------------------ */
 /* foundation builtins: substring / char_at / to_string / parse_int /  */
 /* parse_float                                                         */
@@ -259,6 +300,32 @@ char *__nexa_to_string_float(int64_t bits) {
         n += 2;
     }
     return nexa_make_string(buf, (size_t)n);
+}
+
+/* eprint(value): print's stderr twin, for Int/Float/String/Bool.
+ * The scalar renderings go through the to_string helpers so eprint
+ * formats exactly like print (Float keeps its ".0"); the temporary
+ * string's block starts 24 bytes before the data. */
+void __nexa_eprint_string(const char *value) {
+    fprintf(stderr, "%s\n", value);
+}
+
+void __nexa_eprint_int(int64_t value) {
+    char *text = __nexa_to_string_int(value);
+    fprintf(stderr, "%s\n", text);
+    free(text - 24);
+}
+
+void __nexa_eprint_bool(int64_t value) {
+    char *text = __nexa_to_string_bool(value);
+    fprintf(stderr, "%s\n", text);
+    free(text - 24);
+}
+
+void __nexa_eprint_float(int64_t bits) {
+    char *text = __nexa_to_string_float(bits);
+    fprintf(stderr, "%s\n", text);
+    free(text - 24);
 }
 
 static int nexa_is_space(char c) {

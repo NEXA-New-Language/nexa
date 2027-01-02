@@ -630,6 +630,11 @@ Beyond `print` / `assert` / `len` / `append` / `split`:
   overflow clamps to the `Int` range.
 - **Files:** `save_text(path, text)`, `load_text(path)` (missing file
   reads as `""`; paths are not sandboxed).
+- **CLI:** `args()` is the command-line arguments after the program
+  name, as `[String]` (`[]` when there are none). `exit(code)` ends
+  the program with that exit status (flushing output first; the code
+  is handed to the OS as-is). `eprint(value)` is `print` to stderr,
+  for `Int` / `Float` / `String` / `Bool` values.
 - **datetime:** `now()` (Unix seconds), `today()` and
   `format_datetime(ts)` in the local timezone. Display only — no
   parsing or arithmetic yet.

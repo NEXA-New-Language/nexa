@@ -747,7 +747,7 @@ impl SemanticAnalyzer {
         for (i, stmt) in program.statements.iter().enumerate() {
             self.set_source_file(program, i);
             if let Stmt::Action { name, params, .. } = stmt {
-                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" || name.name == "substring" || name.name == "char_at" || name.name == "to_string" || name.name == "parse_int" || name.name == "parse_float" {
+                if name.name == "print" || name.name == "assert" || name.name == "len" || name.name == "append" || name.name == "remove_at" || name.name == "save_text" || name.name == "load_text" || name.name == "split" || name.name == "now" || name.name == "today" || name.name == "format_datetime" || name.name == "json_escape" || name.name == "json_has" || name.name == "json_get_string" || name.name == "json_get_int" || name.name == "json_get_float" || name.name == "json_get_bool" || name.name == "http_get" || name.name == "http_post" || name.name == "http_get_headers" || name.name == "http_post_headers" || name.name == "http_status" || name.name == "substring" || name.name == "char_at" || name.name == "to_string" || name.name == "parse_int" || name.name == "parse_float" || name.name == "args" || name.name == "exit" || name.name == "eprint" {
                     return (
                         None,
                         vec![self.error(
@@ -3635,35 +3635,84 @@ impl SemanticAnalyzer {
                     let argument_type = self.analyze_expr(&args[0])?;
                     self.require_type(&argument_type, &Type::Bool, args[0].span())?;
                     Type::Void
-                } else if callee.name == "print" {
+                } else if callee.name == "print" || callee.name == "eprint" {
+                    // print(value) writes to stdout, eprint(value) to
+                    // stderr; both add a trailing newline. eprint
+                    // takes the scalar types only (Int/Float/String/
+                    // Bool): the struct/enum print helpers write to
+                    // stdout, so eprint rejects those with a pointer
+                    // to print instead of silently printing a pointer.
+                    let is_eprint = callee.name == "eprint";
                     if args.len() != 1 {
                         return Err(self.error(
                             *span,
-                            "print() requires exactly one argument.",
-                            Some("Example: print(\"Hello\")".into()),
+                            format!("{}() requires exactly one argument.", callee.name),
+                            Some(format!("Example: {}(\"Hello\")", callee.name)),
                         ));
                     }
                     let argument_type = self.analyze_expr(&args[0])?;
                     if argument_type == Type::Void {
-                        return Err(self.error(args[0].span(), "Cannot print a void value.", None));
+                        return Err(self.error(
+                            args[0].span(),
+                            format!("Cannot {} a void value.", callee.name),
+                            None,
+                        ));
                     }
                     if matches!(self.apply(&argument_type), Type::Unknown(_)) {
-                        self.deferred_checks.push(DeferredCheck::NotArrayOrVoid {
-                            ty: argument_type.clone(),
-                            span: args[0].span(),
-                            array_message: "Cannot print an array value.".into(),
-                            void_message: Some("Cannot print a void value.".into()),
-                        });
+                        if is_eprint {
+                            self.deferred_checks.push(DeferredCheck::OneOf {
+                                ty: argument_type.clone(),
+                                allowed: vec![
+                                    Type::Int,
+                                    Type::Float,
+                                    Type::String,
+                                    Type::Bool,
+                                ],
+                                span: args[0].span(),
+                                message:
+                                    "eprint() requires an Int, Float, String, or Bool value."
+                                        .into(),
+                            });
+                        } else {
+                            self.deferred_checks.push(DeferredCheck::NotArrayOrVoid {
+                                ty: argument_type.clone(),
+                                span: args[0].span(),
+                                array_message: "Cannot print an array value.".into(),
+                                void_message: Some("Cannot print a void value.".into()),
+                            });
+                        }
                     }
                     if matches!(argument_type, Type::Array(_)) {
                         return Err(self.error(
                             args[0].span(),
-                            "Cannot print an array value.",
-                            Some("Print its elements instead, e.g. print(a[0]).".into()),
+                            format!("Cannot {} an array value.", callee.name),
+                            Some(format!(
+                                "Print its elements instead, e.g. {}(a[0]).",
+                                callee.name
+                            )),
+                        ));
+                    }
+                    if is_eprint
+                        && matches!(
+                            self.apply(&argument_type),
+                            Type::Struct(_) | Type::Enum(_, _)
+                        )
+                    {
+                        return Err(self.error(
+                            args[0].span(),
+                            "eprint() cannot print a struct or enum value.",
+                            Some(
+                                "eprint takes Int/Float/String/Bool; print a field instead, e.g. eprint(p.x)."
+                                    .into(),
+                            ),
                         ));
                     }
                     // Nor a struct/enum carrying an array inside.
-                    self.check_no_array_inside(&argument_type, args[0].span(), "print")?;
+                    self.check_no_array_inside(
+                        &argument_type,
+                        args[0].span(),
+                        if is_eprint { "eprint" } else { "print" },
+                    )?;
                     Type::Void
                 } else if callee.name == "append" {
                     // `append` grows an array in place (copy-on-write when
@@ -3856,8 +3905,10 @@ impl SemanticAnalyzer {
                         | "http_get_headers"
                         | "http_post_headers"
                         | "http_status"
+                        | "args"
+                        | "exit"
                 ) {
-                    // datetime / JSON / HTTP builtins
+                    // datetime / JSON / HTTP / CLI builtins
                     // (src/file_runtime.c). http_get/http_post return
                     // the response body ("" on transport failure);
                     // http_status() is the last request's status,
@@ -3905,6 +3956,17 @@ impl SemanticAnalyzer {
                                 "http_post_headers(url, body, headers)",
                             ),
                             "http_status" => (vec![], Type::Int, "http_status()"),
+                            // args() is the command-line arguments
+                            // after the program name, as [String]
+                            // ([] when there are none). exit(code)
+                            // ends the program with that status; the
+                            // code is handed to the OS as-is.
+                            "args" => (
+                                vec![],
+                                Type::Array(Box::new(Type::String)),
+                                "args()",
+                            ),
+                            "exit" => (vec![Type::Int], Type::Void, "exit(1)"),
                             "json_has" | "json_get_bool" => (
                                 vec![Type::String, Type::String],
                                 Type::Bool,
@@ -5446,7 +5508,7 @@ impl<'a> InferCtx<'a> {
                 for arg in args {
                     self.walk_expr(arg);
                 }
-                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
+                if callee.name == "print" || callee.name == "assert" || callee.name == "len" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" || callee.name == "args" || callee.name == "exit" || callee.name == "eprint" {
                     // append/remove_at on a parameter pin it as an
                     // array (of the appended value's type), so an
                     // action that only appends to its parameter still
@@ -5486,6 +5548,7 @@ impl<'a> InferCtx<'a> {
                         "substring" => &[Type::String, Type::Int, Type::Int],
                         "char_at" => &[Type::String, Type::Int],
                         "parse_int" | "parse_float" => &[Type::String],
+                        "exit" => &[Type::Int],
                         _ => &[],
                     };
                     for (i, ty) in foundation_params.iter().enumerate() {
@@ -5963,7 +6026,7 @@ impl<'a> InferCtx<'a> {
                 }
                 "json_has" | "json_get_bool" => Some(Type::Bool),
                 "json_get_float" | "parse_float" => Some(Type::Float),
-                "split" => Some(Type::Array(Box::new(Type::String))),
+                "split" | "args" => Some(Type::Array(Box::new(Type::String))),
                 _ => None,
             },
         }
@@ -6254,7 +6317,7 @@ fn simple_expr_type(
             }
             "json_has" | "json_get_bool" => Some(Type::Bool),
             "json_get_float" | "parse_float" => Some(Type::Float),
-            "split" => Some(Type::Array(Box::new(Type::String))),
+            "split" | "args" => Some(Type::Array(Box::new(Type::String))),
             _ => None,
         },
     }
@@ -6327,6 +6390,9 @@ fn is_builtin_action(name: &str) -> bool {
             | "to_string"
             | "parse_int"
             | "parse_float"
+            | "args"
+            | "exit"
+            | "eprint"
     )
 }
 
@@ -6508,7 +6574,7 @@ fn infer_expr_type(
             }
         }
         Expr::Call { callee, span, .. } => {
-            if callee.name == "print" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" {
+            if callee.name == "print" || callee.name == "eprint" || callee.name == "assert" || callee.name == "append" || callee.name == "remove_at" || callee.name == "save_text" || callee.name == "exit" {
                 return Some(Type::Void);
             }
             if callee.name == "len" || callee.name == "now" || callee.name == "json_get_int" || callee.name == "http_status" || callee.name == "parse_int" {
@@ -6535,7 +6601,7 @@ fn infer_expr_type(
             if callee.name == "json_get_float" || callee.name == "parse_float" {
                 return Some(Type::Float);
             }
-            if callee.name == "split" {
+            if callee.name == "split" || callee.name == "args" {
                 return Some(Type::Array(Box::new(Type::String)));
             }
             let target = resolved.get(span)?;
@@ -6876,6 +6942,9 @@ const BUILTIN_ACTIONS: &[&str] = &[
     "to_string",
     "parse_int",
     "parse_float",
+    "args",
+    "exit",
+    "eprint",
 ];
 
 /// The known name closest to `name` by edit distance, when it is close
