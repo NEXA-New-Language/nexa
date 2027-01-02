@@ -144,6 +144,9 @@ impl AArch64CodeGen {
         main_code.push_str(&format!("    sub sp, sp, #{}\n", ctx.frame_size));
         ctx.zero_heap_frame_slots(&main_slots, &mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
+        // argc/argv are still in the argument registers here;
+        // hand them to the runtime before any other call.
+        main_code.push_str("    bl __nexa_init_args\n");
         main_code.push_str("    bl __nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
         // Free the strings main owns (its top-level string locals).
@@ -344,6 +347,9 @@ impl AArch64CodeGen {
         main_code.push_str(&format!("    sub sp, sp, #{}\n", ctx.frame_size));
         ctx.zero_heap_frame_slots(&main_slots, &mut main_code);
         ctx.zero_heap_regs(&main_slots, &mut main_code);
+        // argc/argv are still in the argument registers here;
+        // hand them to the runtime before any other call.
+        main_code.push_str("    bl __nexa_init_args\n");
         main_code.push_str("    bl __nexa_init_stack_limit\n");
         main_code.push_str(&main_body);
         main_code.push_str("    mov w0, #0\n");
@@ -1113,7 +1119,7 @@ impl<'a> GenCtx<'a> {
                 None
             }
         } else if matches!(expr, Expr::Array { .. })
-            || matches!(expr, Expr::Call { callee, .. } if callee.name == "split")
+            || matches!(expr, Expr::Call { callee, .. } if callee.name == "split" || callee.name == "args")
             || matches!(expr, Expr::Call { callee, .. }
                 if self.analyzed.actions.contains_key(&callee.name)
                     && self.expr_type(expr).is_heap())
@@ -4719,7 +4725,7 @@ impl<'a> GenCtx<'a> {
                     return Type::Void;
                 }
 
-                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" {
+                if callee.name == "save_text" || callee.name == "load_text" || callee.name == "split" || callee.name == "now" || callee.name == "today" || callee.name == "format_datetime" || callee.name == "json_escape" || callee.name == "json_has" || callee.name == "json_get_string" || callee.name == "json_get_int" || callee.name == "json_get_float" || callee.name == "json_get_bool" || callee.name == "http_get" || callee.name == "http_post" || callee.name == "http_get_headers" || callee.name == "http_post_headers" || callee.name == "http_status" || callee.name == "substring" || callee.name == "char_at" || callee.name == "to_string" || callee.name == "parse_int" || callee.name == "parse_float" || callee.name == "args" || callee.name == "exit" || callee.name == "eprint" {
                     // File builtins (src/file_runtime.c, linked into
                     // every program). Arguments are borrowed; owned
                     // temporaries are released after the call.
@@ -4752,11 +4758,12 @@ impl<'a> GenCtx<'a> {
                     // per-type runtime helper; a Float argument's bits
                     // ride in the integer register like every builtin
                     // argument (see __nexa_to_string_float).
-                    let symbol = if callee.name == "to_string" {
+                    let symbol = if callee.name == "to_string" || callee.name == "eprint" {
                         match arg_tys[0] {
-                            Type::Float => "__nexa_to_string_float".to_string(),
-                            Type::Bool => "__nexa_to_string_bool".to_string(),
-                            _ => "__nexa_to_string_int".to_string(),
+                            Type::Float => format!("__nexa_{}_float", callee.name),
+                            Type::Bool => format!("__nexa_{}_bool", callee.name),
+                            Type::String => format!("__nexa_{}_string", callee.name),
+                            _ => format!("__nexa_{}_int", callee.name),
                         }
                     } else {
                         format!("__nexa_{}", callee.name)
@@ -4781,7 +4788,7 @@ impl<'a> GenCtx<'a> {
                         out.push_str("    ldr x0, [sp], #16\n");
                     }
                     return match callee.name.as_str() {
-                        "save_text" => {
+                        "save_text" | "exit" | "eprint" => {
                             out.push_str("    mov x0, #0\n");
                             Type::Void
                         }
@@ -4794,7 +4801,7 @@ impl<'a> GenCtx<'a> {
                             out.push_str("    fmov d0, x0\n");
                             Type::Float
                         }
-                        _ => Type::Array(Box::new(Type::String)),
+                        _ => Type::Array(Box::new(Type::String)), // split / args
                     };
                 }
 
